@@ -14,7 +14,7 @@ use ratatui::{
     layout::{Layout, Rect},
     style::{Color, Modifier, Style},
     text::Line,
-    widgets::{Block, List, ListItem, Paragraph},
+    widgets::{Block, BorderType, List, ListItem, Paragraph},
 };
 
 use crate::{Navigation, config::Config, control, git, typed_character};
@@ -38,11 +38,18 @@ pub enum View {
     RemoteBranches,
 }
 
+/// The windows reachable with number keys and ←/→, left to right.
+pub const WINDOWS: [(char, &str, Option<View>); 4] = [
+    ('2', "Files", None),
+    ('3', "Branches", Some(View::Branches)),
+    ('4', "Commits", Some(View::Commits)),
+    ('5', "Stash", Some(View::Stash)),
+];
+
 impl View {
     pub fn from_key(key: KeyEvent) -> Option<Self> {
         Some(match typed_character(key)? {
             'b' => Self::Branches,
-            'l' => Self::Commits,
             't' => Self::Tags,
             'z' => Self::Stash,
             'w' => Self::Worktrees,
@@ -52,6 +59,47 @@ impl View {
             '?' => Self::Help,
             _ => return None,
         })
+    }
+
+    /// LazyGit's numbered windows: 1 status and 2 files (both the native
+    /// changed-files view, `None`), 3 branches, 4 commits, 5 stash.
+    /// Alt+1–5, since plain digits are Vim counts.
+    pub fn window_from_key(key: KeyEvent) -> Option<Option<Self>> {
+        if !key.modifiers.contains(crossterm::event::KeyModifiers::ALT) {
+            return None;
+        }
+        let KeyCode::Char(digit) = key.code else {
+            return None;
+        };
+        Some(match digit {
+            '1' | '2' => None,
+            '3' => Some(Self::Branches),
+            '4' => Some(Self::Commits),
+            '5' => Some(Self::Stash),
+            _ => return None,
+        })
+    }
+
+    /// The views a numbered window cycles through when its key is pressed
+    /// again, like LazyGit's window tabs.
+    pub fn window_tabs(window: usize) -> &'static [Option<Self>] {
+        match window {
+            0 => &[None],
+            1 => &[Some(Self::Branches), Some(Self::Remotes), Some(Self::Tags)],
+            2 => &[Some(Self::Commits), Some(Self::Reflog)],
+            _ => &[Some(Self::Stash)],
+        }
+    }
+
+    /// The numbered window a view belongs to, in `WINDOWS` order.
+    pub fn window(view: Option<Self>) -> Option<usize> {
+        match view {
+            None | Some(Self::Worktrees | Self::Submodules) => Some(0),
+            Some(Self::Branches | Self::Remotes | Self::RemoteBranches | Self::Tags) => Some(1),
+            Some(Self::Commits | Self::Reflog | Self::CommitFiles | Self::SubCommits) => Some(2),
+            Some(Self::Stash) => Some(3),
+            Some(Self::Help) => None,
+        }
     }
 
     fn title(self) -> &'static str {
@@ -265,6 +313,34 @@ impl Panel {
         self.scope.as_deref()
     }
 
+    /// Select the list row at `row` lines below the list's first visible
+    /// line. Returns whether that row was already selected.
+    pub fn click_row(&mut self, path: &Path, row: usize) -> bool {
+        let index = self.nav.state.offset() + row;
+        if index >= self.visible.len() {
+            return false;
+        }
+        if self.nav.state.selected() == Some(index) {
+            return true;
+        }
+        self.nav.select(index, self.visible.len());
+        self.load_preview(path);
+        false
+    }
+
+    /// Forget a `v` range selection, as LazyGit does once an action runs.
+    pub fn clear_range(&mut self, path: &Path) {
+        if self.range_start.take().is_some() {
+            self.load_preview(path);
+        }
+    }
+
+    pub fn scroll_preview(&mut self, lines: i32) {
+        self.offset = self
+            .offset
+            .saturating_add_signed(lines.clamp(-1000, 1000) as i16);
+    }
+
     pub fn editing(&self) -> bool {
         self.search.is_some()
     }
@@ -372,7 +448,12 @@ impl Panel {
         self.history_filter = history_filter
             .cloned()
             .filter(|_| self.divergence.is_none());
-        let previous = self.selected().map(|item| item.name.clone());
+        // A selection on the first row follows new items (such as a fresh
+        // commit) instead of the item that was there.
+        let previous = self
+            .selected()
+            .filter(|_| self.nav.state.selected() != Some(0))
+            .map(|item| item.name.clone());
         let items = match &self.commit {
             Some(commit) => (|| {
                 let mut files = commit_files(path, &commit.revision, commit.base.as_deref())?;
@@ -607,6 +688,15 @@ impl Panel {
             self.offset = self.offset.saturating_sub(10);
             return Action::Stay;
         }
+        // LazyGit's keys for scrolling the main view.
+        if self.search.is_none() && matches!(typed_character(key), Some('J' | 'K')) {
+            self.scroll_preview(if typed_character(key) == Some('J') {
+                3
+            } else {
+                -3
+            });
+            return Action::Stay;
+        }
         if key.code == KeyCode::Enter {
             return Action::Activate;
         }
@@ -645,6 +735,19 @@ impl Panel {
         let previous = self.nav.state.selected();
         if self.nav.handle(key, self.visible.len()) {
             if self.nav.state.selected() != previous {
+                // Like LazyGit, load more history on reaching the end.
+                let last = self.visible.len().checked_sub(1);
+                if self.view.commit_list()
+                    && self.divergence.is_none()
+                    && self.search.is_none()
+                    && self.items.len() >= self.limit
+                    && self.nav.state.selected() == last
+                {
+                    self.limit = self.limit.saturating_add(250);
+                    self.refresh(path, history_filter);
+                    self.nav
+                        .select(last.unwrap_or_default(), self.visible.len());
+                }
                 self.load_preview(path);
             }
             return Action::Stay;
@@ -692,12 +795,14 @@ impl Panel {
         if self.view == View::Help {
             frame.render_widget(
                 Paragraph::new(
-                    "FILES       j/k select, gg/G jump, Tab staged/unstaged, p patch, s stage, u unstage, c commit\n\
+                    "FILES       j/k select, gg/G jump, Enter or p stage lines in the diff, Tab staged/unstaged, s stage, u unstage, c commit\n\
                      FILE TREE   ` toggle tree, Enter toggle directory, -/= collapse/expand, v range, Space stage/unstage\n\
                      PATCH       j/k move, v select range, Space apply lines, a apply hunk\n\
-                     PANELS      b branches, l commits, t tags, z stash, w worktrees, r remotes, S submodules, L reflog\n\
-                     PANEL KEYS  / filter, v commit range, D compare, Enter activate, Ctrl+D/U scroll, ]/[ history size\n\
+                     WINDOWS     h/l or ←/→ move, Alt+1-5 jump, [/] tabs, Enter open, + full screen, Space checkout branch, J/K scroll preview\n\
+                     PANELS      b branches, t tags, z stash, w worktrees, r remotes, S submodules, L reflog\n\
+                     PANEL KEYS  / filter, v commit range, D compare, Enter open, Ctrl+D/U scroll\n\
                      ACTIONS     m lists contextual and repository commands\n\
+                     COUNTS      12j/12k move 12 rows, 12G or 12gg go to row 12\n\
                      GENERAL     +/_ resize details, Ctrl+R refresh, Esc back, Ctrl+C exit",
                 ).block(Block::bordered().title("Repository keys · Esc back")),
                 area,
@@ -705,12 +810,33 @@ impl Panel {
             return;
         }
         let [list_area, preview] = split.areas(area);
+        self.draw_list(frame, list_area, None, true);
+        self.draw_preview(frame, preview);
+    }
+
+    /// Draw the list. In the overview, `window` labels the box with its
+    /// number key and `focused` marks whether it receives keys.
+    pub fn draw_list(
+        &mut self,
+        frame: &mut Frame,
+        list_area: Rect,
+        window: Option<char>,
+        focused: bool,
+    ) {
         let mut title = self.divergence.as_ref().map_or_else(
             || self.view.title().to_owned(),
             |(branch, other)| format!("{} ↑ ↔ {} ↓", short_branch(branch), short_branch(other)),
         );
         if let Some(query) = &self.search {
             title.push_str(&format!(" · /{query}"));
+        }
+        if let Some(key) = window {
+            let name = match self.view {
+                View::Commits => "Recent commits",
+                View::Stash => "Stash",
+                _ => &title,
+            };
+            title = format!("[{key}] {name}");
         }
         let range = self
             .range_start
@@ -736,11 +862,26 @@ impl Panel {
                 }
             })
             .collect();
+        let mut block = Block::bordered().title(title);
+        let mut highlight = Style::new().add_modifier(Modifier::REVERSED);
+        if window.is_some() {
+            block = block.border_type(BorderType::Rounded);
+            if focused {
+                block =
+                    block.border_style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+            } else {
+                block = block.border_style(Color::DarkGray);
+                highlight = Style::new().add_modifier(Modifier::BOLD);
+            }
+        }
         let list = List::new(items)
-            .block(Block::bordered().title(title))
-            .highlight_symbol("› ")
-            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+            .block(block)
+            .highlight_symbol(if focused { "› " } else { "  " })
+            .highlight_style(highlight);
         frame.render_stateful_widget(list, list_area, &mut self.nav.state);
+    }
+
+    pub fn draw_preview(&mut self, frame: &mut Frame, preview: Rect) {
         let offset_max = self
             .preview
             .lines()

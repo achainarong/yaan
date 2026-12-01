@@ -6,6 +6,13 @@ use std::{
 };
 
 use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::Line,
+    widgets::{Block, BorderType, Clear, Paragraph, Wrap},
+};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{config::Config, control, git, typed_character};
@@ -29,6 +36,9 @@ pub struct Form {
     saved: Option<String>,
     prefix: String,
     wrap_width: usize,
+    /// The commit being reworded. Historical edits never read or write the
+    /// pending new-commit draft.
+    reword: Option<String>,
 }
 
 impl Form {
@@ -53,12 +63,37 @@ impl Form {
             skip_hooks,
             saved,
             prefix,
-            wrap_width: if config.wrap_commit_message {
-                config.commit_wrap_width
-            } else {
-                0
-            },
+            wrap_width: wrap_width(config),
+            reword: None,
         })
+    }
+
+    pub fn reword(root: &Path, config: &Config, target: &str) -> io::Result<Self> {
+        let message = git::text(root, ["show", "-s", "--format=%B", target, "--"])?;
+        let message = normalize(&message);
+        let (summary, description) = split_message(message.trim_end_matches('\n'));
+        let wrap_width = wrap_width(config);
+        let description = remove_hard_line_breaks(description, wrap_width);
+        Ok(Self {
+            summary: summary.into(),
+            cursor: summary.len(),
+            description,
+            in_description: false,
+            skip_hooks: false,
+            saved: None,
+            prefix: String::new(),
+            wrap_width,
+            reword: Some(target.into()),
+        })
+    }
+
+    pub fn reword_target(&self) -> Option<&str> {
+        self.reword.as_deref()
+    }
+
+    /// The message Git receives, with the description hard-wrapped.
+    pub fn final_message(&self) -> String {
+        self.message(&wrap_description(&self.description, self.wrap_width))
     }
 
     fn active(&mut self) -> &mut String {
@@ -104,21 +139,7 @@ impl Form {
     }
 
     pub fn add_coauthor(&mut self, root: &Path, author: &str) -> io::Result<()> {
-        let author = author.trim();
-        let valid = author
-            .strip_suffix('>')
-            .and_then(|author| author.split_once(" <"))
-            .is_some_and(|(name, email)| {
-                !name.trim().is_empty()
-                    && !name.contains(['<', '>'])
-                    && email.split_once('@').is_some_and(|(local, domain)| {
-                        !local.is_empty() && !domain.is_empty() && !domain.contains('@')
-                    })
-                    && !email.contains(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>'))
-            });
-        if !valid || author.chars().any(char::is_control) {
-            return Err(io::Error::other("Enter a co-author as Name <email>"));
-        }
+        let author = identity(author)?;
         // A placeholder keeps Git's trailer parser working even when the
         // subject hasn't been typed yet; only take the resulting body.
         let mut input = tempfile::tempfile()?;
@@ -208,42 +229,109 @@ impl Form {
         }
     }
 
-    pub fn render(&self) -> String {
-        let mut summary = self.summary.clone();
+    /// Draw the form as a centered popup over `area`, LazyGit style: a
+    /// subject box with a character count above a scrolling description.
+    pub fn draw(&self, frame: &mut Frame, area: Rect, notice: Option<(&str, Color)>) {
+        let width = area.width.saturating_sub(4).clamp(area.width.min(40), 80);
+        let height = area.height.saturating_sub(2).clamp(area.height.min(12), 18);
+        let popup = Rect {
+            x: area.x + (area.width - width) / 2,
+            y: area.y + (area.height - height) / 2,
+            width,
+            height,
+        };
+        let (title, action) = if self.reword.is_some() {
+            (" Reword commit ", "reword")
+        } else {
+            (" Commit ", "commit")
+        };
+        let keys = format!(
+            " Tab switch · Enter/^S {action} · ^E editor · ^G menu · Esc {} ",
+            if self.reword.is_some() {
+                "cancel"
+            } else {
+                "save draft"
+            }
+        );
+        let outer = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(Color::Cyan))
+            .title(Line::styled(title, Modifier::BOLD))
+            .title_bottom(Line::styled(keys, Color::DarkGray));
+        let inner = outer.inner(popup);
+        frame.render_widget(Clear, popup);
+        frame.render_widget(outer, popup);
+        let [subject_area, description_area, error_area] = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(3),
+            Constraint::Length(u16::from(notice.is_some())),
+        ])
+        .areas(inner);
+
+        let field = |active: bool, title: String| {
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(if active {
+                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(Color::DarkGray)
+                })
+                .title(title)
+        };
+        let mut summary = git::label(&self.summary);
+        if !self.in_description {
+            summary.insert(git::label(&self.summary[..self.cursor]).len(), '▏');
+        }
+        frame.render_widget(
+            Paragraph::new(summary).block(field(
+                !self.in_description,
+                format!("Commit subject · {}", self.summary.chars().count()),
+            )),
+            subject_area,
+        );
+
         let mut description = wrap_description(&self.description, self.wrap_width);
         let cursor_line = if self.in_description {
-            description[..self.cursor]
-                .bytes()
-                .filter(|&byte| byte == b'\n')
-                .count()
+            description.insert(self.cursor, '▏');
+            description[..self.cursor].matches('\n').count()
         } else {
             0
         };
-        if self.in_description {
-            description.insert(self.cursor, '▏');
-        } else {
-            summary.insert(self.cursor, '▏');
+        let visible = usize::from(description_area.height.saturating_sub(2)).max(1);
+        let offset = cursor_line.saturating_sub(visible - 1);
+        let lines: Vec<_> = description
+            .split('\n')
+            .skip(offset)
+            .map(|line| Line::from(git::label(line)))
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(field(
+                    self.in_description,
+                    format!(
+                        "Description{}",
+                        if self.skip_hooks {
+                            " · hooks disabled"
+                        } else {
+                            ""
+                        }
+                    ),
+                )),
+            description_area,
+        );
+        if let Some((notice, color)) = notice {
+            frame.render_widget(
+                Line::styled(git::label(notice.lines().next().unwrap_or_default()), color),
+                error_area,
+            );
         }
-        let rows: Vec<_> = description.split('\n').collect();
-        let preview = rows[cursor_line.saturating_sub(2)..]
-            .iter()
-            .take(3)
-            .map(|line| git::label(line))
-            .collect::<Vec<_>>()
-            .join("\n ");
-        format!(
-            " Commit subject: {}\n Description{}\n {}\n\n Tab change field · Enter/Ctrl+S commit · Ctrl+E editor · Ctrl+G menu · Esc save draft",
-            git::label(&summary),
-            if self.skip_hooks {
-                " · hooks disabled"
-            } else {
-                ""
-            },
-            preview
-        )
     }
 
     pub fn save(&mut self, root: &Path, cancel: bool) -> io::Result<()> {
+        if self.reword.is_some() {
+            return Ok(());
+        }
         if cancel
             && self.saved.is_none()
             && (self.summary.as_str(), self.description.as_str()) == split_message(&self.prefix)
@@ -256,7 +344,7 @@ impl Form {
 
     pub fn command(&self, root: &Path, editor: bool) -> Command {
         let mut command = git::command(root);
-        let message = self.message(&wrap_description(&self.description, self.wrap_width));
+        let message = self.final_message();
         command.arg("commit");
         if !message.is_empty() {
             command.arg("--message").arg(message);
@@ -271,6 +359,9 @@ impl Form {
     }
 
     pub fn clear(&mut self, root: &Path) -> io::Result<()> {
+        if self.reword.is_some() {
+            return Ok(());
+        }
         self.store(root, None)
     }
 
@@ -295,6 +386,57 @@ impl Form {
         self.saved = message;
         Ok(())
     }
+}
+
+fn wrap_width(config: &Config) -> usize {
+    if config.wrap_commit_message {
+        config.commit_wrap_width
+    } else {
+        0
+    }
+}
+
+/// Validate a `Name <email>` identity for authors and co-authors.
+pub fn identity(author: &str) -> io::Result<&str> {
+    let author = author.trim();
+    let valid = author
+        .strip_suffix('>')
+        .and_then(|author| author.split_once(" <"))
+        .is_some_and(|(name, email)| {
+            !name.trim().is_empty()
+                && !name.contains(['<', '>'])
+                && email.split_once('@').is_some_and(|(local, domain)| {
+                    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+                })
+                && !email.contains(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>'))
+        });
+    if !valid || author.chars().any(char::is_control) {
+        return Err(io::Error::other("Enter the author as Name <email>"));
+    }
+    Ok(author)
+}
+
+// Turn the hard line breaks that auto-wrapping would have produced back into
+// spaces, so an existing description reflows while it is edited. A break that
+// wrapping would not have inserted (a short line, a list item, a trailer) is
+// kept. This mirrors LazyGit's `TryRemoveHardLineBreaks`.
+fn remove_hard_line_breaks(text: &str, width: usize) -> String {
+    let mut result = text.to_owned();
+    if width == 0 {
+        return result;
+    }
+    let mut line_start = 0;
+    for (index, _) in text.match_indices('\n') {
+        let joined = format!("{} {}", &text[line_start..index], &text[index + 1..]);
+        let wrapped = wrap_description(&joined, width);
+        if wrapped.as_bytes().get(index - line_start) == Some(&b'\n')
+            && wrapped[..index - line_start].find('\n').is_none()
+        {
+            result.replace_range(index..=index, " ");
+        }
+        line_start = index + 1;
+    }
+    result
 }
 
 // Replace a soft-wrap space in place so offsets still refer to the unwrapped
@@ -359,5 +501,34 @@ fn read_draft(path: &Path) -> io::Result<Option<String>> {
         Ok(message) => Ok(Some(message)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{remove_hard_line_breaks, wrap_description};
+
+    // Mirrors LazyGit 0.61.1 `commit/auto_wrap_message.go` at width 20.
+    #[test]
+    fn rewording_reflows_an_auto_wrapped_description() {
+        let typed = "Lorem ipsum dolor sit amet, consectetur adipiscing elit.";
+        let stored = wrap_description(typed, 20);
+        assert_eq!(
+            stored,
+            "Lorem ipsum dolor\nsit amet,\nconsectetur\nadipiscing elit."
+        );
+        let editable = remove_hard_line_breaks(&stored, 20);
+        assert_eq!(editable, typed);
+        assert_eq!(
+            wrap_description(&format!("More text. {editable}"), 20),
+            "More text. Lorem\nipsum dolor sit\namet, consectetur\nadipiscing elit."
+        );
+    }
+
+    #[test]
+    fn rewording_keeps_deliberate_line_breaks() {
+        let stored = "Short line\n- list item\n\nCo-authored-by: A <a@example.invalid>";
+        assert_eq!(remove_hard_line_breaks(stored, 20), stored);
+        assert_eq!(remove_hard_line_breaks("a\nb", 0), "a\nb");
     }
 }

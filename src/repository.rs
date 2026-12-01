@@ -7,14 +7,15 @@ use std::{
     rc::Rc,
 };
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, List, ListItem, Paragraph},
+    widgets::{Block, BorderType, List, ListItem, Paragraph},
 };
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     actions::{self, Actions, Operation, Request},
@@ -79,7 +80,18 @@ pub struct Repository {
     active_operation: Option<git::Operation>,
     status: Option<Status>,
     files: Files,
-    history: String,
+    /// Panels shown beside the files in the overview: branches, commits and
+    /// stash. Zooming moves one into `panel`; leaving puts it back.
+    overview: [Option<Panel>; 3],
+    /// The focused overview window: 0 files, then the `overview` slots.
+    focus: usize,
+    /// The overview slot the full-screen `panel` came from.
+    zoomed: Option<usize>,
+    /// Where the last frame drew each clickable area.
+    hits: Hits,
+    /// The zoomed window was entered with Enter to show a child list, so
+    /// leaving that list returns straight to the overview.
+    drilled: bool,
     side: DiffSide,
     diff_options: git::DiffOptions,
     diff: Vec<String>,
@@ -181,7 +193,11 @@ impl Repository {
             screen,
             active_operation: None,
             status: None,
-            history: String::new(),
+            overview: [None, None, None],
+            focus: 0,
+            zoomed: None,
+            hits: Hits::default(),
+            drilled: false,
             side: DiffSide::Unstaged,
             diff: Vec::new(),
             offset: 0,
@@ -241,14 +257,15 @@ impl Repository {
             .unwrap_or_default();
         match git::status(&self.root, true) {
             Ok(status) => {
-                let index = path
+                let still_listed = path
                     .as_ref()
-                    .and_then(|path| status.changes.iter().position(|file| &file.path == path))
-                    .unwrap_or(previous);
+                    .and_then(|path| status.changes.iter().position(|file| &file.path == path));
+                let index = still_listed.unwrap_or(previous);
+                // The resolved file may have left the list entirely (it now
+                // matches HEAD); move on to the next conflict either way.
                 let next_conflict = if selected_conflict
-                    && !status
-                        .changes
-                        .get(index)
+                    && !still_listed
+                        .and_then(|index| status.changes.get(index))
                         .is_some_and(git::Change::conflicted)
                     && let Some((next, _)) = status
                         .changes
@@ -263,12 +280,6 @@ impl Repository {
                     None
                 };
                 self.files.rebuild(&status.changes, next_conflict);
-                self.history = if status.has_head {
-                    git::history(&self.root)
-                        .unwrap_or_else(|error| format!("Cannot read history: {error}"))
-                } else {
-                    "No commits yet".into()
-                };
                 self.status = Some(status);
                 self.active_operation = git::operation(&self.root);
             }
@@ -276,7 +287,6 @@ impl Repository {
                 self.status = None;
                 self.active_operation = None;
                 self.files.rebuild(&[], None);
-                self.history.clear();
                 self.message = Some((format!("Cannot read repository: {error}"), Color::Red));
             }
         }
@@ -288,6 +298,9 @@ impl Repository {
         self.show_diff();
         if let Some(panel) = &mut self.panel {
             panel.refresh(&self.root, self.history_filter.as_ref());
+        }
+        for slot in self.overview.iter_mut().flatten() {
+            slot.refresh(&self.root, self.history_filter.as_ref());
         }
         if had_conflicts
             && let Some(operation) = self.active_operation
@@ -326,11 +339,15 @@ impl Repository {
 
     fn open_panel(&mut self, view: View) {
         self.message = None;
-        if let Some(panel) = self.panel.take() {
-            self.remember_selection(&panel);
-        }
-        for panel in std::mem::take(&mut self.parent_panels) {
-            self.remember_selection(&panel);
+        self.unzoom();
+        // Views that live in an overview window open as that window zoomed
+        // in, so Esc returns to the overview with the same selection.
+        if let Some(window @ 1..) = View::window(Some(view)) {
+            self.open_window(Some(view));
+            if self.focus == window {
+                self.zoom();
+            }
+            return;
         }
         self.panel = Some(Panel::new(
             &self.root,
@@ -341,6 +358,163 @@ impl Repository {
         ));
     }
 
+    fn current_window(&self) -> Option<usize> {
+        match &self.panel {
+            Some(panel) => View::window(Some(panel.view)),
+            None => Some(self.focus),
+        }
+    }
+
+    fn slot_view(&self, slot: usize) -> View {
+        self.overview[slot].as_ref().map_or(
+            View::window_tabs(slot + 1)[0].unwrap_or(View::Commits),
+            |panel| panel.view,
+        )
+    }
+
+    fn ensure_slot(&mut self, slot: usize) -> &mut Panel {
+        let view = self.slot_view(slot);
+        self.overview[slot].get_or_insert_with(|| {
+            Panel::new(
+                &self.root,
+                view,
+                self.history_filter.as_ref(),
+                Rc::clone(&self.config),
+                self.diff_options,
+            )
+        })
+    }
+
+    /// LazyGit-style window keys: 1-5 focus a window and ←/→ cycle through
+    /// them from anywhere. Pressing the focused window's number again cycles
+    /// its tabs, such as branches, remotes and tags.
+    fn window_for_key(&self, key: KeyEvent) -> Option<Option<View>> {
+        let current_view = match &self.panel {
+            Some(panel) => Some(panel.view),
+            None if self.focus > 0 => Some(self.slot_view(self.focus - 1)),
+            None => None,
+        };
+        if let Some(target) = View::window_from_key(key) {
+            let window = View::window(target);
+            if window.is_some() && window == self.current_window() {
+                let tabs = View::window_tabs(window.unwrap_or_default());
+                if let Some(index) = tabs.iter().position(|tab| *tab == current_view) {
+                    return Some(tabs[(index + 1) % tabs.len()]);
+                }
+            }
+            return Some(target);
+        }
+        let window = self.current_window().unwrap_or(0);
+        if let Some(step @ ('[' | ']')) = typed_character(key) {
+            let tabs = View::window_tabs(window);
+            let index = tabs.iter().position(|tab| *tab == current_view)?;
+            let next = if step == ']' {
+                (index + 1) % tabs.len()
+            } else {
+                (index + tabs.len() - 1) % tabs.len()
+            };
+            return (tabs.len() > 1).then_some(tabs[next]);
+        }
+        let right = match (key.code, typed_character(key)) {
+            (KeyCode::Right, _) if key.modifiers.is_empty() => true,
+            (KeyCode::Left, _) if key.modifiers.is_empty() => false,
+            (_, Some('l')) => true,
+            (_, Some('h')) => false,
+            _ => return None,
+        };
+        let count = git_ui::WINDOWS.len();
+        let current = window;
+        let next = if right {
+            (current + 1) % count
+        } else {
+            (current + count - 1) % count
+        };
+        // Keep the tab each window was left on.
+        Some((next > 0).then(|| self.slot_view(next - 1)))
+    }
+
+    /// Focus the overview window that shows `view` (or the files for
+    /// `None`), leaving any zoomed panel.
+    fn open_window(&mut self, view: Option<View>) {
+        self.message = None;
+        self.unzoom();
+        self.focus = View::window(view).unwrap_or(0);
+        if let (Some(view), 1..) = (view, self.focus) {
+            let slot = self.focus - 1;
+            if self.overview[slot]
+                .as_ref()
+                .is_some_and(|panel| panel.view != view)
+            {
+                self.overview[slot] = None;
+            }
+            self.overview[slot].get_or_insert_with(|| {
+                Panel::new(
+                    &self.root,
+                    view,
+                    self.history_filter.as_ref(),
+                    Rc::clone(&self.config),
+                    self.diff_options,
+                )
+            });
+        }
+    }
+
+    /// Show the focused overview window full screen with all its actions.
+    fn zoom(&mut self) {
+        if self.focus == 0 || self.panel.is_some() {
+            return;
+        }
+        let slot = self.focus - 1;
+        self.ensure_slot(slot);
+        self.panel = self.overview[slot].take();
+        self.zoomed = Some(slot);
+    }
+
+    /// LazyGit's Enter in a side window: open the selection's child list
+    /// (commit or stash files, a branch's commits, a remote's branches).
+    /// Esc from that list returns straight to the overview.
+    fn drill(&mut self) {
+        let Some(panel) = self
+            .focus
+            .checked_sub(1)
+            .and_then(|slot| self.overview[slot].as_ref())
+        else {
+            return;
+        };
+        let view = panel.view;
+        let Some(item) = panel.selected().cloned() else {
+            return;
+        };
+        self.zoom();
+        let depth = self.parent_panels.len();
+        self.activate(view, item);
+        self.drilled = self.parent_panels.len() > depth;
+        if !self.drilled && self.zoomed.is_some() && self.parent_panels.is_empty() {
+            let focus = self.focus;
+            self.unzoom();
+            self.focus = focus;
+        }
+    }
+
+    /// Close every full-screen panel, returning a zoomed window to the
+    /// overview.
+    fn unzoom(&mut self) {
+        self.drilled = false;
+        let mut stack = std::mem::take(&mut self.parent_panels);
+        stack.extend(self.panel.take());
+        for panel in &stack {
+            self.remember_selection(panel);
+        }
+        // The zoomed window sits at the bottom, below any child panels such
+        // as commit files.
+        if let Some(slot) = self.zoomed.take()
+            && let Some(panel) = stack.into_iter().next()
+            && View::window(Some(panel.view)) == Some(slot + 1)
+        {
+            self.overview[slot] = Some(panel);
+        }
+    }
+
     fn remember_selection(&mut self, panel: &Panel) {
         if let Some(item) = panel.selected() {
             self.panel_selections.insert(panel.view, item.id.clone());
@@ -349,8 +523,18 @@ impl Repository {
         }
     }
 
+    /// The panel receiving keys: a full-screen panel, or the focused
+    /// overview window.
+    fn active_panel(&self) -> Option<&Panel> {
+        self.panel.as_ref().or_else(|| {
+            self.focus
+                .checked_sub(1)
+                .and_then(|slot| self.overview[slot].as_ref())
+        })
+    }
+
     fn open_menu(&mut self) {
-        self.actions = Some(match &self.panel {
+        self.actions = Some(match self.active_panel() {
             Some(panel) => Actions::new(
                 Some(panel.view),
                 panel.selected().cloned(),
@@ -401,6 +585,9 @@ impl Repository {
 
     fn set_history_filter(&mut self, filter: HistoryFilter) {
         self.history_filter = Some(filter);
+        self.unzoom();
+        // Reload the commits window with the new filter.
+        self.overview[1] = None;
         self.open_panel(View::Commits);
     }
 
@@ -449,6 +636,11 @@ impl Repository {
             || self.shell_input.is_some()
             || self.actions.as_ref().is_some_and(Actions::editing)
             || self.panel.as_ref().is_some_and(Panel::editing)
+            || (self.panel.is_none()
+                && self.focus > 0
+                && self.overview[self.focus - 1]
+                    .as_ref()
+                    .is_some_and(Panel::editing))
     }
 
     pub fn running_command(&self) -> bool {
@@ -495,26 +687,32 @@ impl Repository {
         }
     }
 
+    /// Switch to the selected branch (LazyGit's Space).
+    fn checkout(&mut self, item: &Item) {
+        if item.head {
+            return;
+        }
+        let args = if item.id.starts_with("refs/remotes/") {
+            vec!["switch", "--track", "--", &item.name]
+        } else {
+            vec!["switch", "--", &item.name]
+        };
+        let result = self
+            .command_log
+            .run_git(
+                git::command(&self.root)
+                    .args(args)
+                    .env("GIT_TERMINAL_PROMPT", "0"),
+                "Switch branch",
+            )
+            .map(|_| ());
+        self.finish(result, "Switched branch");
+    }
+
     fn activate(&mut self, view: View, item: Item) {
         match view {
-            View::Branches if item.head => {}
-            View::Branches | View::RemoteBranches => {
-                let args = if item.id.starts_with("refs/remotes/") {
-                    vec!["switch", "--track", "--", &item.name]
-                } else {
-                    vec!["switch", "--", &item.name]
-                };
-                let result = self
-                    .command_log
-                    .run_git(
-                        git::command(&self.root)
-                            .args(args)
-                            .env("GIT_TERMINAL_PROMPT", "0"),
-                        "Switch branch",
-                    )
-                    .map(|_| ());
-                self.finish(result, "Switched branch");
-            }
+            // LazyGit: Enter lists a branch's commits; Space checks it out.
+            View::Branches | View::RemoteBranches => self.open_scoped_panel(View::SubCommits),
             View::Worktrees => {
                 let path = PathBuf::from(&item.id);
                 match git::worktree(&path) {
@@ -529,6 +727,9 @@ impl Repository {
                         self.active_operation = None;
                         self.panel = None;
                         self.parent_panels.clear();
+                        self.overview = [None, None, None];
+                        self.zoomed = None;
+                        self.focus = 0;
                         self.panel_selections.clear();
                         self.message = None;
                         self.refresh();
@@ -556,7 +757,28 @@ impl Repository {
     }
 
     fn run_action(&mut self, request: Request) {
+        // An action chosen from an overview window runs with that window
+        // zoomed so it has the same context as in the full panel, then
+        // returns to the overview unless it opened a child panel.
+        let from_overview = self.panel.is_none() && self.focus > 0;
+        if from_overview {
+            self.zoom();
+        }
         let result = self.execute_action(&request);
+        if result.is_ok() && !request.commits.is_empty() {
+            for panel in self
+                .panel
+                .iter_mut()
+                .chain(self.overview.iter_mut().flatten())
+            {
+                panel.clear_range(&self.root);
+            }
+        }
+        if from_overview && self.parent_panels.is_empty() && self.zoomed.is_some() {
+            let focus = self.focus;
+            self.unzoom();
+            self.focus = focus;
+        }
         match result {
             Ok(Some(text)) if !text.is_empty() => {
                 self.message = Some((text, Color::Green));
@@ -799,7 +1021,29 @@ impl Repository {
                 let id = target
                     .map(|item| item.id.as_str())
                     .ok_or_else(|| io::Error::other("Select a commit"))?;
-                rebase::edit_commit(&self.root, id, action, request.value.trim())?;
+                if action == "reword" {
+                    self.commit_form = Some(crate::commit_form::Form::reword(
+                        &self.root,
+                        &self.config,
+                        id,
+                    )?);
+                    self.message = None;
+                } else {
+                    rebase::amend_commit(&self.root, id)?;
+                }
+            }
+            Operation::ResetAuthor | Operation::SetAuthor | Operation::AddCoAuthorToCommits => {
+                let change = match request.operation {
+                    Operation::ResetAuthor => rebase::AuthorChange::Reset,
+                    Operation::SetAuthor => rebase::AuthorChange::Set(request.value.clone()),
+                    _ => rebase::AuthorChange::AddCoAuthor(request.value.clone()),
+                };
+                let mut commits = request.commits.clone();
+                if commits.is_empty() {
+                    commits.extend(target.map(|item| item.id.clone()));
+                }
+                let mut command = rebase::amend_author(&self.root, &commits, &change)?;
+                self.command_log.run_git(&mut command, &request.label)?;
             }
             Operation::DropCommits => {
                 let mut command = rebase::drop_commits(&self.root, &request.commits)?;
@@ -1113,7 +1357,12 @@ impl Repository {
                 None,
             ));
         }
-        let panels = self.panel.iter().chain(self.parent_panels.iter().rev());
+        // Full-screen panels first, then the live overview windows.
+        let panels = self
+            .panel
+            .iter()
+            .chain(self.parent_panels.iter().rev())
+            .chain(self.overview.iter().flatten());
         let primary_history = panels
             .clone()
             .find(|panel| matches!(panel.view, View::Reflog | View::SubCommits))
@@ -1213,8 +1462,8 @@ impl Repository {
         if self.editing() || self.patch.is_some() || self.actions.is_some() {
             return false;
         }
-        let view = self.panel.as_ref().map(|panel| panel.view);
-        let target = if let Some(panel) = &self.panel {
+        let view = self.active_panel().map(|panel| panel.view);
+        let target = if let Some(panel) = self.active_panel() {
             panel.selected().cloned()
         } else {
             self.selected().and_then(|change| Item::file(&change.path))
@@ -1410,6 +1659,9 @@ impl Repository {
             KeyCode::PageDown => self.offset.saturating_add(self.page).min(max),
             _ if control(key, 'u') => self.offset.saturating_sub(half_page),
             _ if control(key, 'd') => self.offset.saturating_add(half_page).min(max),
+            // LazyGit's keys for scrolling the main view.
+            KeyCode::Char('J') => self.offset.saturating_add(3).min(max),
+            KeyCode::Char('K') => self.offset.saturating_sub(3),
             _ => return false,
         };
         true
@@ -1507,6 +1759,30 @@ impl Repository {
         if let Err(error) = form.save(&self.root, matches!(action, Action::Cancel)) {
             self.message = Some((format!("Could not save commit draft: {error}"), Color::Red));
             self.commit_form = Some(form);
+            return;
+        }
+        if let Some(target) = form.reword_target() {
+            let editor = matches!(action, Action::Editor);
+            if matches!(action, Action::Commit | Action::Editor) {
+                match rebase::reword(&self.root, target, &form.final_message(), editor) {
+                    Ok(command) if editor => {
+                        self.foreground = Some((command, "Reworded commit".into()));
+                    }
+                    Ok(mut command) => {
+                        let result = self
+                            .command_log
+                            .run_git(&mut command, "Reword commit")
+                            .map(|_| ());
+                        self.finish(result, "Reworded commit");
+                    }
+                    Err(error) => {
+                        self.message = Some((error.to_string(), Color::Red));
+                        self.commit_form = Some(form);
+                    }
+                }
+            } else {
+                self.message = None;
+            }
             return;
         }
         match action {
@@ -1696,7 +1972,18 @@ impl Repository {
         if !self.editing()
             && let Some(ch @ ('+' | '_')) = typed_character(key)
         {
-            self.screen = self.screen.cycle(ch == '+');
+            let overview = self.panel.is_none()
+                && self.actions.is_none()
+                && self.custom.is_none()
+                && self.commit_form.is_none()
+                && self.patch.is_none()
+                && self.conflict.is_none();
+            if ch == '+' && overview && self.focus > 0 {
+                // In the overview, `+` shows the focused window full screen.
+                self.zoom();
+            } else {
+                self.screen = self.screen.cycle(ch == '+');
+            }
             return false;
         }
         if let Some(actions) = &mut self.actions {
@@ -1784,10 +2071,20 @@ impl Repository {
             if self.change_diff_options(key) {
                 return false;
             }
+            if let Some(window) = self.window_for_key(key) {
+                self.open_window(window);
+                return false;
+            }
         }
         if let Some(panel) = &mut self.panel {
             if !panel.editing() {
                 match typed_character(key) {
+                    Some(' ') if matches!(panel.view, View::Branches | View::RemoteBranches) => {
+                        if let Some(item) = panel.selected().cloned() {
+                            self.checkout(&item);
+                        }
+                        return false;
+                    }
                     Some('o') if matches!(panel.view, View::Branches | View::RemoteBranches) => {
                         self.open_scoped_panel(View::SubCommits);
                         return false;
@@ -1855,11 +2152,25 @@ impl Repository {
                 git_ui::Action::Close => {
                     if let Some(panel) = self.panel.take() {
                         self.remember_selection(&panel);
+                        if self.parent_panels.is_empty()
+                            && let Some(slot) = self.zoomed.take()
+                        {
+                            self.focus = slot + 1;
+                            self.overview[slot] = Some(panel);
+                        }
                     }
                     self.panel = self.parent_panels.pop();
                     if let Some(parent) = &mut self.panel {
                         parent.set_diff_options(&self.root, self.diff_options);
                         parent.refresh(&self.root, self.history_filter.as_ref());
+                    }
+                    if std::mem::take(&mut self.drilled)
+                        && self.parent_panels.is_empty()
+                        && self.zoomed.is_some()
+                    {
+                        let focus = self.focus;
+                        self.unzoom();
+                        self.focus = focus;
                     }
                 }
                 git_ui::Action::Menu => self.open_menu(),
@@ -1869,6 +2180,39 @@ impl Repository {
                         self.activate(view, item);
                     }
                 }
+            }
+            return false;
+        }
+        if self.focus > 0 {
+            let slot = self.focus - 1;
+            let panel = self.ensure_slot(slot);
+            if !panel.editing() {
+                if let Some(view) = View::from_key(key) {
+                    self.open_panel(view);
+                    return false;
+                }
+                let view = panel.view;
+                let item = panel.selected().cloned();
+                match typed_character(key) {
+                    Some(' ') if matches!(view, View::Branches | View::RemoteBranches) => {
+                        if let Some(item) = item {
+                            self.checkout(&item);
+                        }
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            self.ensure_slot(slot);
+            let Some(panel) = self.overview[slot].as_mut() else {
+                return false;
+            };
+            // The overview only browses; Enter zooms in for actions and edits.
+            match panel.handle(key, &self.root, self.history_filter.as_ref()) {
+                git_ui::Action::Stay => {}
+                git_ui::Action::Close => self.focus = 0,
+                git_ui::Action::Activate => self.drill(),
+                git_ui::Action::Menu => self.open_menu(),
             }
             return false;
         }
@@ -1907,7 +2251,9 @@ impl Repository {
             {
                 self.files.toggle_dir();
                 self.rebuild_files();
-            } else if self.selected().is_some_and(git::Change::conflicted) {
+            } else {
+                // LazyGit: Enter on a file focuses its diff for line staging
+                // (or the conflict view for a conflicted file).
                 self.open_patch();
             }
             return false;
@@ -1960,9 +2306,107 @@ impl Repository {
         self.refresh();
     }
 
+    /// Handle a mouse event. Clicks and wheel turns move focus, selection,
+    /// and preview scrolling directly; a click that should act like a key
+    /// (switching windows, zooming in) returns that key for `handle`.
+    pub fn mouse(&mut self, event: MouseEvent) -> Option<KeyEvent> {
+        let modal = self.actions.is_some()
+            || self.commit_form.is_some()
+            || self.custom.is_some()
+            || self.custom_output.is_some()
+            || self.command_log.visible
+            || self.patch.is_some()
+            || self.conflict.is_some()
+            || self.shell_input.is_some()
+            || self.editing();
+        if modal {
+            return None;
+        }
+        let (x, y) = (event.column, event.row);
+        let wheel = match event.kind {
+            MouseEventKind::ScrollDown => Some(3),
+            MouseEventKind::ScrollUp => Some(-3),
+            _ => None,
+        };
+        let click = matches!(event.kind, MouseEventKind::Down(MouseButton::Left));
+        if !click && wheel.is_none() {
+            return None;
+        }
+        if click
+            && let Some((_, index)) = self
+                .hits
+                .tabs
+                .iter()
+                .find(|(area, _)| contains(*area, x, y))
+        {
+            // Unlike pressing the number again, a click never cycles tabs.
+            return (self.current_window() != Some(*index) || self.panel.is_some()).then(|| {
+                KeyEvent::new(
+                    KeyCode::Char(git_ui::WINDOWS[*index].0),
+                    crossterm::event::KeyModifiers::ALT,
+                )
+            });
+        }
+        if let Some((list, preview)) = self.hits.panel {
+            let panel = self.panel.as_mut()?;
+            if contains(preview, x, y) {
+                panel.scroll_preview(wheel?);
+            } else if contains(list, x, y) {
+                if let Some(lines) = wheel {
+                    return Some(key(if lines > 0 {
+                        KeyCode::Down
+                    } else {
+                        KeyCode::Up
+                    }));
+                }
+                if panel.click_row(&self.root, row_at(list, y)?) {
+                    return Some(key(KeyCode::Enter));
+                }
+            }
+            return None;
+        }
+        let (windows, main) = self.hits.overview?;
+        if contains(main, x, y) {
+            let lines = wheel?;
+            if self.focus == 0 {
+                let max = self.diff.len().saturating_sub(self.page);
+                self.offset = self.offset.saturating_add_signed(lines as isize).min(max);
+            } else {
+                self.ensure_slot(self.focus - 1).scroll_preview(lines);
+            }
+            return None;
+        }
+        let window = windows.iter().position(|area| contains(*area, x, y))?;
+        let was_focused = self.focus == window;
+        self.focus = window;
+        if let Some(lines) = wheel {
+            return Some(key(if lines > 0 {
+                KeyCode::Down
+            } else {
+                KeyCode::Up
+            }));
+        }
+        let row = row_at(windows[window], y)?;
+        if window == 0 {
+            let index = self.files.nav.state.offset() + row;
+            if index < self.files.rows.len() && self.files.nav.state.selected() != Some(index) {
+                self.files.nav.select(index, self.files.rows.len());
+                self.choose_diff_side();
+                self.show_diff();
+            }
+            return None;
+        }
+        self.ensure_slot(window - 1);
+        let selected = self.overview[window - 1]
+            .as_mut()
+            .is_some_and(|panel| panel.click_row(&self.root, row));
+        // Clicking the selected row of the focused window zooms in.
+        (selected && was_focused).then(|| key(KeyCode::Enter))
+    }
+
     pub fn draw(&mut self, frame: &mut Frame) {
         let message_height = if self.commit_form.is_some() {
-            7 + u16::from(self.message.is_some())
+            0
         } else if self.shell_input.is_some() {
             2
         } else {
@@ -1994,16 +2438,41 @@ impl Repository {
                     format!(" · author: {}", git::label(pattern))
                 }
             });
-        frame.render_widget(
-            Line::styled(
-                format!(
-                    " yaan / {}{status}{operation}{filter}",
-                    git::label(&self.root.to_string_lossy())
-                ),
-                Color::Cyan,
-            ),
-            title,
-        );
+        let windows = self.windows_line();
+        let room = usize::from(title.width).saturating_sub(windows.width() + 1);
+        let heading =
+            |path: &str| format!(" yaan / {}{status}{operation}{filter}", git::label(path));
+        let mut text = heading(&self.root.to_string_lossy());
+        if text.width() > room {
+            // Keep the branch status visible: shorten the path before
+            // giving up the window bar.
+            let components: Vec<_> = self.root.components().collect();
+            let tail: PathBuf = components[components.len().saturating_sub(2)..]
+                .iter()
+                .collect();
+            let short = heading(&format!("…/{}", tail.to_string_lossy()));
+            if short.width() <= room {
+                text = short;
+            }
+        }
+        let show_windows = text.width() <= room;
+        frame.render_widget(Line::styled(text, Color::Cyan), title);
+        self.hits = Hits::default();
+        if show_windows {
+            let width = u16::try_from(windows.width()).unwrap_or(u16::MAX);
+            let bar = Rect {
+                x: title.right().saturating_sub(width),
+                width: width.min(title.width),
+                ..title
+            };
+            let mut x = bar.x;
+            for (index, span) in windows.spans.iter().enumerate() {
+                let width = u16::try_from(span.width()).unwrap_or_default();
+                self.hits.tabs.push((Rect { x, width, ..bar }, index));
+                x = x.saturating_add(width);
+            }
+            frame.render_widget(windows, bar);
+        }
 
         if let Some((title, text, offset)) = &mut self.custom_output {
             let max = text
@@ -2029,27 +2498,39 @@ impl Repository {
         } else if let Some(conflict) = &mut self.conflict {
             conflict.draw(frame, body);
         } else if let Some(panel) = &mut self.panel {
-            panel.draw(frame, body, self.screen.layout(body));
+            let layout = self.screen.layout(body);
+            if panel.view != View::Help {
+                let [list, preview] = layout.areas(body);
+                self.hits.panel = Some((list, preview));
+            }
+            panel.draw(frame, body, layout);
         } else {
-            let [sidebar, diff] = self.screen.layout(body).areas(body);
-            let [changes, history] = Layout::vertical([
-                Constraint::Min(0),
-                Constraint::Length((sidebar.height / 3).min(10)),
-            ])
-            .areas(sidebar);
-            self.draw_files(frame, changes);
-            frame.render_widget(
-                Paragraph::new(
-                    self.history
-                        .lines()
-                        .map(git::label)
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                )
-                .block(Block::bordered().title("Recent commits")),
-                history,
-            );
-            self.draw_diff(frame, diff);
+            let [sidebar, main] = self.screen.layout(body).areas(body);
+            // LazyGit's accordion: the focused window takes the free space.
+            let small = (sidebar.height / 6).clamp(3, 8);
+            let constraints: Vec<_> = (0..4)
+                .map(|window| {
+                    if window == self.focus {
+                        Constraint::Fill(1)
+                    } else {
+                        Constraint::Length(small)
+                    }
+                })
+                .collect();
+            let areas = Layout::vertical(constraints).split(sidebar);
+            self.hits.overview = Some(([areas[0], areas[1], areas[2], areas[3]], main));
+            self.draw_files(frame, areas[0], self.focus == 0);
+            for slot in 0..3 {
+                let key = git_ui::WINDOWS[slot + 1].0;
+                let focused = self.focus == slot + 1;
+                self.ensure_slot(slot)
+                    .draw_list(frame, areas[slot + 1], Some(key), focused);
+            }
+            if self.focus == 0 {
+                self.draw_diff(frame, main);
+            } else {
+                self.ensure_slot(self.focus - 1).draw_preview(frame, main);
+            }
         }
 
         if let Some((input, _)) = &self.shell_input {
@@ -2061,13 +2542,7 @@ impl Repository {
                 .style(Color::Cyan),
                 message,
             );
-        } else if let Some(form) = &self.commit_form {
-            let mut text = form.render();
-            if let Some((error, _)) = &self.message {
-                text.push('\n');
-                text.push_str(&git::label(error.lines().next().unwrap_or_default()));
-            }
-            frame.render_widget(Paragraph::new(text).style(Color::Cyan), message);
+        } else if self.commit_form.is_some() {
         } else if let Some((text, color)) = &self.message {
             frame.render_widget(
                 Paragraph::new(
@@ -2084,14 +2559,52 @@ impl Repository {
         frame.render_widget(
             Line::styled(if let Some(loading_text) = self.command_log.loading_text() {
                 format!(" {} · @ log · Ctrl+C cancel", git::label(loading_text))
+            } else if self.panel.is_none() && self.focus > 0 {
+                " j/k move (12j) · h/l or Alt+1-5 windows · [/] tabs · Enter open · + full screen · J/K scroll · m actions · Esc files · ? help".into()
             } else {
-                " j/k files · ` tree · v range · Space stage/unstage · Tab diff · p patch · c commit · m actions · ? help".into()
+                " j/k files (12j) · Enter stage lines · Space stage/unstage · h/l or Alt+1-5 windows · ` tree · v range · c commit · m actions · ? help".into()
             }, Color::DarkGray),
             footer,
         );
+        // The commit form floats over the view; its Ctrl+G menu replaces it
+        // while open.
+        if let Some(form) = &self.commit_form
+            && self.actions.is_none()
+            && !self.command_log.visible
+        {
+            let notice = self
+                .message
+                .as_ref()
+                .map(|(text, color)| (text.as_str(), *color));
+            form.draw(frame, body, notice);
+        }
     }
 
-    fn draw_files(&mut self, frame: &mut Frame, area: Rect) {
+    /// The numbered windows, with the current one marked.
+    fn windows_line(&self) -> Line<'static> {
+        let current = self.current_window();
+        let spans: Vec<_> = git_ui::WINDOWS
+            .iter()
+            .enumerate()
+            .map(|(index, (key, name, _))| {
+                let text = format!(" {key} {name} ");
+                if Some(index) == current {
+                    Span::styled(
+                        text,
+                        Style::new()
+                            .fg(Color::Black)
+                            .bg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::styled(text, Color::DarkGray)
+                }
+            })
+            .collect();
+        Line::from(spans)
+    }
+
+    fn draw_files(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
         let files = self
             .status
             .as_ref()
@@ -2120,12 +2633,12 @@ impl Repository {
                 } else {
                     change.name()
                 };
+                let (index, working, name_color) = change_colors(change);
                 Line::from(vec![
-                    Span::styled(
-                        format!("{indent}{}{} ", change.index, change.working),
-                        Color::Yellow,
-                    ),
-                    name.into(),
+                    Span::raw(indent),
+                    Span::styled(change.index.to_string(), index),
+                    Span::styled(format!("{} ", change.working), working),
+                    Span::styled(name, name_color),
                 ])
             } else {
                 let arrow = if self.files.collapsed(&row.path) {
@@ -2133,7 +2646,12 @@ impl Repository {
                 } else {
                     '▼'
                 };
-                Line::styled(format!("{indent}{arrow} {}", basename()), Color::Cyan)
+                let color = directory_color(
+                    files
+                        .iter()
+                        .filter(|change| change.path.starts_with(&row.path)),
+                );
+                Line::styled(format!("{indent}{arrow} {}", basename()), color)
             };
             let item = ListItem::new(line);
             if range.as_ref().is_some_and(|range| range.contains(&index)) {
@@ -2142,17 +2660,33 @@ impl Repository {
                 item
             }
         }))
-        .block(Block::bordered().title(if files.is_empty() {
-            "No changed files"
-        } else if range.is_some() {
-            "Changed files (range selection)"
-        } else if self.files.tree {
-            "Changed files (tree)"
+        .block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(if focused {
+                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(Color::DarkGray)
+                })
+                .title(format!(
+                    "[2] {}",
+                    if files.is_empty() {
+                        "No changed files"
+                    } else if range.is_some() {
+                        "Changed files (range selection)"
+                    } else if self.files.tree {
+                        "Changed files (tree)"
+                    } else {
+                        "Changed files (index/worktree)"
+                    }
+                )),
+        )
+        .highlight_symbol(if focused { "› " } else { "  " })
+        .highlight_style(if focused {
+            Style::new().add_modifier(Modifier::REVERSED)
         } else {
-            "Changed files (index/worktree)"
-        }))
-        .highlight_symbol("› ")
-        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+            Style::new().add_modifier(Modifier::BOLD)
+        });
         frame.render_stateful_widget(list, area, &mut self.files.nav.state);
     }
 
@@ -2182,4 +2716,76 @@ impl Repository {
             area,
         );
     }
+}
+
+/// LazyGit's file colors: the index column is green when something is
+/// staged, the worktree column red when something is unstaged, and the name
+/// is green only when every change is staged. Conflicts are magenta.
+fn change_colors(change: &git::Change) -> (Style, Style, Style) {
+    let unchanged = Style::new().fg(Color::DarkGray);
+    if change.conflicted() {
+        let conflict = Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD);
+        return (conflict, conflict, conflict);
+    }
+    if change.untracked() {
+        let red = Style::new().fg(Color::Red);
+        return (red, red, red);
+    }
+    let staged = change.has_staged();
+    let unstaged = change.working != '.';
+    let index = if staged {
+        Style::new().fg(Color::Green)
+    } else {
+        unchanged
+    };
+    let working = if unstaged {
+        Style::new().fg(Color::Red)
+    } else {
+        unchanged
+    };
+    let name = if unstaged { Color::Red } else { Color::Green };
+    (index, working, Style::new().fg(name))
+}
+
+/// A directory is green when everything beneath it is fully staged, red when
+/// nothing is staged, and yellow when it is mixed.
+fn directory_color<'a>(changes: impl Iterator<Item = &'a git::Change>) -> Color {
+    let (mut staged, mut unstaged) = (false, false);
+    for change in changes {
+        if change.conflicted() {
+            return Color::Magenta;
+        }
+        staged |= change.has_staged();
+        unstaged |= change.untracked() || change.working != '.';
+    }
+    match (staged, unstaged) {
+        (true, false) => Color::Green,
+        (false, _) => Color::Red,
+        (true, true) => Color::Yellow,
+    }
+}
+
+/// Screen areas from the last frame that respond to the mouse.
+#[derive(Default)]
+struct Hits {
+    /// Window bar tabs and the `WINDOWS` index each selects.
+    tabs: Vec<(Rect, usize)>,
+    /// The overview's four windows and its main pane.
+    overview: Option<([Rect; 4], Rect)>,
+    /// A full-screen panel's list and preview.
+    panel: Option<(Rect, Rect)>,
+}
+
+fn contains(area: Rect, x: u16, y: u16) -> bool {
+    area.contains(ratatui::layout::Position { x, y })
+}
+
+/// The list row under `y`, below the box's top border.
+fn row_at(area: Rect, y: u16) -> Option<usize> {
+    let row = y.checked_sub(area.y + 1)?;
+    (row < area.height.saturating_sub(2)).then_some(usize::from(row))
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
 }

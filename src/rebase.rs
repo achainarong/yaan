@@ -46,6 +46,8 @@ pub fn interactive_onto(path: &Path, base: &str, onto: Option<&str>) -> io::Resu
     command.env_remove("YAAN_REBASE_DROP");
     command.env_remove("YAAN_REBASE_FIXUP_BOUNDARY");
     command.env_remove("YAAN_REBASE_NONINTERACTIVE");
+    command.env_remove("YAAN_REBASE_EXEC_AFTER");
+    command.env_remove("YAAN_REBASE_EXEC");
     track_stack(&mut command)?;
     Ok(command)
 }
@@ -174,44 +176,168 @@ fn old_commit(path: &Path, target: &str) -> io::Result<(String, String)> {
     Ok((target, base.to_owned()))
 }
 
-pub fn edit_commit(path: &Path, target: &str, action: &str, message: &str) -> io::Result<()> {
+fn require_idle(path: &Path) -> io::Result<()> {
     if git::operation(path).is_some() {
         return Err(io::Error::other(
             "Finish the current Git operation before editing history",
         ));
     }
-    let (target, base) = old_commit(path, target)?;
+    Ok(())
+}
+
+fn history_rebase(path: &Path, base: &str) -> io::Result<Command> {
     let mut command = git::command(path);
     command
-        .args(["rebase", "--interactive", "--rebase-merges", &base])
+        .args(["rebase", "--interactive", "--rebase-merges", base])
+        .env("GIT_SEQUENCE_EDITOR", helper("--internal-rebase-todo")?)
         .env_remove("YAAN_REBASE_FIXUP_BOUNDARY")
-        .env_remove("YAAN_REBASE_DROP");
+        .env_remove("YAAN_REBASE_DROP")
+        .env_remove("YAAN_REBASE_REWORD")
+        .env_remove("YAAN_REBASE_EDIT")
+        .env_remove("YAAN_REBASE_EDITOR")
+        .env_remove("YAAN_REBASE_EXEC_AFTER")
+        .env_remove("YAAN_REBASE_EXEC");
     track_stack(&mut command)?;
-    if action == "reword" {
-        command
-            .arg("--no-autosquash")
-            .env("GIT_SEQUENCE_EDITOR", helper("--internal-rebase-todo")?)
-            .env("YAAN_REBASE_REWORD", &target)
-            .env_remove("YAAN_REBASE_EDIT")
-            .env_remove("YAAN_REBASE_NONINTERACTIVE")
-            .env("GIT_EDITOR", helper("--internal-git-message")?)
-            .env("YAAN_REBASE_MESSAGE", message);
-        git::checked(command.output()?)?;
-    } else {
-        command
-            .args(["--autosquash", "--autostash"])
-            .env("GIT_SEQUENCE_EDITOR", helper("--internal-rebase-todo")?)
-            .env_remove("YAAN_REBASE_REWORD")
-            .env_remove("YAAN_REBASE_EDIT")
-            .env("YAAN_REBASE_NONINTERACTIVE", "1");
-        git::output(path, ["commit", "--fixup", &target])?;
-        git::checked(command.output()?).map_err(|error| {
-            io::Error::other(format!(
-                "Fixup commit created; autosquash did not finish:\n{error}"
-            ))
-        })?;
-    }
+    Ok(command)
+}
+
+/// Amend an older commit with the staged changes through a fixup and
+/// autosquash rebase.
+pub fn amend_commit(path: &Path, target: &str) -> io::Result<()> {
+    require_idle(path)?;
+    let (target, base) = old_commit(path, target)?;
+    let mut command = history_rebase(path, &base)?;
+    command
+        .args(["--autosquash", "--autostash"])
+        .env("YAAN_REBASE_NONINTERACTIVE", "1");
+    git::output(path, ["commit", "--fixup", &target])?;
+    git::checked(command.output()?).map_err(|error| {
+        io::Error::other(format!(
+            "Fixup commit created; autosquash did not finish:\n{error}"
+        ))
+    })?;
     Ok(())
+}
+
+/// Build the command that replaces a commit's message. HEAD is amended in
+/// place with `--only`, so staged and unstaged changes stay where they are.
+/// Older commits are reworded through a rebase that also honors
+/// `rebase.updateRefs`. With `editor`, Git's configured editor opens on the
+/// supplied message before it is used.
+pub fn reword(path: &Path, target: &str, message: &str, editor: bool) -> io::Result<Command> {
+    require_idle(path)?;
+    let target = commit_id(path, target)?;
+    if commit_id(path, "HEAD")? == target {
+        let mut command = git::command(path);
+        command.args([
+            "commit",
+            "--amend",
+            "--only",
+            "--allow-empty",
+            "--message",
+            message,
+        ]);
+        if editor {
+            command.arg("--edit");
+        }
+        return Ok(command);
+    }
+    let (target, base) = old_commit(path, &target)?;
+    let mut command = history_rebase(path, &base)?;
+    command
+        .args(["--no-autosquash", "--autostash"])
+        .env("YAAN_REBASE_REWORD", &target)
+        .env_remove("YAAN_REBASE_NONINTERACTIVE")
+        .env("GIT_EDITOR", helper("--internal-git-message")?)
+        .env("YAAN_REBASE_MESSAGE", message);
+    if editor {
+        command.env(
+            "YAAN_REBASE_EDITOR",
+            git::text(path, ["var", "GIT_EDITOR"])?,
+        );
+    }
+    Ok(command)
+}
+
+/// LazyGit's "Amend commit attribute" changes.
+pub enum AuthorChange {
+    Reset,
+    Set(String),
+    AddCoAuthor(String),
+}
+
+/// Amend the author or add a co-author trailer on each selected commit.
+/// HEAD alone is amended in place with `--only`; otherwise a rebase runs the
+/// amend after each selected commit, autostashing local changes and keeping
+/// `rebase.updateRefs` behavior.
+pub fn amend_author(path: &Path, commits: &[String], change: &AuthorChange) -> io::Result<Command> {
+    require_idle(path)?;
+    branch(path)?;
+    if commits.is_empty() {
+        return Err(io::Error::other("Select at least one commit"));
+    }
+    let mut amend = vec![
+        "commit".to_owned(),
+        "--amend".into(),
+        "--allow-empty".into(),
+        "--only".into(),
+        "--no-edit".into(),
+        "--no-verify".into(),
+    ];
+    match change {
+        AuthorChange::Reset => amend.push("--reset-author".into()),
+        AuthorChange::Set(author) => {
+            amend.push(format!(
+                "--author={}",
+                crate::commit_form::identity(author)?
+            ));
+        }
+        AuthorChange::AddCoAuthor(author) => {
+            let author = crate::commit_form::identity(author)?;
+            amend.push(format!("--trailer=Co-authored-by: {author}"));
+        }
+    }
+    let head = commit_id(path, "HEAD")?;
+    let targets = commits
+        .iter()
+        .map(|commit| commit_id(path, commit))
+        .collect::<io::Result<Vec<_>>>()?;
+    if targets == [head] {
+        let mut command = git::command(path);
+        command.args(&amend);
+        return Ok(command);
+    }
+    let history = git::text(path, ["rev-list", "--first-parent", "--parents", "HEAD"])?;
+    let mut remaining: HashSet<_> = targets.iter().map(String::as_str).collect();
+    let mut base = "--root";
+    for line in history.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next().is_some_and(|id| remaining.remove(id)) {
+            base = fields.next().unwrap_or("--root");
+            if fields.next().is_some() {
+                return Err(io::Error::other(
+                    "Use interactive rebase to edit a merge commit",
+                ));
+            }
+            if remaining.is_empty() {
+                break;
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(io::Error::other(
+            "Select commits on the current branch's first-parent history",
+        ));
+    }
+    let mut amend_command = vec!["git".to_owned()];
+    amend_command.extend(amend);
+    let mut command = history_rebase(path, base)?;
+    command
+        .args(["--no-autosquash", "--autostash"])
+        .env("YAAN_REBASE_EXEC_AFTER", targets.join(" "))
+        .env("YAAN_REBASE_EXEC", shell_words::join(amend_command))
+        .env("GIT_EDITOR", "true");
+    Ok(command)
 }
 
 pub fn drop_commits(path: &Path, commits: &[String]) -> io::Result<Command> {
@@ -310,7 +436,24 @@ pub fn replace_message(path: &Path) -> io::Result<()> {
         .ok()
         .filter(|message| !message.trim().is_empty())
         .ok_or_else(|| io::Error::other("No rebase message supplied"))?;
-    fs::write(path, format!("{message}\n"))
+    fs::write(path, format!("{message}\n"))?;
+    let Some(editor) = env::var_os("YAAN_REBASE_EDITOR") else {
+        return Ok(());
+    };
+    // Run the editor the way Git does: through the shell, with the message
+    // file as its argument.
+    let mut script = editor;
+    script.push(" \"$@\"");
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("editor")
+        .arg(path)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("The editor exited with {status}")));
+    }
+    Ok(())
 }
 
 pub fn edit_todo(path: PathBuf) -> io::Result<()> {
@@ -333,6 +476,10 @@ pub fn edit_todo(path: PathBuf) -> io::Result<()> {
         .or_else(|_| env::var("YAAN_REBASE_EDIT").map(|target| (target, "edit")));
     if let Ok(targets) = env::var("YAAN_REBASE_DROP") {
         change_todos(&mut lines, targets.split_whitespace(), "drop")?;
+    } else if let Ok(targets) = env::var("YAAN_REBASE_EXEC_AFTER") {
+        let command = env::var("YAAN_REBASE_EXEC")
+            .map_err(|_| io::Error::other("No rebase command supplied"))?;
+        exec_after(&mut lines, targets.split_whitespace(), &command)?;
     } else if let Ok(boundary) = env::var("YAAN_REBASE_FIXUP_BOUNDARY") {
         place_stack_fixup(&mut lines, &boundary)?;
     } else if let Ok((target, action)) = automatic {
@@ -442,6 +589,35 @@ fn change_todos<'a>(
             remaining.remove(target);
             change(line, action);
         }
+    }
+    if !remaining.is_empty() {
+        return Err(io::Error::other(
+            "Selected commits were not found in the rebase plan",
+        ));
+    }
+    Ok(())
+}
+
+/// Insert `exec <command>` after each target's pick line.
+fn exec_after<'a>(
+    lines: &mut Vec<String>,
+    targets: impl IntoIterator<Item = &'a str>,
+    command: &str,
+) -> io::Result<()> {
+    let mut remaining: HashSet<_> = targets.into_iter().collect();
+    let mut index = 0;
+    while index < lines.len() {
+        let mut fields = lines[index].split_whitespace();
+        if matches!(fields.next(), Some("pick" | "p"))
+            && let Some(id) = fields.next()
+            && id.len() >= 4
+            && let Some(target) = remaining.iter().copied().find(|hash| hash.starts_with(id))
+        {
+            remaining.remove(target);
+            lines.insert(index + 1, format!("exec {command}"));
+            index += 1;
+        }
+        index += 1;
     }
     if !remaining.is_empty() {
         return Err(io::Error::other(

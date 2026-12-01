@@ -16,7 +16,7 @@ completion scripts.
 
 ```sh
 yaan                       # Open the current Git worktree
-yaan ~/Projects            # Find repositories in a workspace
+yaan ~/Projects            # Find repositories in a workspace (opens it if only one)
 yaan --recursive=4 ~/Code   # Scan through depth 4 (counting the .git entry)
 yaan --overview --dirty    # Start on the dashboard with the dirty filter
 yaan --panel commits       # Go straight to the commit graph
@@ -25,11 +25,15 @@ yaan --filter src          # Filter history to a path
 
 ## Workspace
 
-The **workspace** starts in live search. Type to filter, use ↑/↓ or Ctrl+N/P
-to select a repository, and press Enter to open it. Esc switches to normal
-mode for `j`/`k` and `gg`/`G`; `/` or `i` resumes search, Ctrl+W clears the
-query, and `q` quits in normal mode. Page Up/Down scrolls the selected repo
-preview.
+A directory that holds exactly one repository opens that repository
+directly; pass `--overview` (or `--dirty`) to see the workspace anyway.
+
+The **workspace** starts in normal mode: `j`/`k` or ↑/↓ select a repository,
+`gg`/`G` jump, Enter opens it, and `q` quits. Press `/` (or `i`) to search.
+While searching, type to filter, move with ↑/↓, Ctrl+N/P, or Ctrl+J/K, and
+clear the query with Ctrl+W. Enter or Esc returns to normal mode with the
+filter kept, so `j`/`k` move through the matches; Esc in normal mode clears
+the filter. Page Up/Down scrolls the selected repo preview.
 
 | Key | Action |
 |---|---|
@@ -45,20 +49,45 @@ upstream without force, skips divergent branches, and reports each result.
 
 ## Repository
 
-Use `j`/`k` or ↑/↓ to select a changed file, `gg`/`G` to jump, Tab to switch
-between unstaged and staged patches, and Ctrl+D/U to scroll. `s` and `u`
+The repository opens on a LazyGit-style overview. The left column stacks
+four windows: **[2] changed files**, **[3] branches**, **[4] recent
+commits**, and **[5] stash**. The focused window grows and the right pane
+previews its selection. `h`/`l` or ←/→ move between windows, Alt+1–5 jump to
+one, and `[`/`]` (or the window's Alt+number again) cycle its tabs: branches,
+remotes, and tags, or commits and the reflog. `j`/`k` move inside the focused
+window, Enter opens the selection's child list (a commit or stash's files, a
+branch's commits, a remote's branches), and Esc goes back to the overview.
+`+` shows the focused window full screen with all its actions. Space checks
+out the selected branch. `J`/`K`, Ctrl+D/U, and Page Up/Down scroll the right
+pane.
+
+The mouse works as in LazyGit: click a window or the window bar to focus it,
+click a row to select it, click the selected row to open it, and use the
+wheel over a list or the right pane to scroll. Set `gui.mouseEvents: false`
+(or `mouse_events = false` in native config) to keep the terminal's own text
+selection.
+
+Lists take Vim counts everywhere: `12j` and `12k` move twelve rows, and
+`12G` or `12gg` go to row 12. Plain digits are always counts, which is why
+window jumps use Alt.
+
+In the files window, use `j`/`k` or ↑/↓ to select a changed file, `gg`/`G`
+to jump, and Tab to switch between unstaged and staged patches. `s` and `u`
 stage and unstage the file; `c` commits the staged changes. `e` opens the
 selected file in the editor, and `P` opens its diff in the configured pager.
 
-- **File tree and ranges:** Press backtick (`` ` ``) to switch between flat
-  and tree views. Enter toggles the selected directory; `-` and `=` collapse
+- **File tree and ranges:** Changed files are grouped in a directory tree,
+  as in LazyGit; press backtick (`` ` ``) to switch to a flat list and back.
+  Space on a directory stages or unstages everything beneath it. Enter
+  toggles the selected directory; `-` and `=` collapse
   or expand the whole tree. Press `v` and move with `j`/`k` to select a range;
   press `v` again or Esc to clear it. Space stages the unstaged files in the
   selection, or unstages it if everything is staged. `s` and `u` explicitly
   stage and unstage. Selecting a directory includes its collapsed descendants.
-  To start in tree mode, set `show_file_tree = true` in native config or
-  `gui.showFileTree: true` in imported LazyGit YAML.
-- **Patch staging:** Press `p` on a changed file. Move with `j`/`k`, use `v`
+  To start with the flat list, set `show_file_tree = false` in native config
+  or `gui.showFileTree: false` in imported LazyGit YAML.
+- **Patch staging:** Press Enter (or `p`) on a changed file to move into its
+  diff. Move with `j`/`k`, use `v`
   to select a range, then press Space to apply it or `a` to apply the whole hunk.
   Tab switches between staging and unstaging.
 - **Merge conflicts:** Press Enter on a conflicted file. Use `j`/`k` to move
@@ -68,12 +97,15 @@ selected file in the editor, and `P` opens its diff in the configured pager.
   false` under `git:` in imported YAML to leave staging for later.
   Once the last conflict is staged, confirm or dismiss the prompt to continue
   the Git operation.
-- **Panels:** `b` branches, `l` commits, `t` tags, `z` stash, `w` worktrees,
-  `r` remotes, `S` submodules, `L` reflog. `/` filters a panel, `D` marks a
-  revision for comparison, and Enter opens a commit or stash's file list,
-  including any files saved with `git stash --include-untracked`.
-  On a remote, Enter lists its branches; `o` on a branch opens its history.
-  `+`/`_` resize the detail pane. In diff previews, Ctrl+W toggles whitespace
+- **Colors:** Changed files use LazyGit's colors: a green index column for staged
+  changes, a red worktree column for unstaged ones, and a green name only
+  when everything is staged. Directories in the tree turn yellow when mixed.
+- **Panels:** `b` branches, `t` tags, `z` stash, `w` worktrees, `r` remotes,
+  `S` submodules, and `L` reflog open full screen directly. `/` filters a
+  panel, `D` marks a revision for comparison, and Enter opens a commit or
+  stash's file list, including any files saved with `git stash
+  --include-untracked`. The commit list loads more history when you reach its
+  end. In a full-screen panel, `+`/`_` resize the detail pane. In diff previews, Ctrl+W toggles whitespace
   changes and `{`/`}` decrease or increase context.
 - **Actions:** Press `m`, then `/` to find Git actions for the current
   selection. That includes branch switching, merge, stash, fetch/pull/push,
@@ -116,6 +148,19 @@ actions can copy the subject, full message, or author. LazyGit YAML settings
 `git.commitPrefix`, `git.commitPrefixes`, `git.commit.autoWrapCommitMessage`,
 `git.commit.autoWrapWidth`, `os.copyToClipboardCmd`, and `os.readFromClipboardCmd`
 are supported.
+
+**Reword commit** in a commit's actions menu opens the same form with that
+commit's full message. Lines that auto-wrapping produced are joined again, so
+an edited description reflows; deliberate line breaks and trailers stay.
+Ctrl+S saves the message and Ctrl+E opens it in Git's editor first. HEAD is
+amended with `--only`, leaving the index alone; older commits, including the
+root, are reworded through a rebase that autostashes local changes and honors
+`rebase.updateRefs`. Rewording never reads or changes the new-commit draft.
+
+The commit actions menu can also change the author of the selected commit or
+`v` range (`Name <email>`), reset it to your configured identity, or add a
+`Co-authored-by` trailer to each commit. HEAD alone is amended in place;
+older commits go through the same autostashing rebase.
 
 `?` lists keys, Ctrl+R refreshes, and Esc returns to the previous view. Use
 `:` to run a shell command in the repository. ↑/↓ recall commands from this

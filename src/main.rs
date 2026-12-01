@@ -24,14 +24,16 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitCode},
     rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 use clap::{CommandFactory, Parser, ValueEnum};
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers,
     },
     execute,
     terminal::{EnterAlternateScreen, enable_raw_mode},
@@ -335,11 +337,25 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         .or_else(|| (config.recursive && args.git_dir.is_none()).then_some(None))
         .map(|depth| depth.unwrap_or(config.max_depth));
     let dirty = args.dirty || (config.dirty && args.git_dir.is_none());
-    let root = if args.overview || dirty || recursive.is_some() {
+    let mut root = if args.overview || dirty || recursive.is_some() {
         None
     } else {
         git::worktree(&directory)?
     };
+    // A workspace holding a single repository opens it directly; the
+    // overview only helps when there is something to choose between.
+    if root.is_none() && !args.overview && !args.dirty && args.git_dir.is_none() {
+        let scan = git::Scan {
+            recursive,
+            max_depth: config.max_depth,
+            jobs: config.jobs,
+        };
+        if let (repos, _) = git::scan(&directory, scan)
+            && let [repo] = repos.as_slice()
+        {
+            root = Some(repo.path.clone());
+        }
+    }
     if args.git_dir.is_some() && root.is_none() {
         return Err("the specified Git directory could not be opened as a worktree".into());
     }
@@ -386,6 +402,10 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let result = (|| -> io::Result<()> {
         let _event_modes = EventModes;
         execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange)?;
+        if config.mouse_events {
+            MOUSE.store(true, Ordering::Relaxed);
+            execute!(io::stdout(), EnableMouseCapture)?;
+        }
         let mut fetch = None;
         let mut fetch_interval = 0;
         let mut refresh_interval = Duration::ZERO;
@@ -491,6 +511,19 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             }
             let key = match event {
                 Event::Key(key) => key,
+                Event::Mouse(mouse) => {
+                    let key = if let Some(repository) = &mut repository {
+                        repository.mouse(mouse)
+                    } else {
+                        dashboard
+                            .as_mut()
+                            .and_then(|dashboard| dashboard.mouse(mouse))
+                    };
+                    match key {
+                        Some(key) => key,
+                        None => continue,
+                    }
+                }
                 Event::Paste(text) => {
                     if let Some(repository) = &mut repository {
                         repository.paste(&text);
@@ -599,7 +632,12 @@ fn run_foreground(
     terminal: &mut ratatui::DefaultTerminal,
     command: Command,
 ) -> io::Result<io::Result<()>> {
-    execute!(io::stdout(), DisableFocusChange, DisableBracketedPaste)?;
+    execute!(
+        io::stdout(),
+        DisableFocusChange,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    )?;
     ratatui::try_restore()?;
     let result = run_command(command);
     enable_raw_mode()?;
@@ -609,15 +647,27 @@ fn run_foreground(
         EnableBracketedPaste,
         EnableFocusChange
     )?;
+    if MOUSE.load(Ordering::Relaxed) {
+        execute!(io::stdout(), EnableMouseCapture)?;
+    }
     terminal.clear()?;
     Ok(result)
 }
+
+/// Whether mouse capture is on, so it can be restored after a foreground
+/// command hands the terminal back.
+static MOUSE: AtomicBool = AtomicBool::new(false);
 
 struct EventModes;
 
 impl Drop for EventModes {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), DisableFocusChange, DisableBracketedPaste);
+        let _ = execute!(
+            io::stdout(),
+            DisableFocusChange,
+            DisableBracketedPaste,
+            DisableMouseCapture
+        );
     }
 }
 
@@ -650,6 +700,8 @@ fn typed_character(key: KeyEvent) -> Option<char> {
 struct Navigation {
     state: ListState,
     pending_g: bool,
+    /// A Vim count typed before a motion, such as the 12 in `12j`.
+    count: Option<usize>,
 }
 
 impl Navigation {
@@ -658,23 +710,43 @@ impl Navigation {
             .select(len.checked_sub(1).map(|last| index.min(last)));
     }
 
+    /// Handle Vim motions with an optional count: `12j`, `5k`, `20G`,
+    /// `20gg`, `gg`, and `G`. Returns whether the key was used.
     fn handle(&mut self, key: KeyEvent, len: usize) -> bool {
         let pending_g = std::mem::take(&mut self.pending_g);
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
         {
+            self.count = None;
             return false;
         }
+        if let KeyCode::Char(digit @ '0'..='9') = key.code
+            && (digit != '0' || self.count.is_some())
+        {
+            let value = digit.to_digit(10).unwrap_or_default() as usize;
+            self.count = Some(
+                self.count
+                    .unwrap_or_default()
+                    .saturating_mul(10)
+                    .saturating_add(value),
+            );
+            return true;
+        }
+        let count = self.count.take();
+        let steps = count.unwrap_or(1);
         let current = self.state.selected().unwrap_or_default();
+        // With a count, G and gg go to that line (counting from 1).
+        let line = count.map(|line| line.saturating_sub(1));
         let next = match key.code {
-            KeyCode::Up | KeyCode::Char('k') => current.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => current.saturating_add(1),
+            KeyCode::Up | KeyCode::Char('k') => current.saturating_sub(steps),
+            KeyCode::Down | KeyCode::Char('j') => current.saturating_add(steps),
             KeyCode::Home => 0,
-            KeyCode::End | KeyCode::Char('G') => len.saturating_sub(1),
-            KeyCode::Char('g') if pending_g => 0,
+            KeyCode::End | KeyCode::Char('G') => line.unwrap_or(len.saturating_sub(1)),
+            KeyCode::Char('g') if pending_g => line.unwrap_or(0),
             KeyCode::Char('g') => {
                 self.pending_g = true;
+                self.count = count;
                 return true;
             }
             _ => return false,

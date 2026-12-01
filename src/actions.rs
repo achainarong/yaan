@@ -26,6 +26,9 @@ pub enum Operation {
     CreateFixup,
     DropCommits,
     RevertCommits,
+    ResetAuthor,
+    SetAuthor,
+    AddCoAuthorToCommits,
     Push,
     PushSetUpstream,
     PullSetUpstream,
@@ -479,6 +482,24 @@ const COMMIT: &[Spec] = &[
         false,
     ),
     special(
+        "Reset author of selected commits to you",
+        Operation::ResetAuthor,
+        None,
+        false,
+    ),
+    special(
+        "Change author of selected commits",
+        Operation::SetAuthor,
+        Some("Author (Name <email>)"),
+        false,
+    ),
+    special(
+        "Add co-author to selected commits",
+        Operation::AddCoAuthorToCommits,
+        Some("Co-author (Name <email>)"),
+        false,
+    ),
+    special(
         "Open commit in browser",
         Operation::OpenCommitInBrowser,
         None,
@@ -523,8 +544,8 @@ const COMMIT: &[Spec] = &[
     special(
         "Reword commit",
         Operation::RebaseEdit("reword"),
-        Some("New commit message"),
-        true,
+        None,
+        false,
     ),
     special(
         "Amend an older commit with staged changes",

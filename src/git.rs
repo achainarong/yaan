@@ -481,25 +481,6 @@ pub fn operation(path: &Path) -> Option<Operation> {
     .map(|(_, operation)| operation)
 }
 
-pub fn history(path: &Path) -> Result<String> {
-    let output = command(path)
-        .args([
-            "log",
-            "-8",
-            "--no-color",
-            "--no-notes",
-            "--no-decorate",
-            "--no-show-signature",
-            "--format=%h  %s",
-        ])
-        .output()?;
-    Ok(String::from_utf8_lossy(&checked(output)?)
-        .lines()
-        .map(label)
-        .collect::<Vec<_>>()
-        .join("\n"))
-}
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiffOptions {
     pub ignore_whitespace: bool,
@@ -1230,7 +1211,10 @@ mod tests {
         let clean = status(root, true).unwrap();
         assert!(clean.has_head);
         assert!(clean.changes.is_empty());
-        assert!(history(root).unwrap().contains("first commit"));
+        assert_eq!(
+            text(root, ["log", "-1", "--format=%s"]).unwrap(),
+            "first commit"
+        );
     }
 
     #[test]

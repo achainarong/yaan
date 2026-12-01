@@ -91,6 +91,7 @@ pub struct Config {
     pub fetch_interval: u64,
     pub show_command_log: bool,
     pub show_file_tree: bool,
+    pub mouse_events: bool,
     pub diff_options: crate::git::DiffOptions,
     pub auto_stage_conflicts: bool,
     pub custom_commands: Vec<CustomCommand>,
@@ -142,7 +143,8 @@ impl Default for Config {
             refresh_interval: 0,
             fetch_interval: 0,
             show_command_log: true,
-            show_file_tree: false,
+            show_file_tree: true,
+            mouse_events: true,
             diff_options: Default::default(),
             auto_stage_conflicts: true,
             custom_commands: Vec::new(),
@@ -477,6 +479,7 @@ impl Config {
                 "show_file_tree" => {
                     config.show_file_tree = scalar.parse().map_err(|_| invalid())?
                 }
+                "mouse_events" => config.mouse_events = scalar.parse().map_err(|_| invalid())?,
                 "refresh_interval" => {
                     config.refresh_interval = scalar.parse().map_err(|_| invalid())?
                 }
@@ -540,6 +543,7 @@ impl Config {
         for (setting, field) in [
             (&gui["showCommandLog"], &mut self.show_command_log),
             (&gui["showFileTree"], &mut self.show_file_tree),
+            (&gui["mouseEvents"], &mut self.mouse_events),
             (
                 &git["commit"]["autoWrapCommitMessage"],
                 &mut self.wrap_commit_message,

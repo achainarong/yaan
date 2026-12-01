@@ -7,10 +7,10 @@ use std::{
     thread,
 };
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, List, ListItem, Paragraph},
@@ -45,6 +45,9 @@ pub struct Dashboard {
     report_nav: Navigation,
     confirm_sync: bool,
     notice: Option<String>,
+    /// The repository rows and preview drawn in the last frame.
+    rows_area: Rect,
+    preview_area: Rect,
 }
 
 impl Dashboard {
@@ -66,7 +69,7 @@ impl Dashboard {
             config,
             session_mode,
             dirty,
-            searching: true,
+            searching: false,
             query: String::new(),
             repos: Vec::new(),
             issues: Vec::new(),
@@ -79,6 +82,8 @@ impl Dashboard {
             report_nav: Navigation::default(),
             confirm_sync: false,
             notice: None,
+            rows_area: Rect::default(),
+            preview_area: Rect::default(),
         };
         dashboard.refresh();
         dashboard
@@ -229,6 +234,49 @@ impl Dashboard {
         }
     }
 
+    /// Wheel turns move through the repositories or scroll the preview, a
+    /// click selects a repository, and clicking the selected one returns
+    /// Enter to open it.
+    pub fn mouse(&mut self, event: MouseEvent) -> Option<KeyEvent> {
+        if self.report.is_some() || self.confirm_sync || self.busy() {
+            return None;
+        }
+        let position = Position::new(event.column, event.row);
+        let wheel = match event.kind {
+            MouseEventKind::ScrollDown => 1,
+            MouseEventKind::ScrollUp => -1,
+            MouseEventKind::Down(MouseButton::Left) => 0,
+            _ => return None,
+        };
+        if self.preview_area.contains(position) {
+            self.preview_offset = self.preview_offset.saturating_add_signed(wheel * 3);
+            return None;
+        }
+        if !self.rows_area.contains(position) {
+            return None;
+        }
+        if wheel != 0 {
+            let code = if wheel > 0 {
+                KeyCode::Down
+            } else {
+                KeyCode::Up
+            };
+            self.nav
+                .handle(KeyEvent::new(code, KeyModifiers::NONE), self.visible.len());
+            return None;
+        }
+        let index = self.nav.state.offset() + usize::from(event.row - self.rows_area.y);
+        if index >= self.visible.len() {
+            return None;
+        }
+        if self.nav.state.selected() == Some(index) {
+            self.searching = false;
+            return Some(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        self.nav.select(index, self.visible.len());
+        None
+    }
+
     pub fn handle(&mut self, key: KeyEvent) -> Action {
         if let Some(report) = &self.report {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter)
@@ -266,6 +314,12 @@ impl Dashboard {
             } else {
                 self.preview_offset.saturating_add(8)
             };
+            return Action::Stay;
+        }
+        // Enter accepts the search like Vim's `/`, leaving the filtered list
+        // in normal mode; a second Enter opens the selection.
+        if self.searching && key.code == KeyCode::Enter {
+            self.searching = false;
             return Action::Stay;
         }
         if let Some(path) = self.selected().map(|repo| repo.path.clone()) {
@@ -318,8 +372,8 @@ impl Dashboard {
             return Action::Stay;
         }
         if self.searching {
-            if control(key, 'n') || control(key, 'p') {
-                let code = if control(key, 'n') {
+            if ['n', 'p', 'j', 'k'].into_iter().any(|ch| control(key, ch)) {
+                let code = if control(key, 'n') || control(key, 'j') {
                     KeyCode::Down
                 } else {
                     KeyCode::Up
@@ -415,6 +469,8 @@ impl Dashboard {
         };
         let [columns, rows] =
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(table);
+        self.rows_area = rows;
+        self.preview_area = preview;
         let widths = self.config.widths;
         let headers: String = ["Repository", "Changes", "Branch", "Updated", "Last commit"]
             .into_iter()
@@ -497,7 +553,7 @@ impl Dashboard {
             );
         }
         let keys = if self.searching {
-            " type search · ↑/↓ or ^N/^P move · Enter open · Esc normal · ^D dirty · ^R refresh"
+            " type search · ↑/↓ or ^N/^P move · Enter/Esc normal mode · ^W clear · ^D dirty · ^R refresh"
         } else {
             " j/k move · gg/G jump · Enter open · / search · ^D dirty · ^R refresh · q quit"
         };
