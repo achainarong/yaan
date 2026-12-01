@@ -48,6 +48,17 @@ pub struct Dashboard {
     /// The repository rows and preview drawn in the last frame.
     rows_area: Rect,
     preview_area: Rect,
+    /// Keys go to the preview, which lists the selected repository's
+    /// changed files with the selected file's diff below.
+    preview_focus: bool,
+    /// The preview fills the screen (`+`).
+    preview_zoom: bool,
+    /// Changed files (status, path) of the repository the preview shows.
+    changes: Vec<(String, String, bool)>,
+    change_nav: Navigation,
+    change_diff: Vec<String>,
+    diff_offset: usize,
+    diff_page: usize,
 }
 
 impl Dashboard {
@@ -84,6 +95,13 @@ impl Dashboard {
             notice: None,
             rows_area: Rect::default(),
             preview_area: Rect::default(),
+            preview_focus: false,
+            preview_zoom: false,
+            changes: Vec::new(),
+            change_nav: Navigation::default(),
+            change_diff: Vec::new(),
+            diff_offset: 0,
+            diff_page: 1,
         };
         dashboard.refresh();
         dashboard
@@ -249,7 +267,13 @@ impl Dashboard {
             _ => return None,
         };
         if self.preview_area.contains(position) {
-            self.preview_offset = self.preview_offset.saturating_add_signed(wheel * 3);
+            if wheel == 0 && !self.preview_focus {
+                self.focus_preview();
+            } else if self.preview_focus {
+                self.diff_offset = self.diff_offset.saturating_add_signed(wheel as isize * 3);
+            } else {
+                self.preview_offset = self.preview_offset.saturating_add_signed(wheel * 3);
+            }
             return None;
         }
         if !self.rows_area.contains(position) {
@@ -277,6 +301,95 @@ impl Dashboard {
         None
     }
 
+    /// Move into the preview and list the selected repository's changes,
+    /// as if it were open.
+    fn focus_preview(&mut self) {
+        let Some(path) = self.selected().map(|repo| repo.path.clone()) else {
+            return;
+        };
+        self.changes = match git::status(&path, true) {
+            Ok(status) => status
+                .changes
+                .iter()
+                .map(|change| {
+                    (
+                        format!("{}{}", change.index, change.working),
+                        change.path.to_string_lossy().into_owned(),
+                        change.untracked(),
+                    )
+                })
+                .collect(),
+            Err(error) => {
+                self.notice = Some(format!("Cannot read changes: {error}"));
+                return;
+            }
+        };
+        self.preview_focus = true;
+        self.change_nav = Navigation::default();
+        self.change_nav.select(0, self.changes.len());
+        self.load_change_diff();
+    }
+
+    /// The selected file's staged and unstaged changes against HEAD (or the
+    /// whole file when it is untracked).
+    fn load_change_diff(&mut self) {
+        self.diff_offset = 0;
+        let (Some(repo), Some((_, file, untracked))) = (
+            self.selected().map(|repo| repo.path.clone()),
+            self.change_nav
+                .state
+                .selected()
+                .and_then(|index| self.changes.get(index)),
+        ) else {
+            self.change_diff = vec!["No changes".into()];
+            return;
+        };
+        let mut command = git::command(&repo);
+        if *untracked {
+            command.args(["diff", "--no-color", "--no-index", "--", "/dev/null", file]);
+        } else {
+            command.args(["diff", "--no-color", "HEAD", "--", file]);
+        }
+        self.change_diff = match command.output() {
+            Ok(output) => String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+            Err(error) => vec![format!("Cannot read diff: {error}")],
+        };
+        if self.change_diff.is_empty() {
+            self.change_diff = vec!["No textual changes".into()];
+        }
+    }
+
+    /// Keys while the preview has focus; `None` lets the dashboard handle
+    /// the key (Enter opens the repository, Ctrl shortcuts still work).
+    fn handle_preview(&mut self, key: KeyEvent) -> Option<Action> {
+        let page = self.diff_page.max(1);
+        match (key.code, crate::typed_character(key)) {
+            (KeyCode::Left | KeyCode::Esc | KeyCode::Tab, _) | (_, Some('h' | 'q')) => {
+                self.preview_focus = false;
+            }
+            (_, Some('+')) => self.preview_zoom = !self.preview_zoom,
+            (_, Some('J')) => self.diff_offset = self.diff_offset.saturating_add(3),
+            (_, Some('K')) => self.diff_offset = self.diff_offset.saturating_sub(3),
+            (KeyCode::PageDown, _) => self.diff_offset = self.diff_offset.saturating_add(page),
+            (KeyCode::PageUp, _) => self.diff_offset = self.diff_offset.saturating_sub(page),
+            _ if control(key, 'd') => self.diff_offset = self.diff_offset.saturating_add(page / 2),
+            _ if control(key, 'u') => self.diff_offset = self.diff_offset.saturating_sub(page / 2),
+            _ => {
+                let previous = self.change_nav.state.selected();
+                if !self.change_nav.handle(key, self.changes.len()) {
+                    return None;
+                }
+                if self.change_nav.state.selected() != previous {
+                    self.load_change_diff();
+                }
+            }
+        }
+        Some(Action::Stay)
+    }
+
     pub fn handle(&mut self, key: KeyEvent) -> Action {
         if let Some(report) = &self.report {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter)
@@ -299,6 +412,11 @@ impl Dashboard {
                 self.start_batch(true);
             }
             return Action::Stay;
+        }
+        if self.preview_focus
+            && let Some(action) = self.handle_preview(key)
+        {
+            return action;
         }
         if control(key, 's') {
             self.confirm_sync = true;
@@ -392,6 +510,12 @@ impl Dashboard {
                 self.query.push(ch);
                 self.filter(None);
             }
+        } else if matches!(key.code, KeyCode::Right | KeyCode::Tab)
+            || crate::typed_character(key) == Some('l')
+        {
+            self.focus_preview();
+        } else if crate::typed_character(key) == Some('+') {
+            self.preview_zoom = !self.preview_zoom;
         } else if !self.nav.handle(key, self.visible.len())
             && let Some(ch @ ('/' | 'i' | 'q')) = crate::typed_character(key)
         {
@@ -452,7 +576,9 @@ impl Dashboard {
             );
             return;
         }
-        let [table, preview] = if self.config.preview == 0 {
+        let [table, preview] = if self.preview_zoom {
+            Layout::horizontal([Constraint::Length(0), Constraint::Fill(1)]).areas(contents)
+        } else if self.config.preview == 0 {
             Layout::horizontal([Constraint::Fill(1), Constraint::Length(0)]).areas(contents)
         } else if contents.width >= 110 {
             Layout::horizontal([
@@ -532,7 +658,9 @@ impl Dashboard {
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
             frame.render_stateful_widget(list, rows, &mut self.nav.state);
         }
-        if preview.width > 0 && preview.height > 0 {
+        if self.preview_focus && preview.width > 0 && preview.height > 0 {
+            self.draw_changes(frame, preview);
+        } else if preview.width > 0 && preview.height > 0 {
             self.ensure_preview();
             let text = self.preview.as_ref().map_or_else(
                 || "Select a repository".into(),
@@ -555,7 +683,7 @@ impl Dashboard {
         let keys = if self.searching {
             " type search · ↑/↓ or ^N/^P move · Enter/Esc normal mode · ^W clear · ^D dirty · ^R refresh"
         } else {
-            " j/k move · gg/G jump · Enter open · / search · ^D dirty · ^R refresh · q quit"
+            " j/k move · l preview changes · + zoom preview · Enter open · / search · ^D dirty · q quit"
         };
         let tools = [
             ("Enter open", 0),
@@ -598,6 +726,73 @@ impl Dashboard {
             ));
         }
         frame.render_widget(Paragraph::new(lines), footer);
+    }
+}
+
+impl Dashboard {
+    /// The focused preview: the repository's changed files on top and the
+    /// selected file's diff below.
+    fn draw_changes(&mut self, frame: &mut Frame, area: Rect) {
+        let focus = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+        // Zoomed (or wide enough), files sit on the left and the diff on the
+        // right, like the repository view; otherwise files stack above.
+        let [files, diff] = if self.preview_zoom || area.width >= 140 {
+            Layout::horizontal([Constraint::Percentage(30), Constraint::Fill(1)]).areas(area)
+        } else {
+            let list_height = u16::try_from(self.changes.len())
+                .unwrap_or(u16::MAX)
+                .saturating_add(2)
+                .clamp(3, (area.height / 3).max(3));
+            Layout::vertical([Constraint::Length(list_height), Constraint::Fill(1)]).areas(area)
+        };
+        let name = self.selected().map_or_else(String::new, |repo| {
+            git::label(&self.relative_path(&repo.path).to_string_lossy())
+        });
+        let items: Vec<_> = self
+            .changes
+            .iter()
+            .map(|(status, path, _)| {
+                let color = if status.starts_with('?') || !status.ends_with('.') {
+                    Color::Red
+                } else {
+                    Color::Green
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{status} "), Color::Yellow),
+                    Span::styled(git::label(path), color),
+                ]))
+            })
+            .collect();
+        let title = if items.is_empty() {
+            format!("{name} · no changes · h back")
+        } else {
+            format!(
+                "{name} · {} changed · j/k file · h back · + zoom · Enter open",
+                items.len()
+            )
+        };
+        let list = List::new(items)
+            .block(Block::bordered().border_style(focus).title(title))
+            .highlight_symbol("› ")
+            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        frame.render_stateful_widget(list, files, &mut self.change_nav.state);
+        self.diff_page = usize::from(diff.height.saturating_sub(2)).max(1);
+        let rows = git::diff_lines(
+            self.change_diff.iter().map(String::as_str),
+            diff.width.saturating_sub(2),
+        );
+        self.diff_offset = self
+            .diff_offset
+            .min(rows.len().saturating_sub(self.diff_page));
+        let lines: Vec<_> = rows
+            .into_iter()
+            .skip(self.diff_offset)
+            .take(self.diff_page)
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines).block(Block::bordered().title("Diff · J/K PgUp/PgDn scroll")),
+            diff,
+        );
     }
 }
 

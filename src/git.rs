@@ -1171,6 +1171,57 @@ pub fn diff_lines<'a>(
     output
 }
 
+/// Mark each case-insensitive occurrence of `query` in a rendered line.
+pub fn highlight(line: ratatui::text::Line<'static>, query: &str) -> ratatui::text::Line<'static> {
+    use ratatui::{
+        style::{Color, Style},
+        text::{Line, Span},
+    };
+    let mark = Style::new().fg(Color::Black).bg(Color::Yellow);
+    let mut spans = Vec::new();
+    for span in line.spans {
+        let text = span.content.to_string();
+        let lower = text.to_lowercase();
+        // Lowercasing can change byte lengths; only split when it doesn't.
+        if lower.len() != text.len() || !lower.contains(query) {
+            spans.push(span);
+            continue;
+        }
+        let mut start = 0;
+        for (index, _) in lower.match_indices(query) {
+            if index > start {
+                spans.push(Span::styled(text[start..index].to_owned(), span.style));
+            }
+            spans.push(Span::styled(
+                text[index..index + query.len()].to_owned(),
+                mark,
+            ));
+            start = index + query.len();
+        }
+        if start < text.len() {
+            spans.push(Span::styled(text[start..].to_owned(), span.style));
+        }
+    }
+    Line::from(spans).style(line.style)
+}
+
+/// Rows of rendered lines containing `query` (already lowercase).
+pub fn matching_rows(lines: &[ratatui::text::Line<'_>], query: &str) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            let text: String = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            text.to_lowercase().contains(query)
+        })
+        .map(|(row, _)| row)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

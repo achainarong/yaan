@@ -3,9 +3,10 @@ use std::{process::Command, rc::Rc};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::Rect,
     style::{Color, Modifier, Style},
-    widgets::{Block, List, ListItem, Paragraph},
+    text::Line,
+    widgets::{Block, BorderType, Clear, List, ListItem, Paragraph},
 };
 
 use crate::{
@@ -28,6 +29,7 @@ pub enum Operation {
     RevertCommits,
     ResetAuthor,
     SetAuthor,
+    Discard { unstaged_only: bool },
     AddCoAuthorToCommits,
     Push,
     PushSetUpstream,
@@ -802,6 +804,32 @@ const COMMIT_FILE: &[Spec] = &[git_op(
 )];
 
 impl Actions {
+    /// LazyGit's `d` in the files window: discard the selected files'
+    /// changes, all of them or only the unstaged part.
+    pub fn discard(config: Rc<Config>, target: Option<Item>) -> Self {
+        let mut menu = Self::new(None, target, config);
+        menu.menu.specs = vec![
+            special(
+                "Discard all changes (staged and unstaged)",
+                Operation::Discard {
+                    unstaged_only: false,
+                },
+                None,
+                true,
+            ),
+            special(
+                "Discard unstaged changes",
+                Operation::Discard {
+                    unstaged_only: true,
+                },
+                None,
+                true,
+            ),
+        ];
+        menu.reset_selection();
+        menu
+    }
+
     pub fn commit_message(config: Rc<Config>, has_text: bool) -> Self {
         let mut menu = Self::new(None, None, config);
         menu.menu.specs = vec![
@@ -1144,7 +1172,7 @@ impl Actions {
                 }
                 self.confirming = false;
                 self.pending = None;
-            } else if typed_character(key) == Some('y')
+            } else if (typed_character(key) == Some('y') || key.code == KeyCode::Enter)
                 && let Some((spec, value)) = self.pending.take()
             {
                 if let Some(command) = self.force_push.take() {
@@ -1221,9 +1249,49 @@ impl Actions {
         Action::Stay
     }
 
+    /// Draw the menu, or its prompt or confirmation, as a centered popup
+    /// over the current view, like LazyGit.
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
-        let [list_area, instruction] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas(area);
+        let border = Style::new().fg(Color::Cyan);
+        if let Some((spec, value)) = &self.pending {
+            let label = self.label(*spec).to_owned();
+            let context = self.target.as_ref().map_or("", |item| item.name.as_str());
+            let (body, keys) = if self.confirming {
+                let mut body = vec![Line::from(format!(
+                    "{label}{}{}?",
+                    if context.is_empty() { "" } else { ": " },
+                    git::label(context)
+                ))];
+                if !value.is_empty() {
+                    body.push(Line::styled(git::label(value), Color::Cyan));
+                }
+                (body, " y confirm · Enter confirm · Esc cancel ")
+            } else {
+                (
+                    vec![
+                        Line::styled(spec.input.unwrap_or_default().to_owned(), Color::DarkGray),
+                        Line::from(format!("{}▏", git::label(value))),
+                    ],
+                    " Enter continue · Esc cancel ",
+                )
+            };
+            let popup = centered(area, 72, u16::try_from(body.len()).unwrap_or(2) + 4);
+            frame.render_widget(Clear, popup);
+            frame.render_widget(
+                Paragraph::new(body)
+                    .wrap(ratatui::widgets::Wrap { trim: false })
+                    .block(
+                        Block::bordered()
+                            .border_type(BorderType::Rounded)
+                            .border_style(border)
+                            .title(Line::styled(format!(" {label} "), Modifier::BOLD))
+                            .title_bottom(Line::styled(keys, Color::DarkGray))
+                            .padding(ratatui::widgets::Padding::horizontal(1)),
+                    ),
+                popup,
+            );
+            return;
+        }
         let items: Vec<_> = self
             .filtered()
             .map(|spec| ListItem::new(self.label(spec).to_owned()))
@@ -1232,29 +1300,25 @@ impl Actions {
             || "Git actions · / filter".into(),
             |text| format!("Git actions · /{text}"),
         );
+        let height = u16::try_from(items.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(2);
+        let popup = centered(area, 80, height.max(5));
         let list = List::new(items)
-            .block(Block::bordered().title(title))
+            .block(
+                Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(border)
+                    .title(title)
+                    .title_bottom(Line::styled(
+                        " j/k move · Enter choose · Esc back ",
+                        Color::DarkGray,
+                    )),
+            )
             .highlight_symbol("› ")
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-        frame.render_stateful_widget(list, list_area, &mut self.menu.nav.state);
-        let prompt = match &self.pending {
-            Some((spec, value)) if self.confirming => {
-                let context = self.target.as_ref().map_or("", |item| item.name.as_str());
-                format!(
-                    " {}  {}\n {}\n y confirm · Esc cancel",
-                    self.label(*spec),
-                    git::label(context),
-                    git::label(value)
-                )
-            }
-            Some((spec, value)) => format!(
-                " {}: {}\n Enter continue · Esc cancel",
-                spec.input.unwrap_or_default(),
-                git::label(value)
-            ),
-            None => " j/k move · Enter choose · Esc back".into(),
-        };
-        frame.render_widget(Paragraph::new(prompt).style(Color::Cyan), instruction);
+        frame.render_widget(Clear, popup);
+        frame.render_stateful_widget(list, popup, &mut self.menu.nav.state);
     }
 }
 
@@ -1296,5 +1360,19 @@ impl Request {
                 .to_owned())
             })
             .collect()
+    }
+}
+
+/// A rectangle of at most `width` by `height`, centered in `area`.
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width
+        .min(area.width.saturating_sub(4))
+        .max(area.width.min(20));
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 3,
+        width,
+        height,
     }
 }

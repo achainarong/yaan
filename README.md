@@ -35,6 +35,12 @@ clear the query with Ctrl+W. Enter or Esc returns to normal mode with the
 filter kept, so `j`/`k` move through the matches; Esc in normal mode clears
 the filter. Page Up/Down scrolls the selected repo preview.
 
+Press `l`, →, or Tab to move into the preview: it lists the repository's
+changed files as if it were open, with the selected file's diff below. `j`/`k`
+pick a file, `J`/`K` or Page Up/Down scroll the diff, `+` makes the preview
+fill the screen, and `h`, ←, or Esc go back to the list. Enter opens the
+repository. Clicking the preview focuses it; the wheel scrolls it.
+
 | Key | Action |
 |---|---|
 | Ctrl+D / Ctrl+R | Toggle dirty filtering / rescan |
@@ -85,7 +91,16 @@ In the files window, use `j`/`k` or ↑/↓ to select a changed file, `gg`/`G`
 to jump, and Tab to switch between unstaged and staged patches. `/` searches
 the diff on the right: type a keyword and press Enter to jump to the first
 match (matches are highlighted), `n`/`N` go to the next or previous match and
-wrap around, and Esc clears the search. `s` and `u`
+wrap around, and Esc clears the search. `d` discards the selected file, every
+file under a selected directory, or a `v` range: choose **Discard all changes**
+(unstages, restores tracked files from HEAD, deletes new and untracked files)
+or **Discard unstaged changes** (keeps what is staged), then confirm.
+
+In the branches, commits, and stash windows (and their full-screen panels),
+Tab moves focus into the right pane: `j`/`k` and `J`/`K` scroll, `/` searches
+with `n`/`N`, and Esc or Tab returns to the list. The actions menu, its
+prompts, and confirmations open as centered popups over the current view;
+`y` or Enter confirms. `s` and `u`
 stage and unstage the file; `c` commits the staged changes. `e` opens the
 selected file in the editor, and `O` opens its diff in the configured pager.
 As in LazyGit, `p` pulls and `P` pushes the current branch from any window

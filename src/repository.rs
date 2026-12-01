@@ -796,19 +796,10 @@ impl Repository {
             return Vec::new();
         };
         let query = query.to_lowercase();
-        git::diff_lines(self.diff.iter().map(String::as_str), 1)
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| {
-                let text: String = line
-                    .spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect();
-                text.to_lowercase().contains(&query)
-            })
-            .map(|(row, _)| row)
-            .collect()
+        git::matching_rows(
+            &git::diff_lines(self.diff.iter().map(String::as_str), 1),
+            &query,
+        )
     }
 
     /// Scroll to the next (or previous) match, wrapping around. `start`
@@ -847,6 +838,81 @@ impl Repository {
             ),
             Color::Cyan,
         ));
+    }
+
+    /// Discard the selected files' changes (a file, a directory's files, or
+    /// a `v` range). Everything: unstage, restore tracked paths from HEAD,
+    /// and delete paths HEAD doesn't have. Unstaged only: restore the
+    /// worktree from the index and delete untracked paths.
+    fn discard(&mut self, unstaged_only: bool) -> io::Result<()> {
+        let status = self
+            .status
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Repository status is unavailable"))?;
+        let targets = self.files.targets(&status.changes);
+        if targets.is_empty() {
+            return Err(io::Error::other("Select a changed file"));
+        }
+        if targets.iter().any(|change| change.conflicted()) {
+            return Err(io::Error::other(
+                "Resolve conflicts before discarding these files",
+            ));
+        }
+        let mut restore = Vec::new();
+        let mut remove = Vec::new();
+        let mut unstage = Vec::new();
+        for change in targets {
+            let path = change.path.clone();
+            if change.untracked() {
+                remove.push(path);
+            } else if unstaged_only {
+                if change.working != '.' {
+                    restore.push(path);
+                }
+            } else {
+                unstage.push(path.clone());
+                if let Some(original) = change.previous_path() {
+                    unstage.push(original.to_path_buf());
+                    restore.push(original.to_path_buf());
+                    remove.push(path);
+                } else if matches!(change.index, 'A' | 'C') {
+                    remove.push(path);
+                } else {
+                    restore.push(path);
+                }
+            }
+        }
+        let run = |log: &mut Log, args: &[&str], paths: &[PathBuf], label: &str| {
+            if paths.is_empty() {
+                return Ok(());
+            }
+            log.run_git(
+                git::literal_command(&self.root)
+                    .args(args)
+                    .arg("--")
+                    .args(paths),
+                label,
+            )
+            .map(|_| ())
+        };
+        let mut log = std::mem::take(&mut self.command_log);
+        let result = (|| {
+            run(
+                &mut log,
+                &["restore", "--staged"],
+                &unstage,
+                "Unstage discarded files",
+            )?;
+            let restore_args: &[&str] = if unstaged_only {
+                &["restore", "--worktree"]
+            } else {
+                &["restore", "--source=HEAD", "--worktree"]
+            };
+            run(&mut log, restore_args, &restore, "Discard file changes")?;
+            run(&mut log, &["clean", "-f"], &remove, "Delete new files")
+        })();
+        self.command_log = log;
+        result
     }
 
     /// LazyGit's one-key actions on the selection of the active panel:
@@ -1258,6 +1324,7 @@ impl Repository {
                 let mut command = rebase::amend_author(&self.root, &commits, &change)?;
                 self.command_log.run_git(&mut command, &request.label)?;
             }
+            Operation::Discard { unstaged_only } => self.discard(unstaged_only)?,
             Operation::DropCommits => {
                 let mut command = rebase::drop_commits(&self.root, &request.commits)?;
                 self.command_log.run_git(&mut command, &request.label)?;
@@ -2515,6 +2582,20 @@ impl Repository {
             Some('V') if !self.cherry_queue.is_empty() => {
                 self.actions = Some(Actions::cherry_queue(Rc::clone(&self.config)));
             }
+            Some('d')
+                if self
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| !status.changes.is_empty()) =>
+            {
+                // Name what is discarded: the file or directory, or the range.
+                let target = if self.files.range().is_some() {
+                    Item::file(Path::new("selected files"))
+                } else {
+                    self.files.selected().and_then(|row| Item::file(&row.path))
+                };
+                self.actions = Some(Actions::discard(Rc::clone(&self.config), target));
+            }
             Some('s') => self.stage_files(Some(DiffSide::Unstaged)),
             Some('u') => self.stage_files(Some(DiffSide::Staged)),
             Some(' ') => self.stage_files(None),
@@ -2744,8 +2825,6 @@ impl Repository {
             self.command_log.draw(frame, body);
         } else if let Some(form) = &mut self.custom {
             form.draw(frame, body);
-        } else if let Some(actions) = &mut self.actions {
-            actions.draw(frame, body);
         } else if let Some(patch) = &mut self.patch {
             patch.draw(frame, body, self.side, self.patch_commit.is_some());
         } else if let Some(conflict) = &mut self.conflict {
@@ -2809,6 +2888,8 @@ impl Repository {
         frame.render_widget(
             Line::styled(if let Some(loading_text) = self.command_log.animated_loading_text() {
                 format!(" {loading_text} · @ log · Ctrl+C cancel")
+            } else if self.active_panel().is_some_and(Panel::preview_focused) {
+                " j/k scroll · J/K faster · / search · n/N next/previous match · Esc/Tab back to the list".into()
             } else if self.panel.is_none() && self.focus > 0 {
                 let keys = match self.overview[self.focus - 1].as_ref().map(|panel| panel.view) {
                     Some(View::Stash) => "Space apply · g pop · d drop · s new stash",
@@ -2823,6 +2904,10 @@ impl Repository {
         );
         if let Some((input, history_index)) = &self.shell_input {
             self.draw_shell_prompt(frame, body, input, *history_index);
+        }
+        // The actions menu and its prompts float over the view.
+        if let Some(actions) = &mut self.actions {
+            actions.draw(frame, body);
         }
         // The commit form floats over the view; its Ctrl+G menu replaces it
         // while open.
@@ -3079,7 +3164,7 @@ impl Repository {
             .skip(self.offset)
             .take(self.page)
             .map(|line| match &query {
-                Some(query) => highlight(line, query),
+                Some(query) => git::highlight(line, query),
                 None => line,
             })
             .collect();
@@ -3167,34 +3252,4 @@ type Tab = (View, Option<String>);
 
 fn tab_of(panel: &Panel) -> Tab {
     (panel.view, panel.scope().map(str::to_owned))
-}
-
-/// Mark each case-insensitive occurrence of `query` in a rendered line.
-fn highlight(line: Line<'static>, query: &str) -> Line<'static> {
-    let mark = Style::new().fg(Color::Black).bg(Color::Yellow);
-    let mut spans = Vec::new();
-    for span in line.spans {
-        let text = span.content.to_string();
-        let lower = text.to_lowercase();
-        // Lowercasing can change byte lengths; only split when it doesn't.
-        if lower.len() != text.len() || !lower.contains(query) {
-            spans.push(span);
-            continue;
-        }
-        let mut start = 0;
-        for (index, _) in lower.match_indices(query) {
-            if index > start {
-                spans.push(Span::styled(text[start..index].to_owned(), span.style));
-            }
-            spans.push(Span::styled(
-                text[index..index + query.len()].to_owned(),
-                mark,
-            ));
-            start = index + query.len();
-        }
-        if start < text.len() {
-            spans.push(Span::styled(text[start..].to_owned(), span.style));
-        }
-    }
-    Line::from(spans).style(line.style)
 }

@@ -186,6 +186,9 @@ impl HistoryFilter {
     }
 }
 
+/// A right-pane search: query, still typing, and the current match.
+type PreviewSearch = (String, bool, Option<(usize, usize)>);
+
 pub struct Panel {
     pub view: View,
     config: Rc<Config>,
@@ -203,6 +206,12 @@ pub struct Panel {
     history_filter: Option<HistoryFilter>,
     limit: usize,
     range_start: Option<String>,
+    /// Keys go to the right pane (LazyGit's focused main view): scroll and
+    /// `/` search with `n`/`N`.
+    preview_focus: bool,
+    /// The query, whether it is still being typed, and the current match.
+    preview_search: Option<PreviewSearch>,
+    preview_page: usize,
 }
 
 pub enum Action {
@@ -237,6 +246,9 @@ impl Panel {
             history_filter: None,
             limit: 250,
             range_start: None,
+            preview_focus: false,
+            preview_search: None,
+            preview_page: 1,
         };
         panel.refresh(path, history_filter);
         panel
@@ -349,7 +361,94 @@ impl Panel {
     }
 
     pub fn editing(&self) -> bool {
-        self.search.is_some()
+        self.search.is_some() || self.preview_focus
+    }
+
+    pub fn preview_focused(&self) -> bool {
+        self.preview_focus
+    }
+
+    /// Keys while the right pane has focus. Esc clears a search, then
+    /// returns to the list; Tab returns at once.
+    fn handle_preview(&mut self, key: KeyEvent) -> Action {
+        if let Some((query, typing @ true, _)) = &mut self.preview_search {
+            match key.code {
+                KeyCode::Esc => self.preview_search = None,
+                KeyCode::Enter if query.is_empty() => self.preview_search = None,
+                KeyCode::Enter => {
+                    *typing = false;
+                    self.jump_to_match(true, true);
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                }
+                _ => {
+                    if let Some(ch) = typed_character(key) {
+                        query.push(ch);
+                    }
+                }
+            }
+            return Action::Stay;
+        }
+        let page = i32::try_from(self.preview_page).unwrap_or(i32::MAX);
+        match (key.code, typed_character(key)) {
+            (KeyCode::Tab, _) => self.preview_focus = false,
+            (KeyCode::Esc, _) if self.preview_search.is_some() => self.preview_search = None,
+            (KeyCode::Esc, _) | (_, Some('q')) => self.preview_focus = false,
+            (_, Some('/')) => self.preview_search = Some((String::new(), true, None)),
+            (_, Some(ch @ ('n' | 'N'))) if self.preview_search.is_some() => {
+                self.jump_to_match(ch == 'n', false);
+            }
+            (KeyCode::Down, _) | (_, Some('j')) => self.scroll_preview(1),
+            (KeyCode::Up, _) | (_, Some('k')) => self.scroll_preview(-1),
+            (_, Some('J')) => self.scroll_preview(3),
+            (_, Some('K')) => self.scroll_preview(-3),
+            (KeyCode::PageDown, _) => self.scroll_preview(page),
+            (KeyCode::PageUp, _) => self.scroll_preview(-page),
+            _ if control(key, 'd') => self.scroll_preview(page / 2),
+            _ if control(key, 'u') => self.scroll_preview(-page / 2),
+            (_, Some('g')) => self.offset = 0,
+            (_, Some('G')) => self.offset = u16::MAX,
+            _ => {}
+        }
+        Action::Stay
+    }
+
+    /// Scroll to the next (or previous) preview match, wrapping around,
+    /// with it a third of the way down the pane.
+    fn jump_to_match(&mut self, forward: bool, start: bool) {
+        let Some((query, _, current)) = &mut self.preview_search else {
+            return;
+        };
+        let matches = git::matching_rows(
+            &git::diff_lines(self.preview.lines(), 1),
+            &query.to_lowercase(),
+        );
+        if matches.is_empty() {
+            *current = Some((0, 0));
+            return;
+        }
+        let lead = self.preview_page / 3;
+        let row = usize::from(self.offset) + lead;
+        let next = if forward {
+            matches
+                .iter()
+                .position(|&match_row| {
+                    if start {
+                        match_row >= row
+                    } else {
+                        match_row > row
+                    }
+                })
+                .unwrap_or(0)
+        } else {
+            matches
+                .iter()
+                .rposition(|&match_row| match_row < row)
+                .unwrap_or(matches.len() - 1)
+        };
+        *current = Some((next + 1, matches.len()));
+        self.offset = u16::try_from(matches[next].saturating_sub(lead)).unwrap_or(u16::MAX);
     }
 
     pub fn set_diff_options(&mut self, path: &Path, options: git::DiffOptions) {
@@ -683,6 +782,13 @@ impl Panel {
         path: &Path,
         history_filter: Option<&HistoryFilter>,
     ) -> Action {
+        if self.preview_focus {
+            return self.handle_preview(key);
+        }
+        if key.code == KeyCode::Tab && self.search.is_none() {
+            self.preview_focus = true;
+            return Action::Stay;
+        }
         if control(key, 'r') {
             self.refresh(path, history_filter);
             return Action::Stay;
@@ -915,23 +1021,54 @@ impl Panel {
     }
 
     pub fn draw_preview(&mut self, frame: &mut Frame, preview: Rect) {
+        self.preview_page = usize::from(preview.height.saturating_sub(2)).max(1);
         let lines = git::diff_lines(self.preview.lines(), preview.width.saturating_sub(2));
-        let offset_max = lines
-            .len()
-            .saturating_sub(usize::from(preview.height.saturating_sub(2)));
+        // While searching, the last match may sit a third of the way down.
+        let slack = if self.preview_search.is_some() {
+            self.preview_page / 3
+        } else {
+            0
+        };
+        let offset_max = (lines.len() + slack).saturating_sub(self.preview_page);
         self.offset = self
             .offset
             .min(u16::try_from(offset_max).unwrap_or(u16::MAX));
-        let preview_title = self.mark.as_ref().map_or_else(
+        let mut title = self.mark.as_ref().map_or_else(
             || "Details".into(),
             |mark| format!("Compare to {}", &mark[..mark.len().min(12)]),
         );
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(Block::bordered().title(preview_title))
-                .scroll((self.offset, 0)),
-            preview,
-        );
+        match &self.preview_search {
+            Some((query, true, _)) => title.push_str(&format!(" · /{}▏", git::label(query))),
+            Some((query, false, Some((0, _)))) => {
+                title.push_str(&format!(" · /{} · no matches", git::label(query)));
+            }
+            Some((query, false, Some((index, total)))) => title.push_str(&format!(
+                " · /{} · {index}/{total} · n/N",
+                git::label(query)
+            )),
+            Some((query, false, None)) => title.push_str(&format!(" · /{}", git::label(query))),
+            None if self.preview_focus => title.push_str(" · j/k scroll · / search · Esc back"),
+            None => {}
+        }
+        let query = self
+            .preview_search
+            .as_ref()
+            .map(|(query, _, _)| query.to_lowercase())
+            .filter(|query| !query.is_empty());
+        let lines: Vec<_> = lines
+            .into_iter()
+            .skip(usize::from(self.offset))
+            .take(self.preview_page)
+            .map(|line| match &query {
+                Some(query) => git::highlight(line, query),
+                None => line,
+            })
+            .collect();
+        let mut block = Block::bordered().title(title);
+        if self.preview_focus {
+            block = block.border_style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+        }
+        frame.render_widget(Paragraph::new(lines).block(block), preview);
     }
 }
 
