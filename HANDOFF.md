@@ -4,10 +4,17 @@
 
 Port the observable Git workflows of **LazyGit 0.61.1** to native Rust in `yaan`, alongside the existing Repowatch 0.1.0 workspace dashboard. The user has approved continuing through the remaining parity work without asking for approval at each slice. Keep live workspace search and Vim navigation. Use system Git and preserve Git's recovery paths. Use disposable repos and local remotes for write, history, and network-operation tests; do not touch the user's real branches or publish test PRs. Do not commit unless separately requested and allowed.
 
+## Published checkpoint
+
+- `0.5.17` source was pushed to `achainarong/yaan` on `main` as `f69b7f3`. The current feature is complete: branch-derived commit prefixes, description wrapping, co-author trailers, and commit message clipboard actions. The previous stack-aware undo/redo work is included.
+- macOS: formatting, Clippy, 19 Rust tests, `make`, all 11 tmux fixtures, and `make install` passed. The commit-config fixture also passed against the installed `~/.local/bin/yaan`.
+- Linux/aarch64 with Git 2.39.5: 19 Rust tests, `make`, the commit-config fixture, and `make install` passed for `0.5.17`.
+- Full LazyGit parity remains open. On the next pass, start with multiline rewording of existing commits. Use `pkg/integration/tests/commit/auto_wrap_message.go` as the reference for reflowing an existing description, and keep new-commit drafts separate from historical edits. Then take the co-author/reset-author range workflows and the scoped-selection/config gaps listed below.
+
 ## Baseline
 
 - Repository: `achainarong/yaan`. Preserve existing work.
-- `yaan 0.5.16` is installed at `~/.local/bin/yaan`. Formatting, Clippy, 19 Rust tests, the release build, and all ten macOS tmux suites passed, including the stack suite against the installed binary. Linux/aarch64 with Git 2.39.5 passed Rust tests, release build, stack fixture, and install for 0.5.16; the earlier sync, hosting, and commit fixtures also passed on Linux.
+- `yaan 0.5.17` is installed at `~/.local/bin/yaan`. The stack fixture also passed on Linux/aarch64 at `0.5.16`; the earlier sync, hosting, and commit fixtures passed on Linux.
 - `src/dashboard.rs` handles discovery, live search, previews, tools, and bulk operations. `src/repository.rs` handles the native Git UI, `src/actions.rs` its command menu, `src/git_ui.rs` panels, `src/patch.rs` patch selection, `src/rebase.rs` the rebase editor, and `src/git.rs` Git subprocesses. `src/config.rs` and `src/custom.rs` import and run LazyGit config. The README documents current keys.
 - 0.5.0 adds Unix streaming logs and PTY capture, asynchronous custom-command output modes, templated popup titles, conflict detection hooks, CPU profiling, additional selection metadata, remote branch and branch history panels, stash file browsing, layered YAML config, diff controls, a path-filter menu, range previews, and a shell prompt. `SelectedCommitRange.From` is the bottom selected hash and `.To` is the top, as verified in the pinned integration test. Live PR actions are unverified.
 - 0.5.1 adds native conflict hunk choices with an explicit save, optional auto-staging, diff3 and custom marker widths, and checks for external edits before replacing a file.
@@ -45,7 +52,7 @@ Reference: [LazyGit 0.61.1 source and docs](https://github.com/jesseduffield/laz
 ## Continuation and validation
 
 1. Use the pinned test directories and config dump as checklists. Implement and verify the remaining behavior through the normal entry points. Keep `yaan`'s documented navigation and use system Git.
-2. Validate with `cargo fmt --check`, `cargo test --locked`, `cargo clippy --locked --all-targets -- -D warnings`, `make`, and disposable Git fixtures. The `yaan-*-check.py` tmux scripts in `$TMPDIR/opencode/` cover config, history, parity, output, conflicts, files, stack, sync, hosting, commit, and commit-config; all take `YAAN_TEST_BINARY`.
+2. Validate with `cargo fmt --check`, `cargo test --locked`, `cargo clippy --locked --all-targets -- -D warnings`, `make`, and disposable Git fixtures. The `yaan-*-check.py` tmux scripts in the original workstation's `$TMPDIR/opencode/` cover config, history, parity, output, conflicts, files, stack, sync, hosting, commit, and commit-config; all take `YAAN_TEST_BINARY`. The scripts and pinned LazyGit checkout are local fixtures and are not part of the repository.
 3. Install verified builds with `make install`. Continue without routine approval checkpoints. Claim full parity only after the pinned inventory is verified or named differences have been accepted.
 
-Next priority: remaining commit workflows and config/selection gaps. Hard-reset autostash, richer undo for rebases started outside yaan, and the rest of the pinned inventory remain open.
+Hard-reset autostash, lower-ref undo for rebases started outside yaan, and the rest of the pinned inventory remain open. Live PR lookup still requires `gh` and was not verified; browser URL generation was tested locally without publishing test PRs.
