@@ -63,13 +63,25 @@ impl View {
 
     /// LazyGit's numbered windows: 1 status and 2 files (both the native
     /// changed-files view, `None`), 3 branches, 4 commits, 5 stash.
-    /// Alt+1–5, since plain digits are Vim counts.
+    /// Alt+1–5, since plain digits are Vim counts. On macOS, Option+digit
+    /// types a character unless the terminal sends Option as Meta, so the
+    /// characters of the US and German layouts count too (German Option+5
+    /// is `[`, which already switches tabs).
     pub fn window_from_key(key: KeyEvent) -> Option<Option<Self>> {
-        if !key.modifiers.contains(crossterm::event::KeyModifiers::ALT) {
+        let KeyCode::Char(ch) = key.code else {
             return None;
-        }
-        let KeyCode::Char(digit) = key.code else {
-            return None;
+        };
+        let digit = if key.modifiers.contains(crossterm::event::KeyModifiers::ALT) {
+            ch
+        } else {
+            match ch {
+                '¡' => '1',
+                '™' | '“' => '2',
+                '£' | '¶' => '3',
+                '¢' => '4',
+                '∞' => '5',
+                _ => return None,
+            }
         };
         Some(match digit {
             '1' | '2' => None,
@@ -78,17 +90,6 @@ impl View {
             '5' => Some(Self::Stash),
             _ => return None,
         })
-    }
-
-    /// The views a numbered window cycles through when its key is pressed
-    /// again, like LazyGit's window tabs.
-    pub fn window_tabs(window: usize) -> &'static [Option<Self>] {
-        match window {
-            0 => &[None],
-            1 => &[Some(Self::Branches), Some(Self::Remotes), Some(Self::Tags)],
-            2 => &[Some(Self::Commits), Some(Self::Reflog)],
-            _ => &[Some(Self::Stash)],
-        }
     }
 
     /// The numbered window a view belongs to, in `WINDOWS` order.
@@ -102,7 +103,7 @@ impl View {
         }
     }
 
-    fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
             Self::Branches => "Branches",
             Self::Commits => "Commit graph",
@@ -307,6 +308,12 @@ impl Panel {
         self.visible
             .get(self.nav.state.selected()?)
             .map(|&index| &self.items[index])
+    }
+
+    /// Show the items under `scope`, such as one remote's branches.
+    pub fn set_scope(&mut self, path: &Path, scope: &str, filter: Option<&HistoryFilter>) {
+        self.scope = Some(scope.to_owned());
+        self.refresh(path, filter);
     }
 
     pub fn scope(&self) -> Option<&str> {
@@ -795,13 +802,13 @@ impl Panel {
         if self.view == View::Help {
             frame.render_widget(
                 Paragraph::new(
-                    "FILES       j/k select, gg/G jump, Enter or p stage lines in the diff, Tab staged/unstaged, s stage, u unstage, c commit\n\
+                    "FILES       j/k select, gg/G jump, Enter stage lines in the diff, / search diff (n/N next/prev), Tab staged/unstaged, s stage, u unstage, c commit\n\
                      FILE TREE   ` toggle tree, Enter toggle directory, -/= collapse/expand, v range, Space stage/unstage\n\
                      PATCH       j/k move, v select range, Space apply lines, a apply hunk\n\
                      WINDOWS     h/l or ←/→ move, Alt+1-5 jump, [/] tabs, Enter open, + full screen, Space checkout branch, J/K scroll preview\n\
                      PANELS      b branches, t tags, z stash, w worktrees, r remotes, S submodules, L reflog\n\
                      PANEL KEYS  / filter, v commit range, D compare, Enter open, Ctrl+D/U scroll\n\
-                     ACTIONS     m lists contextual and repository commands\n\
+                     ACTIONS     m lists contextual and repository commands, p pull, P push, : shell, O diff in pager\n\
                      COUNTS      12j/12k move 12 rows, 12G or 12gg go to row 12\n\
                      GENERAL     +/_ resize details, Ctrl+R refresh, Esc back, Ctrl+C exit",
                 ).block(Block::bordered().title("Repository keys · Esc back")),
@@ -810,7 +817,7 @@ impl Panel {
             return;
         }
         let [list_area, preview] = split.areas(area);
-        self.draw_list(frame, list_area, None, true);
+        self.draw_list(frame, list_area, None, true, &[]);
         self.draw_preview(frame, preview);
     }
 
@@ -822,6 +829,7 @@ impl Panel {
         list_area: Rect,
         window: Option<char>,
         focused: bool,
+        tabs: &[(String, bool)],
     ) {
         let mut title = self.divergence.as_ref().map_or_else(
             || self.view.title().to_owned(),
@@ -829,6 +837,11 @@ impl Panel {
         );
         if let Some(query) = &self.search {
             title.push_str(&format!(" · /{query}"));
+        }
+        if let (View::RemoteBranches, Some(remote)) = (self.view, &self.scope)
+            && window.is_none()
+        {
+            title = format!("{title} · {}", git::label(remote));
         }
         if let Some(key) = window {
             let name = match self.view {
@@ -838,6 +851,26 @@ impl Panel {
             };
             title = format!("[{key}] {name}");
         }
+        // In the overview, list the window's tabs with the current one lit.
+        let title = if let (Some(key), false) = (window, tabs.is_empty()) {
+            let mut spans = vec![ratatui::text::Span::raw(format!("[{key}] "))];
+            for (index, (name, current)) in tabs.iter().enumerate() {
+                if index > 0 {
+                    spans.push(ratatui::text::Span::styled(" · ", Color::DarkGray));
+                }
+                spans.push(if *current {
+                    ratatui::text::Span::styled(
+                        name.clone(),
+                        Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    ratatui::text::Span::styled(name.clone(), Color::DarkGray)
+                });
+            }
+            Line::from(spans)
+        } else {
+            Line::from(title)
+        };
         let range = self
             .range_start
             .as_ref()
@@ -882,10 +915,9 @@ impl Panel {
     }
 
     pub fn draw_preview(&mut self, frame: &mut Frame, preview: Rect) {
-        let offset_max = self
-            .preview
-            .lines()
-            .count()
+        let lines = git::diff_lines(self.preview.lines(), preview.width.saturating_sub(2));
+        let offset_max = lines
+            .len()
             .saturating_sub(usize::from(preview.height.saturating_sub(2)));
         self.offset = self
             .offset
@@ -894,20 +926,6 @@ impl Panel {
             || "Details".into(),
             |mark| format!("Compare to {}", &mark[..mark.len().min(12)]),
         );
-        let lines: Vec<_> = self
-            .preview
-            .lines()
-            .map(|line| {
-                Line::styled(
-                    git::label(line),
-                    match line.as_bytes().first() {
-                        Some(b'+') => Color::Green,
-                        Some(b'-') => Color::Red,
-                        _ => Color::Reset,
-                    },
-                )
-            })
-            .collect();
         frame.render_widget(
             Paragraph::new(lines)
                 .block(Block::bordered().title(preview_title))
@@ -975,7 +993,8 @@ pub(crate) fn load(
         View::Branches | View::RemoteBranches | View::Tags => {
             let remote = scope.map(|remote| format!("refs/remotes/{remote}"));
             let namespace = match view {
-                View::Branches => ["refs/heads", "refs/remotes"],
+                // Remote branches have their own tabs, one per remote.
+                View::Branches => ["refs/heads", "refs/heads"],
                 View::RemoteBranches => {
                     let Some(remote) = remote.as_deref() else {
                         return Ok(Vec::new());

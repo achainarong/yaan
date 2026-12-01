@@ -648,6 +648,8 @@ pub struct Invocation {
     pub popup_title: Option<PopupTitle>,
     pub loading_text: String,
     pub check_for_conflicts: bool,
+    /// The message shown when the command succeeds.
+    pub success: Option<String>,
 }
 
 pub struct PopupTitle {
@@ -899,6 +901,7 @@ impl Form {
                                 .unwrap_or_else(|| "Running custom command".into()),
                             output: imported.output.clone(),
                             check_for_conflicts: imported.check_for_conflicts,
+                            success: None,
                         })))
                     }
                     Some('n') => Ok(Action::Close),

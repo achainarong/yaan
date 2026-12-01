@@ -34,23 +34,37 @@ struct Pending {
     popup: Option<(String, Option<PopupTitle>)>,
     loading_text: String,
     check_for_conflicts: bool,
+    success: Option<String>,
+    started: Instant,
 }
 
 pub struct Completion {
     pub result: io::Result<()>,
     pub popup: Option<(String, String)>,
     pub check_for_conflicts: bool,
+    pub success: Option<String>,
 }
 
+/// Braille spinner frames for running commands.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
 impl Log {
-    pub fn running(&self) -> bool {
-        self.pending.is_some()
+    /// The loading text with a spinner and animated dots, such as
+    /// `⠹ Pushing main..`, while a command runs.
+    pub fn animated_loading_text(&self) -> Option<String> {
+        let pending = self.pending.as_ref()?;
+        let elapsed = pending.started.elapsed().as_millis();
+        let spinner = SPINNER[(elapsed / 80) as usize % SPINNER.len()];
+        let dots = 1 + (elapsed / 400) as usize % 3;
+        Some(format!(
+            "{spinner} {}{:<3}",
+            crate::git::label(&pending.loading_text),
+            ".".repeat(dots)
+        ))
     }
 
-    pub fn loading_text(&self) -> Option<&str> {
-        self.pending
-            .as_ref()
-            .map(|pending| pending.loading_text.as_str())
+    pub fn running(&self) -> bool {
+        self.pending.is_some()
     }
 
     pub fn start(&mut self, invocation: Invocation, show_log: bool) -> io::Result<()> {
@@ -72,6 +86,8 @@ impl Log {
                 .then_some((invocation.script, invocation.popup_title)),
             loading_text: invocation.loading_text,
             check_for_conflicts: invocation.check_for_conflicts,
+            success: invocation.success,
+            started: Instant::now(),
         });
         Ok(())
     }
@@ -133,6 +149,7 @@ impl Log {
             result,
             popup,
             check_for_conflicts,
+            success: pending.success,
         })
     }
 

@@ -1125,6 +1125,52 @@ fn push_destination(path: &Path, branch: &str) -> Result<(String, String)> {
     Ok((remote, reference))
 }
 
+/// Style diff text for the right pane: colored changes, dimmed metadata,
+/// bold file headers, and a padded rule across `width` between files.
+pub fn diff_lines<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    width: u16,
+) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::{
+        style::{Color, Modifier, Style},
+        text::Line,
+    };
+    let mut output = Vec::new();
+    let mut files = 0;
+    for line in lines {
+        let text = label(line);
+        if line.starts_with("diff --git ") || line.starts_with("diff --cc ") {
+            if files > 0 || !output.is_empty() {
+                output.push(Line::default());
+                output.push(Line::styled(
+                    "─".repeat(usize::from(width)),
+                    Style::new().fg(Color::DarkGray),
+                ));
+                output.push(Line::default());
+            }
+            files += 1;
+            output.push(Line::styled(
+                text,
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ));
+            continue;
+        }
+        let style =
+            if line.starts_with("+++") || line.starts_with("---") || line.starts_with("index ") {
+                Style::new().fg(Color::DarkGray)
+            } else {
+                match line.as_bytes().first() {
+                    Some(b'+') => Style::new().fg(Color::Green),
+                    Some(b'-') => Style::new().fg(Color::Red),
+                    Some(b'@') => Style::new().fg(Color::Cyan),
+                    _ => Style::new(),
+                }
+            };
+        output.push(Line::styled(text, style));
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

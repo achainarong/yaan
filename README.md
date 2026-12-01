@@ -57,8 +57,18 @@ one, and `[`/`]` (or the window's Alt+number again) cycle its tabs: branches,
 remotes, and tags, or commits and the reflog. `j`/`k` move inside the focused
 window, Enter opens the selection's child list (a commit or stash's files, a
 branch's commits, a remote's branches), and Esc goes back to the overview.
-`+` shows the focused window full screen with all its actions. Space checks
-out the selected branch. `J`/`K`, Ctrl+D/U, and Page Up/Down scroll the right
+`+` shows the focused window full screen with all its actions.
+
+The branches window has a **Local** tab with your branches, one tab per
+remote (such as **origin**) with that remote's branches, then **Remotes** and
+**Tags**. Space checks out the selected branch; on a commit, reflog entry, or
+tag it checks out a detached HEAD after you confirm. In the stash window,
+Space applies the selected stash, `g` pops it, `d` drops it (after
+confirming), and `s` creates a new stash including untracked files.
+
+On macOS, Alt+1–5 also works when Option types characters instead of acting
+as Alt: the US layout's `¡ ™ £ ¢ ∞` and the German layout's `¡ “ ¶ ¢` jump to
+windows 1–4 (German Option+5 is `[`). `J`/`K`, Ctrl+D/U, and Page Up/Down scroll the right
 pane.
 
 The mouse works as in LazyGit: click a window or the window bar to focus it,
@@ -72,9 +82,17 @@ Lists take Vim counts everywhere: `12j` and `12k` move twelve rows, and
 window jumps use Alt.
 
 In the files window, use `j`/`k` or ↑/↓ to select a changed file, `gg`/`G`
-to jump, and Tab to switch between unstaged and staged patches. `s` and `u`
+to jump, and Tab to switch between unstaged and staged patches. `/` searches
+the diff on the right: type a keyword and press Enter to jump to the first
+match (matches are highlighted), `n`/`N` go to the next or previous match and
+wrap around, and Esc clears the search. `s` and `u`
 stage and unstage the file; `c` commits the staged changes. `e` opens the
-selected file in the editor, and `P` opens its diff in the configured pager.
+selected file in the editor, and `O` opens its diff in the configured pager.
+As in LazyGit, `p` pulls and `P` pushes the current branch from any window
+(`P` offers a force push with lease when the branch has diverged). Both run
+in the background: the title bar and footer show an animated `⠹ Pushing main..`
+while Git works, and Ctrl+C cancels. Credential prompts are disabled there, so
+use an SSH agent or a credential helper.
 
 - **File tree and ranges:** Changed files are grouped in a directory tree,
   as in LazyGit; press backtick (`` ` ``) to switch to a flat list and back.
@@ -163,7 +181,7 @@ The commit actions menu can also change the author of the selected commit or
 older commits go through the same autostashing rebase.
 
 `?` lists keys, Ctrl+R refreshes, and Esc returns to the previous view. Use
-`:` to run a shell command in the repository. ↑/↓ recall commands from this
+`:` to open a shell command popup for the repository. ↑/↓ recall commands from this
 session; a leading space keeps a command out of that history. Ctrl+S filters
 history by a selected or typed path or author. Commit history follows file
 renames and uses the path at each revision in diff previews. Select a commit

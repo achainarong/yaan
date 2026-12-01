@@ -97,6 +97,11 @@ pub struct Repository {
     diff: Vec<String>,
     offset: usize,
     page: usize,
+    /// Rendered rows of the diff, including file separators.
+    diff_rows: usize,
+    /// A `/` search in the files diff: the query and whether it is still
+    /// being typed. `n`/`N` move between matches.
+    diff_search: Option<(String, bool)>,
     commit_form: Option<crate::commit_form::Form>,
     shell_input: Option<(String, Option<usize>)>,
     shell_history: Vec<String>,
@@ -202,6 +207,8 @@ impl Repository {
             diff: Vec::new(),
             offset: 0,
             page: 1,
+            diff_rows: 0,
+            diff_search: None,
             commit_form: None,
             shell_input: None,
             shell_history: Vec::new(),
@@ -343,7 +350,7 @@ impl Repository {
         // Views that live in an overview window open as that window zoomed
         // in, so Esc returns to the overview with the same selection.
         if let Some(window @ 1..) = View::window(Some(view)) {
-            self.open_window(Some(view));
+            self.open_window(Some((view, None)));
             if self.focus == window {
                 self.zoom();
             }
@@ -365,55 +372,94 @@ impl Repository {
         }
     }
 
-    fn slot_view(&self, slot: usize) -> View {
-        self.overview[slot].as_ref().map_or(
-            View::window_tabs(slot + 1)[0].unwrap_or(View::Commits),
-            |panel| panel.view,
+    /// The tabs of an overview window, LazyGit style. Branches split into
+    /// local branches, one tab per remote, the remotes themselves, and tags.
+    fn window_tabs(&self, window: usize) -> Vec<Tab> {
+        match window {
+            1 => {
+                let mut tabs = vec![(View::Branches, None)];
+                let remotes = git::text(&self.root, ["remote"]).unwrap_or_default();
+                tabs.extend(
+                    remotes
+                        .lines()
+                        .filter(|remote| !remote.is_empty())
+                        .map(|remote| (View::RemoteBranches, Some(remote.to_owned()))),
+                );
+                tabs.extend([(View::Remotes, None), (View::Tags, None)]);
+                tabs
+            }
+            2 => vec![(View::Commits, None), (View::Reflog, None)],
+            3 => vec![(View::Stash, None)],
+            _ => Vec::new(),
+        }
+    }
+
+    fn slot_tab(&self, slot: usize) -> Tab {
+        self.overview[slot].as_ref().map_or_else(
+            || {
+                self.window_tabs(slot + 1)
+                    .into_iter()
+                    .next()
+                    .unwrap_or((View::Commits, None))
+            },
+            tab_of,
         )
     }
 
-    fn ensure_slot(&mut self, slot: usize) -> &mut Panel {
-        let view = self.slot_view(slot);
-        self.overview[slot].get_or_insert_with(|| {
-            Panel::new(
-                &self.root,
-                view,
-                self.history_filter.as_ref(),
-                Rc::clone(&self.config),
-                self.diff_options,
-            )
-        })
+    fn tab_panel(&self, (view, scope): &Tab) -> Panel {
+        let mut panel = Panel::new(
+            &self.root,
+            *view,
+            self.history_filter.as_ref(),
+            Rc::clone(&self.config),
+            self.diff_options,
+        );
+        if let Some(scope) = scope {
+            panel.set_scope(&self.root, scope, self.history_filter.as_ref());
+        }
+        panel
     }
 
-    /// LazyGit-style window keys: 1-5 focus a window and ←/→ cycle through
-    /// them from anywhere. Pressing the focused window's number again cycles
-    /// its tabs, such as branches, remotes and tags.
-    fn window_for_key(&self, key: KeyEvent) -> Option<Option<View>> {
-        let current_view = match &self.panel {
-            Some(panel) => Some(panel.view),
-            None if self.focus > 0 => Some(self.slot_view(self.focus - 1)),
+    fn ensure_slot(&mut self, slot: usize) -> &mut Panel {
+        if self.overview[slot].is_none() {
+            let panel = self.tab_panel(&self.slot_tab(slot));
+            self.overview[slot] = Some(panel);
+        }
+        self.overview[slot].as_mut().expect("slot was just filled")
+    }
+
+    /// LazyGit-style window keys: Alt+1-5 focus a window and h/l or ←/→
+    /// cycle through them from anywhere. Pressing the focused window's key
+    /// again, or `[`/`]`, cycles its tabs.
+    fn window_for_key(&self, key: KeyEvent) -> Option<Option<Tab>> {
+        let current_tab = match &self.panel {
+            Some(panel) => Some(tab_of(panel)),
+            None if self.focus > 0 => Some(self.slot_tab(self.focus - 1)),
             None => None,
         };
-        if let Some(target) = View::window_from_key(key) {
-            let window = View::window(target);
-            if window.is_some() && window == self.current_window() {
-                let tabs = View::window_tabs(window.unwrap_or_default());
-                if let Some(index) = tabs.iter().position(|tab| *tab == current_view) {
-                    return Some(tabs[(index + 1) % tabs.len()]);
-                }
-            }
-            return Some(target);
-        }
         let window = self.current_window().unwrap_or(0);
-        if let Some(step @ ('[' | ']')) = typed_character(key) {
-            let tabs = View::window_tabs(window);
-            let index = tabs.iter().position(|tab| *tab == current_view)?;
-            let next = if step == ']' {
+        let step_tab = |forward: bool| -> Option<Option<Tab>> {
+            let tabs = self.window_tabs(window);
+            let index = tabs
+                .iter()
+                .position(|tab| Some(tab) == current_tab.as_ref())?;
+            let next = if forward {
                 (index + 1) % tabs.len()
             } else {
                 (index + tabs.len() - 1) % tabs.len()
             };
-            return (tabs.len() > 1).then_some(tabs[next]);
+            (tabs.len() > 1).then(|| Some(tabs[next].clone()))
+        };
+        if let Some(target) = View::window_from_key(key) {
+            let target_window = View::window(target).unwrap_or(0);
+            if target_window == window && target_window > 0 {
+                return step_tab(true).or(Some(current_tab));
+            }
+            // Return to the tab the window was left on.
+            return Some((target_window > 0).then(|| self.slot_tab(target_window - 1)));
+        }
+        if let Some(step @ ('[' | ']')) = typed_character(key) {
+            return step_tab(step == ']');
         }
         let right = match (key.code, typed_character(key)) {
             (KeyCode::Right, _) if key.modifiers.is_empty() => true,
@@ -423,40 +469,50 @@ impl Repository {
             _ => return None,
         };
         let count = git_ui::WINDOWS.len();
-        let current = window;
         let next = if right {
-            (current + 1) % count
+            (window + 1) % count
         } else {
-            (current + count - 1) % count
+            (window + count - 1) % count
         };
-        // Keep the tab each window was left on.
-        Some((next > 0).then(|| self.slot_view(next - 1)))
+        Some((next > 0).then(|| self.slot_tab(next - 1)))
     }
 
-    /// Focus the overview window that shows `view` (or the files for
+    /// Focus the overview window that shows `tab` (or the files for
     /// `None`), leaving any zoomed panel.
-    fn open_window(&mut self, view: Option<View>) {
+    fn open_window(&mut self, tab: Option<Tab>) {
         self.message = None;
         self.unzoom();
-        self.focus = View::window(view).unwrap_or(0);
-        if let (Some(view), 1..) = (view, self.focus) {
+        self.focus = View::window(tab.as_ref().map(|(view, _)| *view)).unwrap_or(0);
+        if let (Some(tab), 1..) = (tab, self.focus) {
             let slot = self.focus - 1;
             if self.overview[slot]
                 .as_ref()
-                .is_some_and(|panel| panel.view != view)
+                .is_none_or(|panel| tab_of(panel) != tab)
             {
-                self.overview[slot] = None;
+                self.overview[slot] = Some(self.tab_panel(&tab));
             }
-            self.overview[slot].get_or_insert_with(|| {
-                Panel::new(
-                    &self.root,
-                    view,
-                    self.history_filter.as_ref(),
-                    Rc::clone(&self.config),
-                    self.diff_options,
-                )
-            });
         }
+    }
+
+    /// The tab names of the window `panel` belongs to, with the current one
+    /// marked, for its box title.
+    fn tab_titles(&self, window: usize, panel: &Panel) -> Vec<(String, bool)> {
+        let current = tab_of(panel);
+        let tabs = self.window_tabs(window);
+        if tabs.len() < 2 {
+            return Vec::new();
+        }
+        tabs.into_iter()
+            .map(|tab| {
+                let name = match (&tab.0, &tab.1) {
+                    (View::Branches, _) => "Local".to_owned(),
+                    (View::RemoteBranches, Some(remote)) => git::label(remote),
+                    (View::Commits, _) => "Recent commits".to_owned(),
+                    (view, _) => view.title().to_owned(),
+                };
+                (name, tab == current)
+            })
+            .collect()
     }
 
     /// Show the focused overview window full screen with all its actions.
@@ -637,6 +693,9 @@ impl Repository {
             || self.actions.as_ref().is_some_and(Actions::editing)
             || self.panel.as_ref().is_some_and(Panel::editing)
             || (self.panel.is_none()
+                && self.focus == 0
+                && self.diff_search.as_ref().is_some_and(|(_, typing)| *typing))
+            || (self.panel.is_none()
                 && self.focus > 0
                 && self.overview[self.focus - 1]
                     .as_ref()
@@ -650,7 +709,10 @@ impl Repository {
     pub fn tick_command_log(&mut self) {
         if let Some(completion) = self.command_log.tick() {
             self.custom_output = completion.popup.map(|(title, text)| (title, text, 0));
-            self.finish(completion.result, "Custom command finished");
+            let success = completion
+                .success
+                .unwrap_or_else(|| "Custom command finished".into());
+            self.finish(completion.result, &success);
             if completion.check_for_conflicts
                 && self
                     .status
@@ -684,6 +746,152 @@ impl Repository {
             let offset = self.offset;
             self.refresh();
             self.offset = offset;
+        }
+    }
+
+    /// `/` searches the diff on the right like Vim or `less`: type a
+    /// keyword, Enter jumps to the first match, `n`/`N` go to the next or
+    /// previous one, Esc clears. Returns whether the key was used.
+    fn handle_diff_search(&mut self, key: KeyEvent) -> bool {
+        if let Some((query, typing @ true)) = &mut self.diff_search {
+            match key.code {
+                KeyCode::Esc => self.diff_search = None,
+                KeyCode::Enter if query.is_empty() => self.diff_search = None,
+                KeyCode::Enter => {
+                    *typing = false;
+                    self.jump_to_match(true, true);
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                }
+                _ => {
+                    if let Some(ch) = typed_character(key) {
+                        query.push(ch);
+                    }
+                }
+            }
+            return true;
+        }
+        match (key.code, typed_character(key)) {
+            (_, Some('/')) => {
+                self.diff_search = Some((String::new(), true));
+                true
+            }
+            (_, Some(ch @ ('n' | 'N'))) if self.diff_search.is_some() => {
+                self.jump_to_match(ch == 'n', false);
+                true
+            }
+            (KeyCode::Esc, _) if self.diff_search.is_some() => {
+                self.diff_search = None;
+                self.message = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Rows of the rendered diff that contain the search query.
+    fn search_matches(&self) -> Vec<usize> {
+        let Some((query, _)) = &self.diff_search else {
+            return Vec::new();
+        };
+        let query = query.to_lowercase();
+        git::diff_lines(self.diff.iter().map(String::as_str), 1)
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                let text: String = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                text.to_lowercase().contains(&query)
+            })
+            .map(|(row, _)| row)
+            .collect()
+    }
+
+    /// Scroll to the next (or previous) match, wrapping around. `start`
+    /// includes a match on the current top row.
+    fn jump_to_match(&mut self, forward: bool, start: bool) {
+        let matches = self.search_matches();
+        let query = self.diff_search.as_ref().map_or("", |(query, _)| query);
+        if matches.is_empty() {
+            self.message = Some((
+                format!("No matches for “{}”", git::label(query)),
+                Color::Yellow,
+            ));
+            return;
+        }
+        // The current match sits a third of the way down the pane.
+        let lead = self.page / 3;
+        let current = self.offset + lead;
+        let next = if forward {
+            matches
+                .iter()
+                .position(|&row| if start { row >= current } else { row > current })
+                .unwrap_or(0)
+        } else {
+            matches
+                .iter()
+                .rposition(|&row| row < current)
+                .unwrap_or(matches.len() - 1)
+        };
+        self.offset = matches[next].saturating_sub(lead);
+        self.message = Some((
+            format!(
+                "/{} · match {}/{} · n next · N previous · Esc clear",
+                git::label(query),
+                next + 1,
+                matches.len()
+            ),
+            Color::Cyan,
+        ));
+    }
+
+    /// LazyGit's one-key actions on the selection of the active panel:
+    /// Space checks out a branch, commit, or tag, or applies a stash; in the
+    /// stash, `g` pops, `d` drops, and `s` creates a stash. Returns whether
+    /// the key was used.
+    fn panel_shortcut(&mut self, view: View, ch: char) -> bool {
+        let label = match (view, ch) {
+            (View::Branches | View::RemoteBranches, ' ') => {
+                if let Some(item) = self.active_panel().and_then(Panel::selected).cloned() {
+                    self.checkout(&item);
+                }
+                return true;
+            }
+            (View::Commits | View::SubCommits | View::Reflog, ' ') => {
+                "Check out commit (detached HEAD)"
+            }
+            (View::Tags, ' ') => "Check out tag (detached HEAD)",
+            (View::Stash, ' ') => "Apply stash (keep stash)",
+            (View::Stash, 'g') => "Pop stash",
+            (View::Stash, 'd') => "Drop stash",
+            (View::Stash, 's') => "Create a stash including untracked files",
+            _ => return false,
+        };
+        self.quick_action(label);
+        true
+    }
+
+    /// Run a menu action by label without browsing the menu; prompts and
+    /// confirmations still appear.
+    fn quick_action(&mut self, label: &str) {
+        self.open_menu();
+        let Some(actions) = &mut self.actions else {
+            return;
+        };
+        match actions.choose(label) {
+            None => {
+                self.actions = None;
+                self.message = Some((format!("{label} is not available here"), Color::Yellow));
+            }
+            Some(actions::Action::Run(request)) => {
+                self.actions = None;
+                self.run_action(*request);
+            }
+            Some(_) => {}
         }
     }
 
@@ -927,7 +1135,12 @@ impl Repository {
                     return Ok(None);
                 }
                 let command = git::push_upstream_command(&self.root, &branch, true)?;
-                self.foreground = Some((command, request.label.clone()));
+                self.run_in_background(
+                    command,
+                    format!("Pushing {branch}"),
+                    format!("Pushed {branch}"),
+                    false,
+                )?;
             }
             Operation::PushSetUpstream | Operation::PullSetUpstream => {
                 let branch = rebase::branch(&self.root)?;
@@ -1653,7 +1866,10 @@ impl Repository {
 
     fn scroll(&mut self, key: KeyEvent) -> bool {
         let half_page = (self.page / 2).max(1);
-        let max = self.diff.len().saturating_sub(self.page);
+        let max = self
+            .diff_rows
+            .max(self.diff.len())
+            .saturating_sub(self.page);
         self.offset = match key.code {
             KeyCode::PageUp => self.offset.saturating_sub(self.page),
             KeyCode::PageDown => self.offset.saturating_add(self.page).min(max),
@@ -2075,16 +2291,47 @@ impl Repository {
                 self.open_window(window);
                 return false;
             }
+            // LazyGit: `p` pulls and `P` pushes from anywhere except a commit's
+            // file list, where `p` builds a patch.
+            let label = match typed_character(key) {
+                Some('p') => Some("Pull using Git config"),
+                Some('P') => Some("Push current branch to upstream"),
+                _ => None,
+            };
+            if label == Some("Pull using Git config")
+                && self
+                    .panel
+                    .as_ref()
+                    .is_none_or(|panel| panel.view != View::CommitFiles)
+            {
+                if let Err(error) = self.pull_in_background() {
+                    self.finish(Err(error), "Pulled");
+                }
+                return false;
+            }
+            if let Some(label) = label
+                && self
+                    .panel
+                    .as_ref()
+                    .is_none_or(|panel| panel.view != View::CommitFiles)
+                && let Some(request) = Actions::shortcut(label)
+            {
+                self.run_action(request);
+                return false;
+            }
+        }
+        if let Some(panel) = &self.panel
+            && !panel.editing()
+            && let Some(ch) = typed_character(key)
+        {
+            let view = panel.view;
+            if self.panel_shortcut(view, ch) {
+                return false;
+            }
         }
         if let Some(panel) = &mut self.panel {
             if !panel.editing() {
                 match typed_character(key) {
-                    Some(' ') if matches!(panel.view, View::Branches | View::RemoteBranches) => {
-                        if let Some(item) = panel.selected().cloned() {
-                            self.checkout(&item);
-                        }
-                        return false;
-                    }
                     Some('o') if matches!(panel.view, View::Branches | View::RemoteBranches) => {
                         self.open_scoped_panel(View::SubCommits);
                         return false;
@@ -2192,15 +2439,10 @@ impl Repository {
                     return false;
                 }
                 let view = panel.view;
-                let item = panel.selected().cloned();
-                match typed_character(key) {
-                    Some(' ') if matches!(view, View::Branches | View::RemoteBranches) => {
-                        if let Some(item) = item {
-                            self.checkout(&item);
-                        }
-                        return false;
-                    }
-                    _ => {}
+                if let Some(ch) = typed_character(key)
+                    && self.panel_shortcut(view, ch)
+                {
+                    return false;
                 }
             }
             self.ensure_slot(slot);
@@ -2214,6 +2456,9 @@ impl Repository {
                 git_ui::Action::Activate => self.drill(),
                 git_ui::Action::Menu => self.open_menu(),
             }
+            return false;
+        }
+        if self.handle_diff_search(key) {
             return false;
         }
         if let Some(view) = View::from_key(key) {
@@ -2260,8 +2505,7 @@ impl Repository {
         }
         match typed_character(key) {
             Some('q') => return true,
-            Some('p') => self.open_patch(),
-            Some('P') => self.open_pager(),
+            Some('O') => self.open_pager(),
             Some('e') if let Some(change) = self.selected() => {
                 let mut command = self.config.editor(&self.root);
                 command.arg(self.root.join(&change.path));
@@ -2369,7 +2613,10 @@ impl Repository {
         if contains(main, x, y) {
             let lines = wheel?;
             if self.focus == 0 {
-                let max = self.diff.len().saturating_sub(self.page);
+                let max = self
+                    .diff_rows
+                    .max(self.diff.len())
+                    .saturating_sub(self.page);
                 self.offset = self.offset.saturating_add_signed(lines as isize).min(max);
             } else {
                 self.ensure_slot(self.focus - 1).scroll_preview(lines);
@@ -2405,10 +2652,8 @@ impl Repository {
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
-        let message_height = if self.commit_form.is_some() {
+        let message_height = if self.commit_form.is_some() || self.shell_input.is_some() {
             0
-        } else if self.shell_input.is_some() {
-            2
         } else {
             self.message
                 .as_ref()
@@ -2440,8 +2685,16 @@ impl Repository {
             });
         let windows = self.windows_line();
         let room = usize::from(title.width).saturating_sub(windows.width() + 1);
-        let heading =
-            |path: &str| format!(" yaan / {}{status}{operation}{filter}", git::label(path));
+        let running = self
+            .command_log
+            .animated_loading_text()
+            .map_or_else(String::new, |text| format!(" · {text}"));
+        let heading = |path: &str| {
+            format!(
+                " yaan / {}{status}{running}{operation}{filter}",
+                git::label(path)
+            )
+        };
         let mut text = heading(&self.root.to_string_lossy());
         if text.width() > room {
             // Keep the branch status visible: shorten the path before
@@ -2523,8 +2776,14 @@ impl Repository {
             for slot in 0..3 {
                 let key = git_ui::WINDOWS[slot + 1].0;
                 let focused = self.focus == slot + 1;
-                self.ensure_slot(slot)
-                    .draw_list(frame, areas[slot + 1], Some(key), focused);
+                self.ensure_slot(slot);
+                let tabs = self.overview[slot]
+                    .as_ref()
+                    .map(|panel| self.tab_titles(slot + 1, panel))
+                    .unwrap_or_default();
+                if let Some(panel) = self.overview[slot].as_mut() {
+                    panel.draw_list(frame, areas[slot + 1], Some(key), focused, &tabs);
+                }
             }
             if self.focus == 0 {
                 self.draw_diff(frame, main);
@@ -2533,16 +2792,7 @@ impl Repository {
             }
         }
 
-        if let Some((input, _)) = &self.shell_input {
-            frame.render_widget(
-                Paragraph::new(format!(
-                    " Shell command: {}\n Enter run · Esc cancel · ↑/↓ history · Ctrl+D delete history entry",
-                    git::label(input)
-                ))
-                .style(Color::Cyan),
-                message,
-            );
-        } else if self.commit_form.is_some() {
+        if self.shell_input.is_some() || self.commit_form.is_some() {
         } else if let Some((text, color)) = &self.message {
             frame.render_widget(
                 Paragraph::new(
@@ -2557,15 +2807,23 @@ impl Repository {
             );
         }
         frame.render_widget(
-            Line::styled(if let Some(loading_text) = self.command_log.loading_text() {
-                format!(" {} · @ log · Ctrl+C cancel", git::label(loading_text))
+            Line::styled(if let Some(loading_text) = self.command_log.animated_loading_text() {
+                format!(" {loading_text} · @ log · Ctrl+C cancel")
             } else if self.panel.is_none() && self.focus > 0 {
-                " j/k move (12j) · h/l or Alt+1-5 windows · [/] tabs · Enter open · + full screen · J/K scroll · m actions · Esc files · ? help".into()
+                let keys = match self.overview[self.focus - 1].as_ref().map(|panel| panel.view) {
+                    Some(View::Stash) => "Space apply · g pop · d drop · s new stash",
+                    Some(View::Branches | View::RemoteBranches | View::Commits | View::Reflog | View::Tags) => "Space check out",
+                    _ => "",
+                };
+                format!(" j/k move · {keys}{} Enter open · [/] tabs · h/l windows · + full screen · m actions · ? help", if keys.is_empty() { "" } else { " ·" })
             } else {
-                " j/k files (12j) · Enter stage lines · Space stage/unstage · h/l or Alt+1-5 windows · ` tree · v range · c commit · m actions · ? help".into()
+                " j/k files (12j) · Enter stage lines · Space stage/unstage · / search diff · h/l windows · ` tree · v range · c commit · m actions · ? help".into()
             }, Color::DarkGray),
             footer,
         );
+        if let Some((input, history_index)) = &self.shell_input {
+            self.draw_shell_prompt(frame, body, input, *history_index);
+        }
         // The commit form floats over the view; its Ctrl+G menu replaces it
         // while open.
         if let Some(form) = &self.commit_form
@@ -2578,6 +2836,102 @@ impl Repository {
                 .map(|(text, color)| (text.as_str(), *color));
             form.draw(frame, body, notice);
         }
+    }
+
+    /// Run a network Git command without leaving the TUI. The footer and
+    /// title show an animated `label`; Ctrl+C cancels. Credential prompts
+    /// are disabled so a missing credential fails instead of hanging.
+    fn run_in_background(
+        &mut self,
+        mut command: Command,
+        label: String,
+        success: String,
+        check_for_conflicts: bool,
+    ) -> io::Result<()> {
+        if self.command_log.running() {
+            return Err(io::Error::other("Wait for the running command to finish"));
+        }
+        command.env("GIT_TERMINAL_PROMPT", "0");
+        let script = format!("{command:?}");
+        self.message = None;
+        self.command_log.start(
+            custom::Invocation {
+                command,
+                script,
+                output: "terminal".into(),
+                title: label.clone(),
+                popup_title: None,
+                loading_text: label,
+                check_for_conflicts,
+                success: Some(success),
+            },
+            false,
+        )
+    }
+
+    /// LazyGit's `p`: pull the current branch the way Git is configured to.
+    fn pull_in_background(&mut self) -> io::Result<()> {
+        let branch = rebase::branch(&self.root)?;
+        let mut command = git::command(&self.root);
+        command.args(["pull", "--no-edit"]);
+        self.run_in_background(
+            command,
+            format!("Pulling {branch}"),
+            format!("Pulled {branch}"),
+            true,
+        )
+    }
+
+    /// The `:` prompt as a centered popup, like LazyGit's shell command
+    /// prompt, with this session's recent commands below the input.
+    fn draw_shell_prompt(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        input: &str,
+        history_index: Option<usize>,
+    ) {
+        let recent = self.shell_history.len().min(6);
+        let width = area.width.saturating_sub(4).clamp(area.width.min(40), 80);
+        let height = (5 + u16::try_from(recent).unwrap_or_default() + u16::from(recent > 0))
+            .min(area.height);
+        let popup = Rect {
+            x: area.x + (area.width - width) / 2,
+            y: area.y + (area.height - height) / 3,
+            width,
+            height,
+        };
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(Color::Cyan))
+            .title(Line::styled(" Shell command ", Modifier::BOLD))
+            .title_bottom(Line::styled(
+                " Enter run · Esc cancel · ↑/↓ history · ^D delete entry ",
+                Color::DarkGray,
+            ));
+        let inner = block.inner(popup);
+        frame.render_widget(ratatui::widgets::Clear, popup);
+        frame.render_widget(block, popup);
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled("$ ", Color::Cyan),
+                Span::raw(git::label(input)),
+                Span::raw("▏"),
+            ]),
+            Line::default(),
+        ];
+        if recent > 0 {
+            lines.push(Line::styled("Recent", Color::DarkGray));
+        }
+        for (index, command) in self.shell_history.iter().take(recent).enumerate() {
+            let style = if history_index == Some(index) {
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(Color::DarkGray)
+            };
+            lines.push(Line::styled(format!("  {}", git::label(command)), style));
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
     }
 
     /// The numbered windows, with the current one marked.
@@ -2691,28 +3045,46 @@ impl Repository {
     }
 
     fn draw_diff(&mut self, frame: &mut Frame, area: Rect) {
-        let title = match self.side {
+        let side = match self.side {
             DiffSide::Staged => "Staged diff",
             DiffSide::Unstaged => "Unstaged diff",
         };
+        let title = match &self.diff_search {
+            Some((query, true)) => format!("{side} · /{}▏", git::label(query)),
+            Some((query, false)) => format!("{side} · /{}", git::label(query)),
+            None => side.to_owned(),
+        };
         self.page = usize::from(area.height.saturating_sub(2)).max(1);
-        self.offset = self.offset.min(self.diff.len().saturating_sub(self.page));
-        let lines = self
-            .diff
-            .iter()
+        let rows = git::diff_lines(
+            self.diff.iter().map(String::as_str),
+            area.width.saturating_sub(2),
+        );
+        self.diff_rows = rows.len();
+        // Let the last match scroll to the top third, like the jump does.
+        let slack = if self.diff_search.is_some() {
+            self.page / 3
+        } else {
+            0
+        };
+        self.offset = self
+            .offset
+            .min((rows.len() + slack).saturating_sub(self.page));
+        let query = self
+            .diff_search
+            .as_ref()
+            .map(|(query, _)| query.to_lowercase())
+            .filter(|query| !query.is_empty());
+        let lines: Vec<_> = rows
+            .into_iter()
             .skip(self.offset)
             .take(self.page)
-            .map(|line| {
-                let color = match line.as_bytes().first() {
-                    Some(b'+') => Color::Green,
-                    Some(b'-') => Color::Red,
-                    Some(b'@') => Color::Cyan,
-                    _ => Color::Reset,
-                };
-                Line::styled(line.as_str(), color)
-            });
+            .map(|line| match &query {
+                Some(query) => highlight(line, query),
+                None => line,
+            })
+            .collect();
         frame.render_widget(
-            Paragraph::new(lines.collect::<Vec<_>>()).block(Block::bordered().title(title)),
+            Paragraph::new(lines).block(Block::bordered().title(title)),
             area,
         );
     }
@@ -2788,4 +3160,41 @@ fn row_at(area: Rect, y: u16) -> Option<usize> {
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+}
+
+/// An overview window tab: a view and, for a remote's branches, its remote.
+type Tab = (View, Option<String>);
+
+fn tab_of(panel: &Panel) -> Tab {
+    (panel.view, panel.scope().map(str::to_owned))
+}
+
+/// Mark each case-insensitive occurrence of `query` in a rendered line.
+fn highlight(line: Line<'static>, query: &str) -> Line<'static> {
+    let mark = Style::new().fg(Color::Black).bg(Color::Yellow);
+    let mut spans = Vec::new();
+    for span in line.spans {
+        let text = span.content.to_string();
+        let lower = text.to_lowercase();
+        // Lowercasing can change byte lengths; only split when it doesn't.
+        if lower.len() != text.len() || !lower.contains(query) {
+            spans.push(span);
+            continue;
+        }
+        let mut start = 0;
+        for (index, _) in lower.match_indices(query) {
+            if index > start {
+                spans.push(Span::styled(text[start..index].to_owned(), span.style));
+            }
+            spans.push(Span::styled(
+                text[index..index + query.len()].to_owned(),
+                mark,
+            ));
+            start = index + query.len();
+        }
+        if start < text.len() {
+            spans.push(Span::styled(text[start..].to_owned(), span.style));
+        }
+    }
+    Line::from(spans).style(line.style)
 }

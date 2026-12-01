@@ -463,6 +463,12 @@ const REMOTE_BRANCH: &[Spec] = &[
 ];
 
 const COMMIT: &[Spec] = &[
+    git_op(
+        "Check out commit (detached HEAD)",
+        &["checkout", "--detach", "$ref"],
+        None,
+        true,
+    ),
     special(
         "Copy commit subject",
         Operation::CopyCommit("%s"),
@@ -598,6 +604,12 @@ const COMMIT: &[Spec] = &[
 ];
 
 const TAG: &[Spec] = &[
+    git_op(
+        "Check out tag (detached HEAD)",
+        &["checkout", "--detach", "$ref"],
+        None,
+        true,
+    ),
     git_op(
         "Detach HEAD at tag",
         &["switch", "--detach", "--", "$ref"],
@@ -1056,6 +1068,38 @@ impl Actions {
 
     pub fn editing(&self) -> bool {
         !self.confirming && (self.pending.is_some() || self.menu.search.is_some())
+    }
+
+    /// A repository-wide action run straight from a key, such as LazyGit's
+    /// `p` (pull) and `P` (push), without opening the menu.
+    pub fn shortcut(label: &str) -> Option<Request> {
+        let spec = GENERAL.iter().find(|spec| spec.label == label)?;
+        Some(Request {
+            operation: spec.operation,
+            label: spec.label.to_owned(),
+            target: None,
+            value: String::new(),
+            commits: Vec::new(),
+        })
+    }
+
+    /// Choose a menu item by label, as if it were selected and Enter
+    /// pressed: it prompts or asks for confirmation when the item does.
+    /// Returns `None` when the item is not available here.
+    pub fn choose(&mut self, label: &str) -> Option<Action> {
+        let spec = self
+            .menu
+            .specs
+            .iter()
+            .copied()
+            .find(|spec| self.label(*spec) == label)?;
+        if spec.input.is_some() || spec.confirm {
+            self.pending = Some((spec, String::new()));
+            self.confirming = spec.input.is_none();
+            Some(Action::Stay)
+        } else {
+            Some(self.request(spec, String::new()))
+        }
     }
 
     fn request(&mut self, spec: Spec, value: String) -> Action {
