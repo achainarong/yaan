@@ -1,0 +1,201 @@
+# yaan
+
+`yaan` is a Rust terminal Git client with a multi-repository workspace
+dashboard. It uses system Git. `fzf` and LazyGit are optional external tools,
+and the native views do not depend on them.
+
+Build with Rust 1.88+ and install to `~/.local/bin`:
+
+```sh
+make install
+```
+
+`make` builds `target/release/yaan`. Override `PREFIX` or `BINDIR` to install
+elsewhere. `yaan completion zsh` and `yaan completion bash` print shell
+completion scripts.
+
+```sh
+yaan                       # Open the current Git worktree
+yaan ~/Projects            # Find repositories in a workspace
+yaan --recursive=4 ~/Code   # Scan through depth 4 (counting the .git entry)
+yaan --overview --dirty    # Start on the dashboard with the dirty filter
+yaan --panel commits       # Go straight to the commit graph
+yaan --filter src          # Filter history to a path
+```
+
+## Workspace
+
+The **workspace** starts in live search. Type to filter, use ↑/↓ or Ctrl+N/P
+to select a repository, and press Enter to open it. Esc switches to normal
+mode for `j`/`k` and `gg`/`G`; `/` or `i` resumes search, Ctrl+W clears the
+query, and `q` quits in normal mode. Page Up/Down scrolls the selected repo
+preview.
+
+| Key | Action |
+|---|---|
+| Ctrl+D / Ctrl+R | Toggle dirty filtering / rescan |
+| Ctrl+E / Ctrl+G / Ctrl+O | Launch editor / open remote / open a shell |
+| Ctrl+T | Open in `tea` or tmux; `--session` makes this the default action |
+| Ctrl+U | Fetch and prune across the scan scope |
+| Ctrl+S | Confirm workspace sync |
+
+Batch operations include repos hidden by the search or dirty filter. Sync
+fast-forwards clean behind-only branches, pushes ahead-only branches to their
+upstream without force, skips divergent branches, and reports each result.
+
+## Repository
+
+Use `j`/`k` or ↑/↓ to select a changed file, `gg`/`G` to jump, Tab to switch
+between unstaged and staged patches, and Ctrl+D/U to scroll. `s` and `u`
+stage and unstage the file; `c` commits the staged changes. `e` opens the
+selected file in the editor, and `P` opens its diff in the configured pager.
+
+- **File tree and ranges:** Press backtick (`` ` ``) to switch between flat
+  and tree views. Enter toggles the selected directory; `-` and `=` collapse
+  or expand the whole tree. Press `v` and move with `j`/`k` to select a range;
+  press `v` again or Esc to clear it. Space stages the unstaged files in the
+  selection, or unstages it if everything is staged. `s` and `u` explicitly
+  stage and unstage. Selecting a directory includes its collapsed descendants.
+  To start in tree mode, set `show_file_tree = true` in native config or
+  `gui.showFileTree: true` in imported LazyGit YAML.
+- **Patch staging:** Press `p` on a changed file. Move with `j`/`k`, use `v`
+  to select a range, then press Space to apply it or `a` to apply the whole hunk.
+  Tab switches between staging and unstaging.
+- **Merge conflicts:** Press Enter on a conflicted file. Use `j`/`k` to move
+  by hunk, `o`/`t`/`b` to choose current, incoming, or both, and `u` to clear
+  a choice. Enter saves once every hunk has a choice; Esc discards the choices.
+  The resolved file is staged by default. Set `autoStageResolvedConflicts:
+  false` under `git:` in imported YAML to leave staging for later.
+  Once the last conflict is staged, confirm or dismiss the prompt to continue
+  the Git operation.
+- **Panels:** `b` branches, `l` commits, `t` tags, `z` stash, `w` worktrees,
+  `r` remotes, `S` submodules, `L` reflog. `/` filters a panel, `D` marks a
+  revision for comparison, and Enter opens a commit or stash's file list,
+  including any files saved with `git stash --include-untracked`.
+  On a remote, Enter lists its branches; `o` on a branch opens its history.
+  `+`/`_` resize the detail pane. In diff previews, Ctrl+W toggles whitespace
+  changes and `{`/`}` decrease or increase context.
+- **Actions:** Press `m`, then `/` to find Git actions for the current
+  selection. That includes branch switching, merge, stash, fetch/pull/push,
+  worktrees, bisect, conflict resolution, commit editing, reset, and undo/redo.
+  Pull can use fast-forward-only, merge, rebase, or Git's configured strategy.
+  Push and pull also have actions to set an upstream from a remote and branch.
+  An upstream push that would rewrite fetched history asks separately for a
+  force push with lease. Set `git.disableForcePushing: true` to disallow it.
+  Undo and redo also restore lower branch tips recorded by a yaan rebase.
+  If a lower tip has moved or is checked out, the stack change is refused.
+  From a local branch, view divergence from its upstream or closest configured
+  main branch. Select a commit to inspect its changed files.
+  `C` queues commits for cherry-pick; `V` applies the queue after confirmation.
+- **History editing:** The interactive rebase editor uses `j`/`k` to move,
+  `J`/`K` to reorder, and `p`/`r`/`e`/`s`/`f`/`d` to edit the plan. Use `B`
+  in commits to mark a base for `R` in branches. In a commit's file list,
+  `p` opens historical patch actions for applying, reversing, removing, or
+  splitting a selection into a separate commit. History rewrites ask for
+  confirmation. A cyan diamond marks another local branch tip in the history.
+  With `git config rebase.updateRefs true` (Git 2.38+), interactive edits,
+  rewording, and historical patch rewrites can move lower branches with the
+  stack. Use `J`/`K` to move an `update-ref` entry in the plan or `d` to drop it.
+  Simple and interactive rebase keep branches that share the original tip on
+  the old history. A fixup for a commit owned by a lower branch goes at that
+  branch's tip when `rebase.updateRefs` is enabled. On the checked-out branch,
+  **Move unpushed commits to a new stacked branch** keeps the commits and local
+  edits on the new branch and returns the original branch to its upstream tip.
+  Use the actions menu to revert the selected range or drop it from the
+  current branch's first-parent history. Repeated undo/redo walks the worktree's
+  HEAD reflog within the session, including branch switches. Undoing a commit
+  leaves its changes staged. Undoing a rewrite moves only the checked-out
+  branch and refuses to overwrite conflicting local edits.
+
+Press `c` to compose a commit from staged changes. Tab switches between the
+subject and multiline description, Ctrl+S commits, and Ctrl+E hands off to
+Git's editor. Esc and failed commits preserve the draft in the worktree's Git
+directory. The actions menu also offers an explicit commit without hooks.
+Ctrl+G in the form opens co-author and clipboard actions. Commit history
+actions can copy the subject, full message, or author. LazyGit YAML settings
+`git.commitPrefix`, `git.commitPrefixes`, `git.commit.autoWrapCommitMessage`,
+`git.commit.autoWrapWidth`, `os.copyToClipboardCmd`, and `os.readFromClipboardCmd`
+are supported.
+
+`?` lists keys, Ctrl+R refreshes, and Esc returns to the previous view. Use
+`:` to run a shell command in the repository. ↑/↓ recall commands from this
+session; a leading space keeps a command out of that history. Ctrl+S filters
+history by a selected or typed path or author. Commit history follows file
+renames and uses the path at each revision in diff previews. Select a commit
+range with `v` and `j`/`k` to preview its combined diff.
+
+## Configuration and compatibility
+
+Run `yaan --init-config` to create `$XDG_CONFIG_HOME/yaan/config`
+(`~/.config/yaan/config` by default). Existing files are preserved. When no
+`yaan` config exists, it tries Repowatch's config and then looks for LazyGit's
+`config.yml` in its standard config directories. A legacy
+`view_tool = lazygit` selects the native repository view. Set an explicit
+`view_tool` in `yaan`'s own config to delegate to an external viewer.
+
+Native configuration accepts `bind.workspace.KEY` and `bind.repo.KEY`
+remaps, `pager`, and `command.NAME` entries in the actions menu. Commands take
+quoted arguments and support `$repo`, `$branch`, and `$item` as whole
+arguments. `--config path.yml` imports LazyGit log and diff options, refresh
+and fetch settings, a pager, selected universal keybindings, and custom commands.
+Use `--use-config-dir` (`-ucd`) to read `config` or `config.yml` from a
+specific directory, or set `CONFIG_DIR`. Use `--use-config-file
+base.yml,local.yml` or `LG_CONFIG_FILE` to layer YAML files. Later scalar
+settings override earlier ones; custom commands accumulate and the later
+binding wins when shortcuts overlap. `--config` alone prints yaan defaults.
+Repository config layers parent directories' `.lazygit.yml` files from
+outermost to nearest, then `lazygit.yml` in the repository's common Git
+directory. Linked worktrees share those settings.
+Ctrl+R or regaining terminal focus reloads config. An invalid edit displays
+an error and leaves the previous config active. Imported
+commands are available in `m` and can use their configured keys in matching
+panels. They support Go-template expressions, common selection fields,
+`{{.Form.Key}}` answers, `| quote`, and input, confirmation, static menu, and
+command-generated menu prompts. On Unix, `log` streams combined stdout and
+stderr to the command log, and `logWithPty` uses a pseudo-terminal so
+ terminal-aware commands can emit ANSI colors. Press `@` to reopen the log,
+Esc to hide it, or Ctrl+C to cancel the running command. `popup` shows the
+result after completion; `terminal` hands control to the terminal. `commandMenu`
+groups retain their parent shortcut and open a submenu filtered to the active
+ panel. Child shortcuts apply inside that submenu. The `runCommand` template
+helper runs in the selected repository and accepts at most one line of output.
+Press `v` in commits, branch history, or reflog and move the cursor to populate
+`SelectedCommitRange.From` and `.To` with the bottom and top selected hashes.
+Templates can read files, commits, branches, and other selections while another
+panel is focused. `SelectedCommit` follows the active history (including its
+child views) and otherwise uses the local commit selection.
+The log also records output and exit status from staging, unstaging, committing,
+switching branches, and Git actions that run inside the repository view.
+
+Set `fetch_interval` to seconds to fetch remotes while a repository view is
+open. The default is off; set `git.autoFetch: false` to disable it in imported
+YAML. Manual and background fetch also fast-forward configured main branches
+that are strictly behind their upstream and aren't checked out in any worktree.
+Set `git.autoForwardBranches` to `allBranches` for all eligible branches or
+`none` to update tracking refs only.
+
+Use `yaan --debug` to record local process exit statuses and lifecycle events,
+`yaan --logs` to follow the log, and `yaan --print-log-path` to locate it.
+Debug logs omit command arguments and output.
+
+On macOS and Linux (Arm64 and x86-64), `yaan --profile` serves CPU and sampled
+live heap profiles on loopback. Download them while `yaan` is running:
+
+```sh
+curl -f -o cpu.pb.gz 'http://127.0.0.1:6060/debug/pprof/profile?seconds=10'
+go tool pprof -top cpu.pb.gz
+curl -f -o heap.pb.gz 'http://127.0.0.1:6060/debug/pprof/heap'
+go tool pprof -top "$(command -v yaan)" heap.pb.gz
+```
+
+The branch actions menu can open a pull request form in your browser without
+pushing or publishing anything. It supports GitHub, GitLab, Bitbucket,
+Bitbucket Server, Azure DevOps, Gitea, and Codeberg. To add a custom host, use
+`services: {git.example.org: "gitlab:web.example.org"}` in YAML. Commit actions
+also open the selected commit on the configured service. Opening an existing
+GitHub PR still requires `gh`. `yaan` was validated on macOS and Linux/aarch64.
+
+The workspace behavior is based on [Repowatch](https://github.com/2kabhishek/repowatch)
+by 2KAbhishek and contributors. The repository workflows are inspired by
+[LazyGit](https://github.com/jesseduffield/lazygit) by Jesse Duffield and
+contributors. See [LICENSE](LICENSE) for GPLv3 terms.

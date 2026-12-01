@@ -1,0 +1,723 @@
+mod actions;
+mod background;
+mod command_log;
+mod commit_form;
+mod config;
+mod conflicts;
+mod custom;
+mod dashboard;
+mod diagnostics;
+mod files;
+mod git;
+mod git_ui;
+mod hosting;
+mod patch;
+mod profiling;
+mod rebase;
+mod repository;
+mod undo;
+
+use std::{
+    error::Error,
+    ffi::OsString,
+    io::{self, IsTerminal},
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use clap::{CommandFactory, Parser, ValueEnum};
+use crossterm::{
+    event::{
+        self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    },
+    execute,
+    terminal::{EnterAlternateScreen, enable_raw_mode},
+};
+use ratatui::widgets::ListState;
+
+#[derive(Parser)]
+#[command(version, about, disable_version_flag = true)]
+struct Args {
+    /// Print version
+    #[arg(short = 'v', long, action = clap::ArgAction::Version)]
+    version: Option<bool>,
+
+    /// Directory to inspect
+    #[arg(default_value = ".")]
+    directory: PathBuf,
+
+    /// Open a specific Git worktree (alternative to DIRECTORY)
+    #[arg(
+        short = 'p',
+        visible_short_alias = 'w',
+        long,
+        visible_alias = "work-tree",
+        value_name = "DIRECTORY"
+    )]
+    path: Option<PathBuf>,
+
+    /// Use a Git directory separate from the worktree
+    #[arg(short = 'g', long, value_name = "DIRECTORY", conflicts_with_all = ["overview", "dirty", "recursive"])]
+    git_dir: Option<PathBuf>,
+
+    /// Show only repositories with local changes or upstream divergence
+    #[arg(short, long)]
+    dirty: bool,
+
+    /// Scan recursively (default depth: 3; depth counts the .git entry)
+    #[arg(short, long, value_name = "DEPTH", num_args = 0..=1, require_equals = true)]
+    recursive: Option<Option<usize>>,
+
+    /// Open the workspace dashboard even inside a Git worktree
+    #[arg(short, long)]
+    overview: bool,
+
+    /// Open the selected repository as a terminal multiplexer session
+    #[arg(short, long)]
+    session: bool,
+
+    /// Write a starter yaan configuration without overwriting an existing file
+    #[arg(short = 'i', long)]
+    init_config: bool,
+
+    /// Print the default configuration, or read a specific file when supplied
+    #[arg(
+        long,
+        value_name = "FILE",
+        num_args = 0..=1,
+        conflicts_with_all = ["use_config_dir", "use_config_file"]
+    )]
+    config: Option<Option<PathBuf>>,
+
+    /// Read comma-separated LazyGit YAML config files in order
+    #[arg(long, value_name = "FILE", value_delimiter = ',', conflicts_with_all = ["use_config_dir", "init_config"])]
+    use_config_file: Vec<PathBuf>,
+
+    /// Read the yaan config from this directory
+    #[arg(long, value_name = "DIRECTORY")]
+    use_config_dir: Option<PathBuf>,
+
+    /// Print the default configuration
+    #[arg(short = 'c', long)]
+    print_config: bool,
+
+    /// Print the yaan configuration directory
+    #[arg(long)]
+    print_config_dir: bool,
+
+    /// Record local diagnostics (subprocess exit status and lifecycle)
+    #[arg(long)]
+    debug: bool,
+
+    /// Serve CPU and sampled heap profiles on 127.0.0.1:6060 while yaan is running
+    #[arg(long)]
+    profile: bool,
+
+    /// Follow the debug log in this terminal
+    #[arg(short = 'l', long)]
+    logs: bool,
+
+    /// Print the path to the debug log
+    #[arg(long)]
+    print_log_path: bool,
+
+    /// Print a completion script for the given shell
+    #[arg(long, value_enum)]
+    completion: Option<clap_complete::Shell>,
+
+    /// Open a specific repository panel
+    #[arg(long, value_enum)]
+    panel: Option<git_ui::View>,
+
+    /// Initial width of the repository detail pane
+    #[arg(long, value_enum, default_value_t)]
+    screen_mode: repository::ScreenMode,
+
+    /// Filter repository history, reflog, and stash to this path
+    #[arg(short = 'f', long, value_name = "PATH")]
+    filter: Option<PathBuf>,
+
+    #[arg(long, hide = true)]
+    internal_rebase_todo: Option<PathBuf>,
+
+    #[arg(long, hide = true, num_args = 2)]
+    internal_rebase_refs: Vec<PathBuf>,
+
+    #[arg(long, hide = true)]
+    internal_git_message: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    match run(Args::parse_from(legacy_args(std::env::args_os()))) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("yaan: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// Preserve `-r 4` and `-r <directory>` as well as `--recursive=4`.
+// Clap's optional value would otherwise consume a directory as the depth.
+fn legacy_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut args = args.into_iter().peekable();
+    let mut parsed = Vec::new();
+    parsed.extend(args.next());
+    if args.peek().is_some_and(|arg| arg == "completion") {
+        let command = args.next().unwrap_or_default();
+        if args.peek().is_some_and(|arg| {
+            arg.to_str()
+                .and_then(|shell| clap_complete::Shell::from_str(shell, true).ok())
+                .is_some()
+        }) {
+            parsed.push("--completion".into());
+        } else {
+            parsed.push(command);
+        }
+    }
+    while let Some(mut arg) = args.next() {
+        if arg == "--" {
+            parsed.push(arg);
+            parsed.extend(args);
+            break;
+        }
+        for (alias, canonical) in [
+            ("-cd", "--print-config-dir"),
+            ("-ucd", "--use-config-dir"),
+            ("-ucf", "--use-config-file"),
+            ("-sm", "--screen-mode"),
+        ] {
+            if arg == alias {
+                arg = canonical.into();
+                break;
+            }
+            if let Some(value) = arg
+                .to_str()
+                .and_then(|arg| arg.strip_prefix(alias))
+                .and_then(|arg| arg.strip_prefix('='))
+            {
+                arg = format!("{canonical}={value}").into();
+                break;
+            }
+        }
+        if (arg == "-r" || arg == "--recursive")
+            && args
+                .peek()
+                .and_then(|next| next.to_str())
+                .is_some_and(|next| {
+                    !next.is_empty() && next.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            && let Some(depth) = args.next()
+        {
+            arg.push("=");
+            arg.push(depth);
+        }
+        parsed.push(arg);
+    }
+    parsed
+}
+
+fn run(args: Args) -> Result<(), Box<dyn Error>> {
+    if args.print_log_path {
+        println!("{}", diagnostics::path()?.display());
+        return Ok(());
+    }
+    if args.logs {
+        let path = diagnostics::path()?;
+        if !path.is_file() {
+            return Err(format!(
+                "No debug log at {}; start yaan with --debug first",
+                path.display()
+            )
+            .into());
+        }
+        let mut command = Command::new("tail");
+        command.args(["-n", "100", "-F", "--"]).arg(path);
+        return run_command(command).map_err(Into::into);
+    }
+    if args.debug {
+        diagnostics::start()?;
+    }
+    if let Some(path) = args.internal_rebase_todo {
+        return rebase::edit_todo(path).map_err(Into::into);
+    }
+    if let [state, record] = args.internal_rebase_refs.as_slice() {
+        return undo::record_stack(state, record).map_err(Into::into);
+    }
+    if let Some(path) = args.internal_git_message {
+        return rebase::replace_message(&path).map_err(Into::into);
+    }
+    if let Some(shell) = args.completion {
+        clap_complete::generate(shell, &mut Args::command(), "yaan", &mut io::stdout());
+        return Ok(());
+    }
+    if args.print_config || matches!(args.config, Some(None)) {
+        print!("{}", config::Config::template());
+        return Ok(());
+    }
+    let env_config_dir = || {
+        std::env::var_os("CONFIG_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    };
+    if args.print_config_dir {
+        let path = match args.use_config_dir.or_else(env_config_dir) {
+            Some(dir) => dir,
+            None => config::Config::directory()?,
+        };
+        println!("{}", path.display());
+        return Ok(());
+    }
+    let config_file = args.config.flatten();
+    if args.init_config {
+        let target = config_file.or_else(|| {
+            args.use_config_dir
+                .or_else(env_config_dir)
+                .map(|dir| dir.join("config"))
+        });
+        println!(
+            "Created {}",
+            config::Config::init(target.as_deref())?.display()
+        );
+        return Ok(());
+    }
+    let config_source = if let Some(file) = config_file {
+        config::Source::File(file)
+    } else if !args.use_config_file.is_empty() {
+        config::Source::Layers(args.use_config_file)
+    } else if let Some(dir) = args.use_config_dir {
+        config::Source::Directory(dir)
+    } else {
+        config::Source::from_environment()
+    };
+    let mut config = Rc::new(config_source.load()?);
+    let panel_alias = args
+        .directory
+        .to_str()
+        .and_then(|value| match value {
+            "status" => Some(None),
+            "branch" => Some(Some(git_ui::View::Branches)),
+            "log" => Some(Some(git_ui::View::Commits)),
+            "stash" => Some(Some(git_ui::View::Stash)),
+            _ => None,
+        })
+        .filter(|_| args.path.is_some() || !args.directory.exists());
+    let target = args.path.as_deref().unwrap_or_else(|| {
+        if panel_alias.is_some() {
+            Path::new(".")
+        } else {
+            &args.directory
+        }
+    });
+    let panel = args
+        .panel
+        .or_else(|| args.filter.as_ref().map(|_| git_ui::View::Commits))
+        .or_else(|| panel_alias.flatten());
+    let directory = target
+        .canonicalize()
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", target.display())))?;
+    if !directory.is_dir() {
+        return Err(format!("{} is not a directory", directory.display()).into());
+    }
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("an interactive terminal is required".into());
+    }
+
+    git::check()?;
+    if let Some(git_dir) = &args.git_dir {
+        git::use_explicit_repo(directory.clone(), git_dir.canonicalize()?)?;
+    }
+    let recursive = args
+        .recursive
+        .or_else(|| (config.recursive && args.git_dir.is_none()).then_some(None))
+        .map(|depth| depth.unwrap_or(config.max_depth));
+    let dirty = args.dirty || (config.dirty && args.git_dir.is_none());
+    let root = if args.overview || dirty || recursive.is_some() {
+        None
+    } else {
+        git::worktree(&directory)?
+    };
+    if args.git_dir.is_some() && root.is_none() {
+        return Err("the specified Git directory could not be opened as a worktree".into());
+    }
+    if let Some(root) = &root {
+        if args.session {
+            return run_command(config.session(root)).map_err(Into::into);
+        }
+        if let Some(command) = viewer(&config, root) {
+            return run_command(command).map_err(Into::into);
+        }
+    }
+    if args.profile {
+        profiling::start()?;
+    }
+    let (mut dashboard, mut repository) = match root {
+        Some(root) => (
+            None,
+            Some(repository::Repository::new(
+                root,
+                panel,
+                args.filter,
+                Rc::clone(&config),
+                args.screen_mode,
+            )),
+        ),
+        None => (
+            Some(dashboard::Dashboard::new(
+                directory,
+                recursive,
+                dirty,
+                Rc::clone(&config),
+                args.session,
+            )),
+            None,
+        ),
+    };
+    let mut terminal = match ratatui::try_init() {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            let _ = ratatui::try_restore();
+            return Err(error.into());
+        }
+    };
+    let result = (|| -> io::Result<()> {
+        let _event_modes = EventModes;
+        execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange)?;
+        let mut fetch = None;
+        let mut fetch_interval = 0;
+        let mut refresh_interval = Duration::ZERO;
+        let mut next_refresh = Instant::now();
+        loop {
+            let active_config = repository
+                .as_ref()
+                .map_or(config.as_ref(), |repo| repo.config());
+            if active_config.fetch_interval != fetch_interval {
+                fetch_interval = active_config.fetch_interval;
+                fetch = background::Fetch::new(fetch_interval);
+            }
+            let refresh = Duration::from_secs(active_config.refresh_interval.min(86_400));
+            if refresh_interval != refresh {
+                refresh_interval = refresh;
+                next_refresh = Instant::now() + refresh;
+            }
+            if let Some(repository) = &mut repository {
+                repository.tick_command_log();
+            }
+            if let Some(dashboard) = &mut dashboard {
+                dashboard.tick();
+            }
+            if let Some(fetch) = &mut fetch {
+                let result = fetch.tick(repository.as_ref().map(repository::Repository::root));
+                if let Some(repo) = &mut repository {
+                    match result {
+                        Ok(Some(path)) if repo.root() == path => repo.finish_background_fetch(),
+                        Err(error) => repo.background_error(error),
+                        _ => {}
+                    }
+                }
+            }
+            if !refresh_interval.is_zero() && Instant::now() >= next_refresh {
+                next_refresh = Instant::now() + refresh_interval;
+                if let Some(repository) = &mut repository {
+                    repository.refresh_if_idle();
+                } else if let Some(dashboard) = &mut dashboard {
+                    dashboard.refresh_if_idle();
+                }
+            }
+            terminal.draw(|frame| {
+                if let Some(repository) = &mut repository {
+                    repository.draw(frame);
+                } else if let Some(dashboard) = &mut dashboard {
+                    dashboard.draw(frame);
+                }
+            })?;
+
+            let busy = dashboard.as_ref().is_some_and(dashboard::Dashboard::busy);
+            let logging = repository
+                .as_ref()
+                .is_some_and(repository::Repository::running_command);
+            let interval = [
+                busy.then_some(Duration::from_millis(100)),
+                logging.then_some(Duration::from_millis(40)),
+                (!refresh_interval.is_zero())
+                    .then(|| next_refresh.saturating_duration_since(Instant::now())),
+                fetch.as_ref().map(background::Fetch::wait),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            if let Some(interval) = interval
+                && !event::poll(interval)?
+            {
+                continue;
+            }
+            let event = event::read()?;
+            if matches!(event, Event::FocusGained)
+                || matches!(event, Event::Key(key) if key.kind != KeyEventKind::Release && control(key, 'r'))
+            {
+                match config_source.load() {
+                    Ok(next) if next != *config => {
+                        config = Rc::new(next);
+                        if let Some(dashboard) = &mut dashboard {
+                            dashboard.set_config(Rc::clone(&config));
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(repository) = &mut repository {
+                            repository.config_error(error);
+                        } else if let Some(dashboard) = &mut dashboard {
+                            dashboard.config_error(error);
+                        }
+                        continue;
+                    }
+                    Ok(_) => {}
+                }
+                if let Some(repository) = &mut repository
+                    && !repository.reload_config(&config, false)
+                {
+                    continue;
+                }
+                if matches!(event, Event::FocusGained) {
+                    if let Some(repository) = &mut repository {
+                        repository.refresh_if_idle();
+                    } else if let Some(dashboard) = &mut dashboard {
+                        dashboard.refresh_if_idle();
+                    }
+                    continue;
+                }
+            }
+            let key = match event {
+                Event::Key(key) => key,
+                Event::Paste(text) => {
+                    if let Some(repository) = &mut repository {
+                        repository.paste(&text);
+                    } else if let Some(dashboard) = &mut dashboard {
+                        dashboard.paste(&text);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            if control(key, 'c') {
+                if logging && let Some(repository) = &mut repository {
+                    repository.cancel_command();
+                    continue;
+                }
+                if !busy {
+                    break;
+                }
+            }
+            let editing = repository.as_ref().map_or_else(
+                || {
+                    dashboard
+                        .as_ref()
+                        .is_some_and(dashboard::Dashboard::editing)
+                },
+                repository::Repository::editing,
+            );
+            let active_config = repository
+                .as_ref()
+                .map_or(config.as_ref(), |repo| repo.config());
+            let Some(key) = active_config.binding(repository.is_none(), editing, key) else {
+                continue;
+            };
+            if let Some(current) = &mut repository {
+                let previous_root = current.root().to_owned();
+                if current.handle(key) {
+                    repository = None;
+                    if let Some(dashboard) = &mut dashboard {
+                        dashboard.refresh();
+                    } else {
+                        break;
+                    }
+                } else if current.root() != previous_root {
+                    current.reload_config(&config, true);
+                } else if let Some((command, success)) = current.take_foreground() {
+                    let result = run_foreground(&mut terminal, command)?;
+                    current.finish_foreground(result, &success);
+                }
+            } else if let Some(dashboard) = &mut dashboard {
+                match dashboard.handle(key) {
+                    dashboard::Action::Open(path) => {
+                        repository = Some(repository::Repository::new(
+                            path,
+                            panel,
+                            None,
+                            Rc::clone(&config),
+                            args.screen_mode,
+                        ));
+                    }
+                    dashboard::Action::Run(command) => {
+                        let result = run_foreground(&mut terminal, command)?;
+                        dashboard.return_from_tool(result);
+                    }
+                    dashboard::Action::Quit => break,
+                    dashboard::Action::Stay => {}
+                }
+            }
+        }
+        Ok(())
+    })();
+    let restore = ratatui::try_restore();
+    diagnostics::record(format_args!(
+        "yaan exited; event loop success={}",
+        result.is_ok()
+    ));
+    result?;
+    restore?;
+    Ok(())
+}
+
+fn viewer(config: &config::Config, path: &Path) -> Option<Command> {
+    match config.view.as_slice() {
+        [] => None,
+        [program] if program == "yaan" => None,
+        _ => config::tool(&config.view, path),
+    }
+}
+
+fn run_command(mut command: Command) -> io::Result<()> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let status = command
+        .status()
+        .map_err(|error| io::Error::other(format!("{program}: {error}")))?;
+    diagnostics::record(format_args!("foreground command: {status}"));
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("{program} exited with {status}")))
+    }
+}
+
+fn run_foreground(
+    terminal: &mut ratatui::DefaultTerminal,
+    command: Command,
+) -> io::Result<io::Result<()>> {
+    execute!(io::stdout(), DisableFocusChange, DisableBracketedPaste)?;
+    ratatui::try_restore()?;
+    let result = run_command(command);
+    enable_raw_mode()?;
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableFocusChange
+    )?;
+    terminal.clear()?;
+    Ok(result)
+}
+
+struct EventModes;
+
+impl Drop for EventModes {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableFocusChange, DisableBracketedPaste);
+    }
+}
+
+fn append_paste(input: &mut String, text: &str) {
+    for (index, word) in text.split_whitespace().enumerate() {
+        if index > 0 {
+            input.push(' ');
+        }
+        input.extend(word.chars().filter(|ch| !ch.is_control()));
+    }
+}
+
+fn control(key: KeyEvent, character: char) -> bool {
+    key.code == KeyCode::Char(character) && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+fn typed_character(key: KeyEvent) -> Option<char> {
+    if let KeyCode::Char(ch) = key.code
+        && !ch.is_control()
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    {
+        return Some(ch);
+    }
+    None
+}
+
+#[derive(Default)]
+struct Navigation {
+    state: ListState,
+    pending_g: bool,
+}
+
+impl Navigation {
+    fn select(&mut self, index: usize, len: usize) {
+        self.state
+            .select(len.checked_sub(1).map(|last| index.min(last)));
+    }
+
+    fn handle(&mut self, key: KeyEvent, len: usize) -> bool {
+        let pending_g = std::mem::take(&mut self.pending_g);
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            return false;
+        }
+        let current = self.state.selected().unwrap_or_default();
+        let next = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => current.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => current.saturating_add(1),
+            KeyCode::Home => 0,
+            KeyCode::End | KeyCode::Char('G') => len.saturating_sub(1),
+            KeyCode::Char('g') if pending_g => 0,
+            KeyCode::Char('g') => {
+                self.pending_g = true;
+                return true;
+            }
+            _ => return false,
+        };
+        self.select(next, len);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recursive_switch_keeps_legacy_optional_depth_syntax() {
+        for (flags, depth) in [
+            (vec!["-r"], None),
+            (vec!["-r", "5"], Some(5)),
+            (vec!["--recursive"], None),
+            (vec!["--recursive=7"], Some(7)),
+        ] {
+            let args = ["yaan"]
+                .into_iter()
+                .chain(flags)
+                .chain(["workspace"])
+                .map(OsString::from);
+            let args = Args::try_parse_from(legacy_args(args)).unwrap();
+            assert_eq!(args.recursive, Some(depth));
+            assert_eq!(args.directory, PathBuf::from("workspace"));
+        }
+    }
+
+    #[test]
+    fn help_and_version_are_available_without_a_terminal() {
+        for (flag, kind) in [
+            ("--help", clap::error::ErrorKind::DisplayHelp),
+            ("-v", clap::error::ErrorKind::DisplayVersion),
+            ("--version", clap::error::ErrorKind::DisplayVersion),
+        ] {
+            let Err(error) = Args::try_parse_from(["yaan", flag]) else {
+                panic!("{flag} did not exit after displaying information");
+            };
+            assert_eq!(error.kind(), kind);
+        }
+    }
+}

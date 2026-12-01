@@ -1,0 +1,1415 @@
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    fs, io,
+    io::{Seek, Write},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::{Arc, Mutex, OnceLock},
+    thread,
+};
+
+type Result<T> = io::Result<T>;
+
+static EXPLICIT_REPO: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+
+pub fn use_explicit_repo(worktree: PathBuf, git_dir: PathBuf) -> Result<()> {
+    EXPLICIT_REPO
+        .set((worktree, git_dir))
+        .map_err(|_| io::Error::other("A Git directory was already selected"))
+}
+
+pub fn command(path: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(path).args([
+        "--no-pager",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+    ]);
+    clear_repo_environment(&mut command);
+    if let Some((worktree, git_dir)) = EXPLICIT_REPO.get()
+        && worktree == path
+    {
+        command
+            .arg("--git-dir")
+            .arg(git_dir)
+            .arg("--work-tree")
+            .arg(worktree);
+    }
+    command
+}
+
+pub fn shell_context(command: &mut Command, path: &Path) {
+    clear_repo_environment(command);
+    if let Some((worktree, git_dir)) = EXPLICIT_REPO.get()
+        && worktree == path
+    {
+        command
+            .env("GIT_DIR", git_dir)
+            .env("GIT_WORK_TREE", worktree);
+    }
+}
+
+fn clear_repo_environment(command: &mut Command) {
+    // Select the repo and index from the working directory, even if yaan was
+    // started from a Git hook with another repository's context exported.
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_QUARANTINE_PATH",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        command.env_remove(variable);
+    }
+}
+
+pub fn literal_command(path: &Path) -> Command {
+    let mut command = command(path);
+    command.arg("--literal-pathspecs");
+    command
+}
+
+pub fn literal_text<const N: usize>(path: &Path, args: [&str; N]) -> Result<String> {
+    let output = checked(literal_command(path).args(args).output()?)?;
+    Ok(String::from_utf8_lossy(&output)
+        .trim_end_matches('\n')
+        .to_owned())
+}
+
+pub fn checked(output: Output) -> Result<Vec<u8>> {
+    crate::diagnostics::record(format_args!("subprocess: {}", output.status));
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let message = [stdout.trim(), stderr.trim()]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(io::Error::other(if message.is_empty() {
+        format!("Git exited with {}", output.status)
+    } else {
+        message
+    }))
+}
+
+pub fn check() -> Result<()> {
+    checked(
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .map_err(|error| io::Error::new(error.kind(), format!("cannot run git: {error}")))?,
+    )?;
+    Ok(())
+}
+
+pub fn worktree(path: &Path) -> Result<Option<PathBuf>> {
+    let mut command = command(path);
+    // Git translates its errors. Use a known locale to distinguish a non-repo
+    // from failures such as a worktree Git refuses to open.
+    let output = command
+        .env("LC_ALL", "C")
+        .args(["rev-parse", "--show-toplevel"])
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("not a git repository") || stderr.contains("must be run in a work tree")
+        {
+            return Ok(None);
+        }
+    }
+    let root = checked(output)?;
+    let root = root.strip_suffix(b"\n").unwrap_or(&root);
+    Ok(Some(path_from_bytes(root)?))
+}
+
+fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let path = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+        Ok(PathBuf::from(path))
+    }
+}
+
+pub fn git_path(root: &Path, name: &str) -> Result<PathBuf> {
+    let path = output(
+        root,
+        ["rev-parse", "--path-format=absolute", "--git-path", name],
+    )?;
+    path_from_bytes(path.strip_suffix(b"\n").unwrap_or(&path))
+}
+
+pub fn config_paths(root: &Path) -> Result<(PathBuf, PathBuf)> {
+    let rev_path = |option| {
+        let output = output(root, ["rev-parse", "--path-format=absolute", option])?;
+        path_from_bytes(output.strip_suffix(b"\n").unwrap_or(&output))
+    };
+    let common = rev_path("--git-common-dir")?;
+    let worktree = if common == rev_path("--absolute-git-dir")? {
+        root.to_owned()
+    } else {
+        let output = output(root, ["worktree", "list", "--porcelain", "-z"])?;
+        let main = output
+            .split(|byte| *byte == 0)
+            .next()
+            .and_then(|record| record.strip_prefix(b"worktree "))
+            .ok_or_else(|| io::Error::other("Cannot locate the repository's main worktree"))?;
+        path_from_bytes(main)?
+    };
+    Ok((worktree, common))
+}
+
+pub fn label(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            result.extend(ch.escape_default());
+        } else {
+            result.push(ch);
+        }
+    }
+    result
+}
+
+pub fn output<I, S>(path: &Path, args: I) -> Result<Vec<u8>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    checked(
+        command(path)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(args)
+            .output()?,
+    )
+}
+
+pub fn text<I, S>(path: &Path, args: I) -> Result<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    Ok(String::from_utf8_lossy(&output(path, args)?)
+        .trim_end_matches('\n')
+        .to_owned())
+}
+
+pub fn browser_url(path: &Path) -> Result<String> {
+    let remote = text(path, ["remote", "get-url", "origin"]).or_else(|_| {
+        let names = text(path, ["remote"])?;
+        let name = names
+            .lines()
+            .next()
+            .ok_or_else(|| io::Error::other("No Git remotes configured"))?;
+        text(path, ["remote", "get-url", name])
+    })?;
+    let safe = remote_web_url(&remote)
+        .ok_or_else(|| io::Error::other("Remote is not a browser-compatible Git URL"))?;
+    Ok(safe)
+}
+
+pub(crate) fn remote_web_url(remote: &str) -> Option<String> {
+    let (scheme, address) = if let Some((scheme, address)) = remote.split_once("://") {
+        match scheme {
+            "http" | "https" => (scheme, address.to_owned()),
+            "ssh" | "git" => ("https", address.to_owned()),
+            _ => return None,
+        }
+    } else {
+        let (host, path) = remote.split_once(':')?;
+        if host.contains('/') || host.len() < 2 {
+            return None;
+        }
+        ("https", format!("{host}/{}", path.trim_start_matches('/')))
+    };
+    let (host, path) = address.split_once('/')?;
+    let host = host.rsplit('@').next()?;
+    let path = path.split(['?', '#']).next()?.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    if host.is_empty()
+        || path.is_empty()
+        || host
+            .chars()
+            .chain(path.chars())
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    Some(format!("{scheme}://{host}/{path}"))
+}
+
+pub fn preview(path: &Path) -> Result<String> {
+    let mut preview = format!("{}\n", label(&path.to_string_lossy()));
+    if let Ok(url) = browser_url(path) {
+        preview.push_str(&format!("{url}\n"));
+    }
+    let status = text(path, ["status", "-sb", "--no-ahead-behind"])?;
+    preview.push_str(&format!("\nStatus\n{status}\n"));
+    for (heading, revision) in [
+        ("Unpushed commits", "@{u}..HEAD"),
+        ("Recent commits", "HEAD"),
+    ] {
+        if let Ok(log) = text(
+            path,
+            [
+                "log",
+                "-5",
+                "--graph",
+                "--no-color",
+                "--no-show-signature",
+                "--format=%h %s",
+                revision,
+                "--",
+            ],
+        ) && !log.is_empty()
+        {
+            preview.push_str(&format!("\n{heading}\n{log}\n"));
+        }
+    }
+    for (heading, side) in [
+        ("Staged changes", "--cached"),
+        ("Unstaged changes", "--no-renames"),
+    ] {
+        let stat = text(
+            path,
+            [
+                "diff",
+                side,
+                "--stat=70",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+            ],
+        )?;
+        if !stat.is_empty() {
+            preview.push_str(&format!("\n{heading}\n{stat}\n"));
+        }
+    }
+    Ok(preview)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DiffSide {
+    Unstaged,
+    Staged,
+}
+
+pub struct Change {
+    pub path: PathBuf,
+    original: Option<PathBuf>,
+    pub index: char,
+    pub working: char,
+}
+
+impl Change {
+    pub fn previous_path(&self) -> Option<&Path> {
+        self.original.as_deref()
+    }
+
+    pub fn untracked(&self) -> bool {
+        self.index == '?'
+    }
+
+    pub fn conflicted(&self) -> bool {
+        matches!(
+            (self.index, self.working),
+            ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')
+        )
+    }
+
+    pub fn has_staged(&self) -> bool {
+        !self.conflicted() && !matches!(self.index, '.' | '?')
+    }
+
+    pub fn name(&self) -> String {
+        let path = label(&self.path.to_string_lossy());
+        match &self.original {
+            Some(original) => format!("{} → {path}", label(&original.to_string_lossy())),
+            None => path,
+        }
+    }
+}
+
+pub struct Status {
+    pub branch: String,
+    pub has_head: bool,
+    pub ahead: usize,
+    pub behind: usize,
+    pub changes: Vec<Change>,
+}
+
+impl Status {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut status = Self {
+            branch: String::new(),
+            has_head: false,
+            ahead: 0,
+            behind: 0,
+            changes: Vec::new(),
+        };
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid Git status output");
+        let mut records = bytes.split(|byte| *byte == 0);
+        while let Some(record) = records.next() {
+            if let Some(branch) = record.strip_prefix(b"# branch.head ") {
+                status.branch = label(&String::from_utf8_lossy(branch));
+            } else if let Some(oid) = record.strip_prefix(b"# branch.oid ") {
+                status.has_head = oid != b"(initial)";
+            } else if let Some(counts) = record.strip_prefix(b"# branch.ab ") {
+                let counts = std::str::from_utf8(counts).map_err(|_| invalid())?;
+                let (ahead, behind) = counts.split_once(" -").ok_or_else(invalid)?;
+                status.ahead = ahead
+                    .trim_start_matches('+')
+                    .parse()
+                    .map_err(|_| invalid())?;
+                status.behind = behind.parse().map_err(|_| invalid())?;
+            } else if let Some(path) = record.strip_prefix(b"? ") {
+                status.changes.push(Change {
+                    path: path_from_bytes(path)?,
+                    original: None,
+                    index: '?',
+                    working: '?',
+                });
+            } else if let [kind @ (b'1' | b'2' | b'u'), b' ', index, working, b' ', ..] = record {
+                let field_count = match kind {
+                    b'1' => 9,
+                    b'2' => 10,
+                    _ => 11,
+                };
+                let path = record
+                    .splitn(field_count, |byte| *byte == b' ')
+                    .nth(field_count - 1)
+                    .ok_or_else(invalid)?;
+                let original = if *kind == b'2' {
+                    Some(path_from_bytes(records.next().ok_or_else(invalid)?)?)
+                } else {
+                    None
+                };
+                status.changes.push(Change {
+                    path: path_from_bytes(path)?,
+                    original,
+                    index: char::from(*index),
+                    working: char::from(*working),
+                });
+            }
+        }
+        Ok(status)
+    }
+}
+
+pub fn status(path: &Path, individual_untracked: bool) -> Result<Status> {
+    let untracked = if individual_untracked {
+        "--untracked-files=all"
+    } else {
+        "--untracked-files=normal"
+    };
+    let output = command(path)
+        .args([
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--ahead-behind",
+            "-z",
+            untracked,
+        ])
+        .output()?;
+    Status::parse(&checked(output)?)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Rebase,
+    ApplyMail,
+    CherryPick,
+    Revert,
+    Merge,
+    Bisect,
+}
+
+impl Operation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rebase => "rebase in progress",
+            Self::ApplyMail => "git am in progress",
+            Self::CherryPick => "cherry-pick in progress",
+            Self::Revert => "revert in progress",
+            Self::Merge => "merge in progress",
+            Self::Bisect => "bisect in progress",
+        }
+    }
+
+    pub fn continuation(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
+            Self::Rebase => ("rebase", "Conflicts resolved. Continue rebase"),
+            Self::ApplyMail => ("am", "Conflicts resolved. Continue git am"),
+            Self::CherryPick => ("cherry-pick", "Conflicts resolved. Continue cherry-pick"),
+            Self::Revert => ("revert", "Conflicts resolved. Continue revert"),
+            Self::Merge => ("merge", "Conflicts resolved. Continue merge"),
+            Self::Bisect => return None,
+        })
+    }
+}
+
+pub fn operation(path: &Path) -> Option<Operation> {
+    let git_dir = output(path, ["rev-parse", "--absolute-git-dir"]).ok()?;
+    let git_dir = path_from_bytes(git_dir.strip_suffix(b"\n").unwrap_or(&git_dir)).ok()?;
+    [
+        ("rebase-merge", Operation::Rebase),
+        ("rebase-apply/applying", Operation::ApplyMail),
+        ("rebase-apply", Operation::Rebase),
+        ("CHERRY_PICK_HEAD", Operation::CherryPick),
+        ("REVERT_HEAD", Operation::Revert),
+        ("MERGE_HEAD", Operation::Merge),
+        ("BISECT_LOG", Operation::Bisect),
+    ]
+    .into_iter()
+    .find(|(marker, _)| git_dir.join(marker).exists())
+    .map(|(_, operation)| operation)
+}
+
+pub fn history(path: &Path) -> Result<String> {
+    let output = command(path)
+        .args([
+            "log",
+            "-8",
+            "--no-color",
+            "--no-notes",
+            "--no-decorate",
+            "--no-show-signature",
+            "--format=%h  %s",
+        ])
+        .output()?;
+    Ok(String::from_utf8_lossy(&checked(output)?)
+        .lines()
+        .map(label)
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiffOptions {
+    pub ignore_whitespace: bool,
+    pub context: Option<u32>,
+}
+
+impl DiffOptions {
+    pub fn apply(self, command: &mut Command) {
+        if self.ignore_whitespace {
+            command.arg("--ignore-all-space");
+        }
+        if let Some(context) = self.context {
+            command.arg(format!("--unified={context}"));
+        }
+    }
+
+    pub fn text<I, S>(self, path: &Path, program: &[&str], args: I) -> Result<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut command = literal_command(path);
+        command.args(program);
+        self.apply(&mut command);
+        let output = checked(command.args(args).output()?)?;
+        Ok(String::from_utf8_lossy(&output)
+            .trim_end_matches('\n')
+            .to_owned())
+    }
+}
+
+pub fn diff(path: &Path, change: &Change, side: DiffSide, options: DiffOptions) -> Result<String> {
+    if side == DiffSide::Staged && !change.has_staged() && !change.conflicted() {
+        return Ok(String::new());
+    }
+    let mut command = literal_command(path);
+    command.args(["diff", "--no-ext-diff", "--no-textconv", "--no-color"]);
+    options.apply(&mut command);
+    let output = if change.untracked() {
+        command
+            .args(["--no-index", "--", "/dev/null"])
+            .arg(&change.path)
+            .output()?
+    } else {
+        if side == DiffSide::Staged {
+            command.arg("--cached");
+        }
+        command.arg("--").arg(&change.path);
+        if let Some(original) = &change.original {
+            command.arg(original);
+        }
+        command.output()?
+    };
+    let bytes =
+        if change.untracked() && output.status.code() == Some(1) && !output.stdout.is_empty() {
+            output.stdout
+        } else {
+            checked(output)?
+        };
+    Ok(diff_text(&bytes))
+}
+
+pub fn directory_diff(
+    path: &Path,
+    directory: &Path,
+    side: DiffSide,
+    options: DiffOptions,
+) -> Result<String> {
+    let mut command = literal_command(path);
+    command.args(["diff", "--no-ext-diff", "--no-textconv", "--no-color"]);
+    options.apply(&mut command);
+    if side == DiffSide::Staged {
+        command.arg("--cached");
+    }
+    if !directory.as_os_str().is_empty() {
+        command.arg("--").arg(directory);
+    }
+    Ok(diff_text(&checked(command.output()?)?))
+}
+
+fn diff_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(|line| label(&line.replace('\t', "    ")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn editable_diff(path: &Path, change: &Change, side: DiffSide) -> Result<Vec<u8>> {
+    if change.conflicted() || change.original.is_some() {
+        return Err(io::Error::other(
+            "Stage conflicted or renamed paths as whole files",
+        ));
+    }
+    if side == DiffSide::Staged && !change.has_staged() {
+        return Ok(Vec::new());
+    }
+    let mut command = literal_command(path);
+    command.args([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+        "--no-indent-heuristic",
+        "--diff-algorithm=myers",
+        "--no-relative",
+        "--unified=3",
+        "--inter-hunk-context=0",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--output-indicator-new=+",
+        "--output-indicator-old=-",
+        "--output-indicator-context= ",
+    ]);
+    if side == DiffSide::Staged {
+        command.args(["--cached", "-R"]);
+    } else if change.untracked() {
+        command
+            .args(["--no-index", "--", "/dev/null"])
+            .arg(&change.path);
+        let output = command.output()?;
+        if output.status.code() == Some(1) && !output.stdout.is_empty() {
+            return Ok(output.stdout);
+        }
+        return checked(output);
+    }
+    checked(command.arg("--").arg(&change.path).output()?)
+}
+
+pub fn stage_command(path: &Path, changes: &[&Change], side: DiffSide) -> Result<Command> {
+    if changes.is_empty() {
+        return Err(io::Error::other("No files selected"));
+    }
+    let mut command = literal_command(path);
+    match side {
+        DiffSide::Unstaged => command.arg("add"),
+        DiffSide::Staged => command.args(["reset", "--quiet"]),
+    };
+    let paths = changes.iter().flat_map(|change| {
+        let status = match side {
+            DiffSide::Unstaged => change.working,
+            DiffSide::Staged => change.index,
+        };
+        let original = change
+            .previous_path()
+            .filter(|_| matches!(status, 'R' | 'C'));
+        std::iter::once(change.path.as_path()).chain(original)
+    });
+    if changes.len() <= 1 {
+        command.arg("--").args(paths);
+    } else {
+        // A single index update without relying on the OS argument length limit.
+        let mut input = tempfile::tempfile()?;
+        for path in paths {
+            input.write_all(path.as_os_str().as_encoded_bytes())?;
+            input.write_all(b"\0")?;
+        }
+        input.rewind()?;
+        command
+            .args(["--pathspec-from-file=-", "--pathspec-file-nul"])
+            .stdin(Stdio::from(input));
+    }
+    Ok(command)
+}
+
+pub fn commit(path: &Path, subject: &str) -> Result<()> {
+    checked(commit_command(path, subject).output()?)?;
+    Ok(())
+}
+
+pub fn commit_command(path: &Path, subject: &str) -> Command {
+    let mut command = command(path);
+    command.args(["commit", "-m", subject]);
+    command
+}
+
+pub struct Summary {
+    pub path: PathBuf,
+    pub branch: String,
+    pub status: String,
+    pub updated: String,
+    pub subject: String,
+    pub dirty: bool,
+    timestamp: u64,
+}
+
+impl Summary {
+    fn read(path: &Path) -> Result<Self> {
+        let status = status(path, false)?;
+        let mut parts = Vec::new();
+        let counts = [
+            ("↑", status.ahead),
+            ("↓", status.behind),
+            (
+                "+",
+                status
+                    .changes
+                    .iter()
+                    .filter(|file| file.has_staged())
+                    .count(),
+            ),
+            (
+                "~",
+                status
+                    .changes
+                    .iter()
+                    .filter(|file| !file.untracked() && !file.conflicted() && file.working != '.')
+                    .count(),
+            ),
+            (
+                "?",
+                status
+                    .changes
+                    .iter()
+                    .filter(|file| file.untracked())
+                    .count(),
+            ),
+            (
+                "!",
+                status
+                    .changes
+                    .iter()
+                    .filter(|file| file.conflicted())
+                    .count(),
+            ),
+        ];
+        for (marker, count) in counts {
+            if count > 0 {
+                parts.push(format!("{marker}{count}"));
+            }
+        }
+        let (timestamp, updated, subject) = if status.has_head {
+            let log = checked(
+                command(path)
+                    .args([
+                        "log",
+                        "-1",
+                        "--no-color",
+                        "--no-notes",
+                        "--no-decorate",
+                        "--no-show-signature",
+                        "--format=%ct%x00%cr%x00%s",
+                    ])
+                    .output()?,
+            )?;
+            let log = String::from_utf8_lossy(&log);
+            let mut fields = log.trim_end_matches('\n').splitn(3, '\0');
+            (
+                fields
+                    .next()
+                    .and_then(|seconds| seconds.parse().ok())
+                    .unwrap_or_default(),
+                label(fields.next().unwrap_or_default()),
+                label(fields.next().unwrap_or_default()),
+            )
+        } else {
+            (0, "never".into(), "No commits".into())
+        };
+        let dirty = !parts.is_empty();
+        Ok(Self {
+            path: path.to_owned(),
+            branch: status.branch,
+            status: if dirty {
+                parts.join(" ")
+            } else {
+                "clean".into()
+            },
+            updated,
+            subject,
+            dirty,
+            timestamp,
+        })
+    }
+}
+
+fn marker(path: &Path) -> bool {
+    path.join(".git")
+        .metadata()
+        .is_ok_and(|entry| entry.is_dir() || entry.is_file())
+}
+
+fn discover(
+    path: &Path,
+    recursive: Option<usize>,
+    max_depth: usize,
+    issues: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    let mut repos = Vec::new();
+    // The shallow pass only checks the root and visible immediate children.
+    if recursive.is_none() {
+        if marker(path) {
+            repos.push(path.to_owned());
+        }
+        repos.extend(children(path, issues).into_iter().filter(|child| {
+            !child
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .starts_with('.')
+                && marker(child)
+        }));
+        if !repos.is_empty() {
+            return repos;
+        }
+    }
+    let mut pending = vec![(path.to_owned(), recursive.unwrap_or(max_depth))];
+    while let Some((directory, depth)) = pending.pop() {
+        if depth == 0 {
+            continue;
+        }
+        if marker(&directory) {
+            repos.push(directory.clone());
+        }
+        if depth > 1 {
+            pending.extend(
+                children(&directory, issues)
+                    .into_iter()
+                    .map(|child| (child, depth - 1)),
+            );
+        }
+    }
+    repos
+}
+
+fn children(path: &Path, issues: &mut Vec<String>) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    let mut read = || -> Result<()> {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_name() != ".git" && entry.file_type()?.is_dir() {
+                directories.push(entry.path());
+            }
+        }
+        Ok(())
+    };
+    if let Err(error) = read() {
+        issues.push(format!("{}: {error}", path.display()));
+    }
+    directories
+}
+
+#[derive(Clone, Copy)]
+pub struct Scan {
+    pub recursive: Option<usize>,
+    pub max_depth: usize,
+    pub jobs: usize,
+}
+
+fn for_repos<T: Send>(
+    path: &Path,
+    scan: Scan,
+    issues: &mut Vec<String>,
+    operation: impl Fn(&Path) -> T + Sync,
+) -> Vec<(PathBuf, T)> {
+    let mut paths = discover(path, scan.recursive, scan.max_depth, issues);
+    paths.sort_unstable();
+    thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .chunks(paths.len().div_ceil(scan.jobs.max(1)).max(1))
+            .map(|chunk| {
+                let operation = &operation;
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|path| (path.clone(), operation(path)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("Git worker panicked"))
+            .collect::<Vec<_>>()
+    })
+}
+
+pub fn scan(path: &Path, scan: Scan) -> (Vec<Summary>, Vec<String>) {
+    let mut issues = Vec::new();
+    let results = for_repos(path, scan, &mut issues, Summary::read);
+    let mut summaries = Vec::new();
+    for (path, result) in results {
+        match result {
+            Ok(summary) => summaries.push(summary),
+            Err(error) => issues.push(format!("{}: {error}", path.display())),
+        }
+    }
+    summaries.sort_by(|left, right| {
+        right
+            .dirty
+            .cmp(&left.dirty)
+            .then_with(|| right.timestamp.cmp(&left.timestamp))
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    (summaries, issues)
+}
+
+pub fn batch(path: &Path, scan: Scan, sync: bool) -> Vec<String> {
+    let mut issues = Vec::new();
+    let locks = Mutex::new(HashMap::new());
+    let results = for_repos(path, scan, &mut issues, |repo| {
+        let common = output(
+            repo,
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        let common = path_from_bytes(common.strip_suffix(b"\n").unwrap_or(&common))?;
+        let lock = {
+            let mut locks = locks
+                .lock()
+                .map_err(|_| io::Error::other("Batch lock is unavailable"))?;
+            Arc::clone(
+                locks
+                    .entry(common)
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _repository = lock
+            .lock()
+            .map_err(|_| io::Error::other("Another operation on this Git directory failed"))?;
+        let names = text(repo, ["remote"])?;
+        if names.is_empty() {
+            return Ok("Skipped (no remote)");
+        }
+        output(repo, ["fetch", "--prune"])?;
+        if !sync {
+            return Ok("Fetched");
+        }
+        let status = status(repo, false)?;
+        match (status.ahead, status.behind) {
+            (0, 0) => Ok("Fetched (no upstream changes)"),
+            (0, _) if status.changes.is_empty() => {
+                output(repo, ["merge", "--ff-only", "@{upstream}"])?;
+                Ok("Fast-forwarded")
+            }
+            (0, _) => Ok("Skipped fast-forward (working tree has changes)"),
+            (_, 0) => {
+                push_upstream(repo, &status.branch)?;
+                Ok("Pushed")
+            }
+            (_, _) => Ok("Skipped (branches diverged)"),
+        }
+    });
+    issues.extend(
+        results
+            .into_iter()
+            .map(|(repo, result): (_, Result<&str>)| {
+                let result = result.map_or_else(|error| error.to_string(), str::to_owned);
+                format!(
+                    "{}: {result}",
+                    repo.strip_prefix(path)
+                        .ok()
+                        .filter(|relative| !relative.as_os_str().is_empty())
+                        .unwrap_or(&repo)
+                        .display()
+                )
+            }),
+    );
+    issues
+}
+
+pub fn push_upstream(path: &Path, branch: &str) -> Result<()> {
+    checked(push_upstream_command(path, branch, false)?.output()?)?;
+    Ok(())
+}
+
+pub fn auto_forward_branches(path: &Path, only: Option<&[String]>) -> Result<Option<Command>> {
+    let rows = output(
+        path,
+        [
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:trackshort)%00%(worktreepath)",
+            "refs/heads/",
+        ],
+    )?;
+    let mut refspecs = Vec::new();
+    for row in rows.split(|&byte| byte == b'\n') {
+        let fields: Vec<_> = row.split(|&byte| byte == 0).collect();
+        let [branch, old, upstream, remote, b"<", b""] = fields.as_slice() else {
+            continue;
+        };
+        if *remote == b"." || remote.is_empty() {
+            continue;
+        }
+        let (Ok(branch), Ok(upstream)) =
+            (std::str::from_utf8(branch), std::str::from_utf8(upstream))
+        else {
+            continue;
+        };
+        if only.is_some_and(|names| {
+            !names
+                .iter()
+                .any(|name| branch.strip_prefix("refs/heads/") == Some(name))
+        }) {
+            continue;
+        }
+        let new = text(path, ["rev-parse", "--verify", upstream])?;
+        // The tracking ref may have changed since for-each-ref ran.
+        let old = std::str::from_utf8(old).map_err(io::Error::other)?;
+        if is_ancestor(path, old, &new)? && old != new {
+            refspecs.push(format!("{new}:{branch}"));
+        }
+    }
+    if refspecs.is_empty() {
+        return Ok(None);
+    }
+    let source = EXPLICIT_REPO
+        .get()
+        .filter(|(worktree, _)| worktree == path)
+        .map_or_else(|| Path::new("."), |(_, git_dir)| git_dir.as_path());
+    let mut command = command(path);
+    // Let Git recheck fast-forward and worktree safety when updating the branches.
+    command
+        .args([
+            "fetch",
+            "--atomic",
+            "--no-force",
+            "--no-tags",
+            "--no-prune",
+            "--no-prune-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--",
+        ])
+        .arg(source)
+        .args(refspecs);
+    Ok(Some(command))
+}
+
+pub(crate) fn is_ancestor(path: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let result = command(path)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .output()?;
+    match result.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => checked(result).map(|_| false),
+    }
+}
+
+pub fn split_stacked_branch(path: &Path, name: &str) -> Result<()> {
+    if operation(path).is_some() {
+        return Err(io::Error::other(
+            "Finish the current Git operation before moving commits",
+        ));
+    }
+    let branch = text(path, ["symbolic-ref", "-q", "HEAD"])
+        .map_err(|_| io::Error::other("Switch to a local branch before moving commits"))?;
+    let tip = crate::rebase::commit_id(path, &branch)?;
+    let base = crate::rebase::commit_id(path, "@{upstream}")
+        .map_err(|_| io::Error::other("Configure and fetch the branch's upstream first"))?;
+    if tip == base || !is_ancestor(path, &base, &tip)? {
+        return Err(io::Error::other(
+            "The current branch must be ahead of its upstream without diverging",
+        ));
+    }
+    let name = name.trim().replace(' ', "-");
+    output(path, ["check-ref-format", &format!("refs/heads/{name}")])?;
+    // Both branches initially point at the same commit, so the switch keeps the
+    // index and worktree intact. Rewind the old ref only after the new tip is safe.
+    output(path, ["switch", "--no-track", "-c", &name, &tip])?;
+    let rewind = || -> Result<()> {
+        let row = output(path, ["for-each-ref", "--format=%(worktreepath)", &branch])?;
+        if row != b"\n" {
+            return Err(io::Error::other(
+                "The original branch is checked out or missing",
+            ));
+        }
+        output(
+            path,
+            [
+                "update-ref",
+                "-m",
+                "yaan: move unpushed commits",
+                &branch,
+                &base,
+                &tip,
+            ],
+        )?;
+        Ok(())
+    };
+    rewind().map_err(|error| {
+        io::Error::other(format!(
+            "Created and switched to {name}, but could not rewind {branch}: {error}"
+        ))
+    })
+}
+
+pub fn upstream_push_lease(path: &Path, branch: &str) -> Result<Option<(String, Command)>> {
+    let (remote, reference) = push_destination(path, branch)?;
+    let local_ref = format!("refs/heads/{branch}");
+    let tracking_ref = text(path, ["for-each-ref", "--format=%(upstream)", &local_ref])?;
+    let Ok(expected) = text(
+        path,
+        ["rev-parse", "--verify", "--end-of-options", &tracking_ref],
+    ) else {
+        return Ok(None);
+    };
+    let source = text(path, ["rev-parse", "--verify", &local_ref])?;
+    if is_ancestor(path, &expected, &source)? {
+        return Ok(None);
+    }
+    // Pin both ends before confirmation; a concurrent fetch must not renew this lease.
+    let mut command = command(path);
+    command.args([
+        "push",
+        "--no-mirror",
+        &format!("--force-with-lease={reference}:{expected}"),
+        "--",
+        &remote,
+        &format!("{source}:{reference}"),
+    ]);
+    let destination = reference.strip_prefix("refs/heads/").unwrap_or(&reference);
+    Ok(Some((format!("{remote}/{destination}"), command)))
+}
+
+pub fn push_upstream_command(
+    path: &Path,
+    branch: &str,
+    honor_follow_tags: bool,
+) -> Result<Command> {
+    let (remote, reference) = push_destination(path, branch)?;
+    let refspec = format!("refs/heads/{branch}:{reference}");
+    let mut command = command(path);
+    command.args(["push", "--no-force", "--no-mirror"]);
+    if !honor_follow_tags {
+        command.arg("--no-follow-tags");
+    }
+    command.args(["--", &remote, &refspec]);
+    Ok(command)
+}
+
+fn push_destination(path: &Path, branch: &str) -> Result<(String, String)> {
+    if branch == "(detached)" || branch.is_empty() {
+        return Err(io::Error::other("Switch to a branch before pushing"));
+    }
+    let get = |key| text(path, ["config", "--get", &format!("branch.{branch}.{key}")]);
+    let remote = get("remote").map_err(|_| io::Error::other("No upstream remote configured"))?;
+    let reference = get("merge").map_err(|_| io::Error::other("No upstream branch configured"))?;
+    if remote == "." || !reference.starts_with("refs/heads/") {
+        return Err(io::Error::other("Upstream is not a remote branch"));
+    }
+    Ok((remote, reference))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn git(path: &Path, args: &[&str]) {
+        checked(command(path).args(args).output().unwrap()).unwrap();
+    }
+
+    fn init(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        git(path, &["init", "--initial-branch=main"]);
+        git(path, &["config", "user.name", "Yaan Test"]);
+        git(path, &["config", "user.email", "test@example.invalid"]);
+        git(path, &["config", "commit.gpgsign", "false"]);
+        git(path, &["config", "core.hooksPath", ".git/hooks"]);
+        git(path, &["config", "status.renames", "true"]);
+    }
+
+    #[test]
+    fn stages_and_unstages_literal_paths_and_commits_on_an_unborn_branch() {
+        let repo = tempdir().unwrap();
+        let root = repo.path();
+        init(root);
+        let unusual = ":(glob)one [two]\nthree";
+        fs::write(root.join(unusual), "hello from an untracked file\n").unwrap();
+        let untracked = status(root, true).unwrap();
+        assert!(!untracked.has_head);
+        let [file] = untracked.changes.as_slice() else {
+            panic!("expected exactly one untracked file");
+        };
+        assert_eq!(file.path, Path::new(unusual));
+        assert!(file.untracked());
+        assert!(
+            diff(root, file, DiffSide::Unstaged, DiffOptions::default())
+                .unwrap()
+                .contains("+hello from an untracked file")
+        );
+        checked(
+            stage_command(root, &[file], DiffSide::Unstaged)
+                .unwrap()
+                .output()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let staged = status(root, true).unwrap();
+        assert!(staged.changes[0].has_staged());
+        assert!(
+            diff(
+                root,
+                &staged.changes[0],
+                DiffSide::Staged,
+                DiffOptions::default()
+            )
+            .unwrap()
+            .contains("+hello from an untracked file")
+        );
+        checked(
+            stage_command(root, &[&staged.changes[0]], DiffSide::Staged)
+                .unwrap()
+                .output()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(status(root, true).unwrap().changes[0].untracked());
+        assert_eq!(
+            fs::read_to_string(root.join(unusual)).unwrap(),
+            "hello from an untracked file\n"
+        );
+
+        checked(
+            stage_command(
+                root,
+                &[&status(root, true).unwrap().changes[0]],
+                DiffSide::Unstaged,
+            )
+            .unwrap()
+            .output()
+            .unwrap(),
+        )
+        .unwrap();
+        commit(root, "first commit").unwrap();
+        let clean = status(root, true).unwrap();
+        assert!(clean.has_head);
+        assert!(clean.changes.is_empty());
+        assert!(history(root).unwrap().contains("first commit"));
+    }
+
+    #[test]
+    fn unstaging_a_rename_preserves_the_working_tree_and_other_staged_files() {
+        let repo = tempdir().unwrap();
+        let root = repo.path();
+        init(root);
+        fs::write(root.join("old"), "original data\n").unwrap();
+        git(root, &["add", "--", "old"]);
+        commit(root, "original").unwrap();
+        git(root, &["mv", "old", "new"]);
+        fs::write(root.join("separate"), "keep staged\n").unwrap();
+        git(root, &["add", "--", "separate"]);
+
+        let staged = status(root, true).unwrap();
+        let renamed = staged
+            .changes
+            .iter()
+            .find(|file| file.path == Path::new("new"))
+            .unwrap();
+        assert_eq!(renamed.index, 'R');
+        assert_eq!(renamed.original.as_deref(), Some(Path::new("old")));
+        assert!(
+            diff(root, renamed, DiffSide::Staged, DiffOptions::default())
+                .unwrap()
+                .contains("rename to new")
+        );
+        checked(
+            stage_command(root, &[renamed], DiffSide::Staged)
+                .unwrap()
+                .output()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let files = status(root, true).unwrap().changes;
+        let staged: Vec<_> = files
+            .iter()
+            .filter(|file| file.has_staged())
+            .map(|file| file.path.as_path())
+            .collect();
+        assert_eq!(staged, [Path::new("separate")]);
+        assert!(!root.join("old").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("new")).unwrap(),
+            "original data\n"
+        );
+    }
+
+    #[test]
+    fn scans_at_the_legacy_depth_and_sorts_diverged_worktrees_first() {
+        let scan = |path, recursive| {
+            super::scan(
+                path,
+                Scan {
+                    recursive,
+                    max_depth: 3,
+                    jobs: 4,
+                },
+            )
+        };
+        let workspace = tempdir().unwrap();
+        let workspace = workspace.path().canonicalize().unwrap();
+        let clean = workspace.join("clean");
+        let diverged = workspace.join("group/diverged");
+        init(&clean);
+        init(&diverged);
+        git(&diverged, &["commit", "--allow-empty", "-m", "base"]);
+        git(&diverged, &["branch", "upstream"]);
+        git(&diverged, &["branch", "--set-upstream-to=upstream"]);
+        git(&diverged, &["config", "status.aheadBehind", "false"]);
+        git(&diverged, &["commit", "--allow-empty", "-m", "ahead"]);
+        let linked = workspace.join("group/linked");
+        git(
+            &diverged,
+            &["worktree", "add", linked.to_str().unwrap(), "upstream"],
+        );
+        git(&linked, &["commit", "--allow-empty", "-m", "behind"]);
+
+        assert_eq!(worktree(&workspace).unwrap(), None);
+        assert_eq!(worktree(&linked).unwrap(), Some(linked.clone()));
+        assert_eq!(scan(&workspace, None).0.len(), 1);
+        assert_eq!(scan(&workspace, Some(2)).0.len(), 1);
+        let (repos, issues) = scan(&workspace, Some(3));
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(repos.len(), 3);
+        assert_eq!(repos[0].path, diverged);
+        assert_eq!(repos[0].status, "↑1 ↓1");
+        assert_eq!(repos[0].subject, "ahead");
+        assert!(repos[0].dirty);
+        assert!(!repos[1].dirty);
+
+        let collection = workspace.join("collection");
+        let nested = collection.join("group/nested");
+        init(&nested);
+        let (fallback, issues) = scan(&collection, None);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].path, nested);
+    }
+
+    #[test]
+    fn workspace_batch_fast_forwards_and_pushes_without_rewriting_history() {
+        let parent = tempdir().unwrap();
+        let bare = parent.path().join("remote.git");
+        let workspaces = parent.path().join("workspace");
+        let local = workspaces.join("local");
+        let peer = parent.path().join("peer");
+        fs::create_dir(&bare).unwrap();
+        git(&bare, &["init", "--bare", "--initial-branch=main"]);
+        for root in [&local, &peer] {
+            init(root);
+            git(root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        }
+        git(&local, &["commit", "--allow-empty", "-m", "origin"]);
+        git(&local, &["push", "-u", "origin", "main"]);
+        git(&peer, &["fetch", "origin"]);
+        git(&peer, &["reset", "--hard", "origin/main"]);
+        git(&peer, &["commit", "--allow-empty", "-m", "from peer"]);
+        git(&peer, &["push", "origin", "main"]);
+        let settings = Scan {
+            recursive: None,
+            max_depth: 3,
+            jobs: 2,
+        };
+
+        assert_eq!(batch(&workspaces, settings, false), ["local: Fetched"]);
+        assert_eq!(status(&local, false).unwrap().behind, 1);
+        fs::write(local.join("untracked"), "preserve this").unwrap();
+        assert_eq!(
+            batch(&workspaces, settings, true),
+            ["local: Skipped fast-forward (working tree has changes)"]
+        );
+        fs::remove_file(local.join("untracked")).unwrap();
+        assert_eq!(
+            batch(&workspaces, settings, true),
+            ["local: Fast-forwarded"]
+        );
+        assert_eq!(
+            text(&local, ["log", "-1", "--format=%s"]).unwrap(),
+            "from peer"
+        );
+
+        git(&local, &["commit", "--allow-empty", "-m", "from local"]);
+        assert_eq!(batch(&workspaces, settings, true), ["local: Pushed"]);
+        assert_eq!(
+            text(&bare, ["log", "-1", "--format=%s"]).unwrap(),
+            "from local"
+        );
+
+        git(&peer, &["fetch"]);
+        git(&peer, &["reset", "--hard", "origin/main"]);
+        git(&peer, &["commit", "--allow-empty", "-m", "remote changes"]);
+        git(&peer, &["push", "origin", "main"]);
+        git(&local, &["commit", "--allow-empty", "-m", "local changes"]);
+        assert_eq!(
+            batch(&workspaces, settings, true),
+            ["local: Skipped (branches diverged)"]
+        );
+        assert_eq!(
+            text(&local, ["log", "-1", "--format=%s"]).unwrap(),
+            "local changes"
+        );
+        assert_eq!(
+            text(&bare, ["log", "-1", "--format=%s"]).unwrap(),
+            "remote changes"
+        );
+    }
+
+    #[test]
+    fn web_urls_remove_user_info_and_accept_ssh_remotes() {
+        assert_eq!(
+            remote_web_url("git@example.org:project/repo.git").as_deref(),
+            Some("https://example.org/project/repo")
+        );
+        assert_eq!(
+            remote_web_url("https://user:test@example.org/project/repo.git?token=test").as_deref(),
+            Some("https://example.org/project/repo")
+        );
+        assert!(remote_web_url("file:///private/project").is_none());
+    }
+}

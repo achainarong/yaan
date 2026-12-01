@@ -1,0 +1,1235 @@
+use std::{process::Command, rc::Rc};
+
+use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    widgets::{Block, List, ListItem, Paragraph},
+};
+
+use crate::{
+    Navigation,
+    config::Config,
+    git,
+    git_ui::{Item, View},
+    typed_character,
+};
+
+#[derive(Clone, Copy)]
+pub enum Operation {
+    Git(&'static [&'static str]),
+    InteractiveRebase,
+    SimpleRebase,
+    SplitStack,
+    RebaseEdit(&'static str),
+    CreateFixup,
+    DropCommits,
+    RevertCommits,
+    Push,
+    PushSetUpstream,
+    PullSetUpstream,
+    RestoreHead,
+    RedoHead,
+    GithubPr,
+    CreatePullRequest { targeted: bool },
+    OpenCommitInBrowser,
+    BranchDivergence { upstream: bool },
+    CommitEditor,
+    CommitWithoutHooks,
+    AddCoAuthor,
+    PasteCommitMessage,
+    CopyCommit(&'static str),
+    Copy,
+    Shell,
+    Custom(usize),
+    RenameStash,
+    ApplyHistorical { reverse: bool },
+    RewriteHistorical { split: bool },
+    CherryQueue,
+    RebaseFromMark,
+    FilterHistory,
+    FilterAuthor { selected: bool },
+    ClearHistoryFilter,
+    ContinueAfterConflicts(git::Operation),
+}
+
+#[derive(Clone, Copy)]
+struct Spec {
+    label: &'static str,
+    operation: Operation,
+    input: Option<&'static str>,
+    confirm: bool,
+}
+
+struct Menu {
+    specs: Vec<Spec>,
+    nav: Navigation,
+    search: Option<String>,
+}
+
+pub struct Actions {
+    target: Option<Item>,
+    commits: Vec<String>,
+    config: Rc<Config>,
+    menu: Menu,
+    pending: Option<(Spec, String)>,
+    confirming: bool,
+    force_push: Option<Box<Command>>,
+}
+
+pub struct Request {
+    pub operation: Operation,
+    pub label: String,
+    pub target: Option<Item>,
+    pub value: String,
+    pub commits: Vec<String>,
+}
+
+pub enum Action {
+    Stay,
+    Close,
+    Run(Box<Request>),
+    ForcePush(Box<Command>),
+}
+
+const fn git_op(
+    label: &'static str,
+    args: &'static [&'static str],
+    input: Option<&'static str>,
+    confirm: bool,
+) -> Spec {
+    Spec {
+        label,
+        operation: Operation::Git(args),
+        input,
+        confirm,
+    }
+}
+
+const fn special(
+    label: &'static str,
+    operation: Operation,
+    input: Option<&'static str>,
+    confirm: bool,
+) -> Spec {
+    Spec {
+        label,
+        operation,
+        input,
+        confirm,
+    }
+}
+
+const GENERAL: &[Spec] = &[
+    git_op("Fetch and prune", &["fetch", "--prune"], None, false),
+    special(
+        "Commit staged changes without hooks",
+        Operation::CommitWithoutHooks,
+        None,
+        false,
+    ),
+    git_op(
+        "Pull (fast-forward only)",
+        &["pull", "--ff-only"],
+        None,
+        true,
+    ),
+    git_op("Pull using Git config", &["pull", "--no-edit"], None, true),
+    git_op(
+        "Pull with merge",
+        &["pull", "--no-rebase", "--ff", "--no-edit"],
+        None,
+        true,
+    ),
+    git_op(
+        "Pull with rebase",
+        &["pull", "--rebase", "--ff", "--no-edit"],
+        None,
+        true,
+    ),
+    special(
+        "Pull and set upstream",
+        Operation::PullSetUpstream,
+        Some("Remote and branch, e.g. origin main"),
+        true,
+    ),
+    git_op("Push using Git config", &["push", "--no-force"], None, true),
+    special(
+        "Push current branch to upstream",
+        Operation::Push,
+        None,
+        true,
+    ),
+    special(
+        "Push and set upstream",
+        Operation::PushSetUpstream,
+        Some("Remote and branch, e.g. origin main"),
+        true,
+    ),
+    git_op(
+        "Create and switch to branch",
+        &["switch", "-c", "$value"],
+        Some("New branch name"),
+        false,
+    ),
+    git_op(
+        "Create a lightweight tag at HEAD",
+        &["tag", "--", "$value", "HEAD"],
+        Some("Tag name"),
+        false,
+    ),
+    git_op(
+        "Create a stash including untracked files",
+        &["stash", "push", "--include-untracked", "-m", "$value"],
+        Some("Stash message"),
+        true,
+    ),
+    git_op(
+        "Amend HEAD with staged changes",
+        &["commit", "--amend", "--no-edit"],
+        None,
+        true,
+    ),
+    git_op(
+        "Amend HEAD and change the message",
+        &["commit", "--amend", "-m", "$value"],
+        Some("New commit message"),
+        true,
+    ),
+    git_op(
+        "Sign off a commit",
+        &["commit", "--signoff", "-m", "$value"],
+        Some("Commit message"),
+        false,
+    ),
+    special(
+        "Commit staged changes with Git editor",
+        Operation::CommitEditor,
+        None,
+        false,
+    ),
+    git_op(
+        "Commit staged changes without verification hooks",
+        &["commit", "--no-verify", "-m", "$value"],
+        Some("Commit message"),
+        true,
+    ),
+    git_op("Stage all changes", &["add", "--all"], None, true),
+    git_op(
+        "Unstage all changes",
+        &["reset", "--quiet", "--", "."],
+        None,
+        true,
+    ),
+    git_op(
+        "Add remote",
+        &["remote", "add", "--", "$word", "$rest"],
+        Some("Remote name followed by its URL"),
+        false,
+    ),
+    git_op(
+        "Add worktree with a new branch",
+        &["worktree", "add", "-b", "$word", "--", "$rest"],
+        Some("New branch name followed by the worktree directory"),
+        false,
+    ),
+    special(
+        "Interactive rebase onto a revision",
+        Operation::InteractiveRebase,
+        Some("Base revision, e.g. HEAD~3"),
+        true,
+    ),
+    git_op("Continue rebase", &["rebase", "--continue"], None, false),
+    git_op(
+        "Skip current rebase commit",
+        &["rebase", "--skip"],
+        None,
+        true,
+    ),
+    git_op("Abort rebase", &["rebase", "--abort"], None, true),
+    git_op("Continue merge", &["merge", "--continue"], None, false),
+    git_op("Abort merge", &["merge", "--abort"], None, true),
+    git_op(
+        "Continue cherry-pick",
+        &["cherry-pick", "--continue"],
+        None,
+        false,
+    ),
+    git_op(
+        "Skip current cherry-pick",
+        &["cherry-pick", "--skip"],
+        None,
+        true,
+    ),
+    git_op("Abort cherry-pick", &["cherry-pick", "--abort"], None, true),
+    git_op("Continue revert", &["revert", "--continue"], None, false),
+    git_op("Skip current revert", &["revert", "--skip"], None, true),
+    git_op("Abort revert", &["revert", "--abort"], None, true),
+    git_op("Start bisect", &["bisect", "start"], None, true),
+    git_op(
+        "Mark current bisect commit good",
+        &["bisect", "good"],
+        None,
+        false,
+    ),
+    git_op(
+        "Mark current bisect commit bad",
+        &["bisect", "bad"],
+        None,
+        false,
+    ),
+    git_op(
+        "Skip current bisect commit",
+        &["bisect", "skip"],
+        None,
+        false,
+    ),
+    git_op("End bisect", &["bisect", "reset"], None, true),
+    special(
+        "Undo last HEAD change (reflog, keep local changes)",
+        Operation::RestoreHead,
+        None,
+        true,
+    ),
+    special(
+        "Redo last yaan undo (keep local changes)",
+        Operation::RedoHead,
+        None,
+        true,
+    ),
+    git_op(
+        "Discard all tracked worktree and index changes",
+        &[
+            "restore",
+            "--source=HEAD",
+            "--staged",
+            "--worktree",
+            "--",
+            ".",
+        ],
+        None,
+        true,
+    ),
+    git_op(
+        "Preview untracked files that clean would remove",
+        &["clean", "-nd"],
+        None,
+        false,
+    ),
+    git_op(
+        "Remove untracked files and directories (Git clean)",
+        &["clean", "-fd"],
+        None,
+        true,
+    ),
+    git_op("Prune stale worktrees", &["worktree", "prune"], None, true),
+    special(
+        "Run shell command here",
+        Operation::Shell,
+        Some("Shell command"),
+        true,
+    ),
+];
+
+const LOCAL_BRANCH: &[Spec] = &[
+    git_op("Switch to branch", &["switch", "--", "$name"], None, false),
+    git_op(
+        "Create a branch from this branch",
+        &["branch", "--", "$value", "$ref"],
+        Some("New branch name"),
+        false,
+    ),
+    git_op(
+        "Rename branch",
+        &["branch", "-m", "--", "$name", "$value"],
+        Some("New branch name"),
+        true,
+    ),
+    git_op(
+        "Delete branch (merged only)",
+        &["branch", "-d", "--", "$name"],
+        None,
+        true,
+    ),
+    git_op(
+        "Force-delete branch",
+        &["branch", "-D", "--", "$name"],
+        None,
+        true,
+    ),
+    git_op(
+        "Merge branch into current branch",
+        &["merge", "--no-edit", "--", "$ref"],
+        None,
+        true,
+    ),
+    special(
+        "Rebase current branch onto this branch",
+        Operation::SimpleRebase,
+        None,
+        true,
+    ),
+    special(
+        "Interactively rebase onto this branch",
+        Operation::InteractiveRebase,
+        None,
+        true,
+    ),
+    git_op(
+        "Create worktree for branch",
+        &["worktree", "add", "--", "$value", "$name"],
+        Some("New worktree directory"),
+        false,
+    ),
+    git_op(
+        "Set branch upstream",
+        &["branch", "--set-upstream-to", "$value", "--", "$name"],
+        Some("Upstream, e.g. origin/main"),
+        false,
+    ),
+    git_op(
+        "Unset branch upstream",
+        &["branch", "--unset-upstream", "--", "$name"],
+        None,
+        true,
+    ),
+    special(
+        "View divergence from upstream",
+        Operation::BranchDivergence { upstream: true },
+        None,
+        false,
+    ),
+    special(
+        "View divergence from base branch",
+        Operation::BranchDivergence { upstream: false },
+        None,
+        false,
+    ),
+    special(
+        "Open associated pull request",
+        Operation::GithubPr,
+        None,
+        false,
+    ),
+    special(
+        "Create pull request in browser",
+        Operation::CreatePullRequest { targeted: false },
+        None,
+        true,
+    ),
+    special(
+        "Create pull request for a target branch",
+        Operation::CreatePullRequest { targeted: true },
+        Some("Target remote and branch, e.g. upstream main"),
+        true,
+    ),
+];
+
+const REMOTE_BRANCH: &[Spec] = &[
+    git_op(
+        "Switch to a new branch tracking this remote",
+        &["switch", "--track", "--", "$name"],
+        None,
+        false,
+    ),
+    git_op(
+        "Create a branch from this remote branch",
+        &["branch", "--", "$value", "$ref"],
+        Some("New branch name"),
+        false,
+    ),
+    git_op(
+        "Merge remote branch into current branch",
+        &["merge", "--no-edit", "--", "$ref"],
+        None,
+        true,
+    ),
+    special(
+        "Rebase current branch onto this remote branch",
+        Operation::SimpleRebase,
+        None,
+        true,
+    ),
+    special(
+        "Interactively rebase onto this remote branch",
+        Operation::InteractiveRebase,
+        None,
+        true,
+    ),
+];
+
+const COMMIT: &[Spec] = &[
+    special(
+        "Copy commit subject",
+        Operation::CopyCommit("%s"),
+        None,
+        false,
+    ),
+    special(
+        "Copy commit message (subject and body)",
+        Operation::CopyCommit("%B"),
+        None,
+        false,
+    ),
+    special(
+        "Copy commit author",
+        Operation::CopyCommit("%an <%ae>"),
+        None,
+        false,
+    ),
+    special(
+        "Open commit in browser",
+        Operation::OpenCommitInBrowser,
+        None,
+        false,
+    ),
+    git_op(
+        "Create branch at commit",
+        &["branch", "--", "$value", "$ref"],
+        Some("Branch name"),
+        false,
+    ),
+    git_op(
+        "Create tag at commit",
+        &["tag", "--", "$value", "$ref"],
+        Some("Tag name"),
+        false,
+    ),
+    git_op(
+        "Detach HEAD at commit",
+        &["switch", "--detach", "--", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Cherry-pick commit",
+        &["cherry-pick", "--", "$ref"],
+        None,
+        true,
+    ),
+    special(
+        "Revert selected commits",
+        Operation::RevertCommits,
+        None,
+        true,
+    ),
+    special(
+        "Create a fixup commit from staged changes",
+        Operation::CreateFixup,
+        None,
+        true,
+    ),
+    special(
+        "Reword commit",
+        Operation::RebaseEdit("reword"),
+        Some("New commit message"),
+        true,
+    ),
+    special(
+        "Amend an older commit with staged changes",
+        Operation::RebaseEdit("amend"),
+        None,
+        true,
+    ),
+    special(
+        "Interactively rebase commits after this commit",
+        Operation::InteractiveRebase,
+        None,
+        true,
+    ),
+    git_op(
+        "Mark commit good for bisect",
+        &["bisect", "good", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Mark commit bad for bisect",
+        &["bisect", "bad", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Skip commit in bisect",
+        &["bisect", "skip", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Soft reset to commit (keep index and worktree)",
+        &["reset", "--soft", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Mixed reset to commit (keep worktree)",
+        &["reset", "--mixed", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Hard reset to commit (discard tracked changes)",
+        &["reset", "--hard", "$ref"],
+        None,
+        true,
+    ),
+];
+
+const TAG: &[Spec] = &[
+    git_op(
+        "Detach HEAD at tag",
+        &["switch", "--detach", "--", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Create branch from tag",
+        &["branch", "--", "$value", "$ref"],
+        Some("Branch name"),
+        false,
+    ),
+    git_op(
+        "Delete local tag",
+        &["tag", "-d", "--", "$name"],
+        None,
+        true,
+    ),
+];
+
+const STASH: &[Spec] = &[
+    git_op(
+        "Apply stash (keep stash)",
+        &["stash", "apply", "--index", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Pop stash",
+        &["stash", "pop", "--index", "$ref"],
+        None,
+        true,
+    ),
+    git_op("Drop stash", &["stash", "drop", "$ref"], None, true),
+    git_op(
+        "Create branch from stash",
+        &["stash", "branch", "$value", "$ref"],
+        Some("New branch name"),
+        true,
+    ),
+];
+
+const WORKTREE: &[Spec] = &[
+    git_op(
+        "Lock worktree",
+        &["worktree", "lock", "--", "$ref"],
+        None,
+        false,
+    ),
+    git_op(
+        "Unlock worktree",
+        &["worktree", "unlock", "--", "$ref"],
+        None,
+        false,
+    ),
+    git_op(
+        "Move worktree",
+        &["worktree", "move", "--", "$ref", "$value"],
+        Some("New directory"),
+        true,
+    ),
+    git_op(
+        "Remove worktree (Git refuses if dirty)",
+        &["worktree", "remove", "--", "$ref"],
+        None,
+        true,
+    ),
+];
+
+const REMOTE: &[Spec] = &[
+    git_op(
+        "Fetch and prune this remote",
+        &["fetch", "--prune", "--", "$ref"],
+        None,
+        false,
+    ),
+    git_op(
+        "Push current branch and set upstream",
+        &[
+            "push",
+            "--no-force",
+            "--no-mirror",
+            "--no-follow-tags",
+            "--set-upstream",
+            "--",
+            "$ref",
+            "HEAD",
+        ],
+        None,
+        true,
+    ),
+    git_op(
+        "Rename remote",
+        &["remote", "rename", "--", "$name", "$value"],
+        Some("New remote name"),
+        true,
+    ),
+    git_op(
+        "Change remote URL",
+        &["remote", "set-url", "--", "$name", "$value"],
+        Some("New remote URL"),
+        true,
+    ),
+    git_op(
+        "Remove remote",
+        &["remote", "remove", "--", "$name"],
+        None,
+        true,
+    ),
+];
+
+const FILE: &[Spec] = &[
+    git_op(
+        "Resolve selected file with configured mergetool",
+        &["mergetool", "--", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Use ours for conflicted file (stage separately)",
+        &["checkout", "--ours", "--", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Use theirs for conflicted file (stage separately)",
+        &["checkout", "--theirs", "--", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Discard unstaged changes to selected tracked file",
+        &["restore", "--worktree", "--", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Preview clean for selected untracked path",
+        &["clean", "-nd", "--", "$ref"],
+        None,
+        false,
+    ),
+    git_op(
+        "Remove selected untracked path (Git clean)",
+        &["clean", "-fd", "--", "$ref"],
+        None,
+        true,
+    ),
+];
+
+const SUBMODULE: &[Spec] = &[
+    git_op(
+        "Initialize submodule",
+        &["submodule", "init", "--", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Update submodule (recursive)",
+        &["submodule", "update", "--init", "--recursive", "--", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Sync submodule URLs from .gitmodules",
+        &["submodule", "sync", "--recursive", "--", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Deinitialize submodule (unless modified)",
+        &["submodule", "deinit", "--", "$ref"],
+        None,
+        true,
+    ),
+];
+
+const COMMIT_FILE: &[Spec] = &[git_op(
+    "Restore this version of file to worktree",
+    &[
+        "restore",
+        "--source",
+        "$revision",
+        "--worktree",
+        "--",
+        "$ref",
+    ],
+    None,
+    true,
+)];
+
+impl Actions {
+    pub fn commit_message(config: Rc<Config>, has_text: bool) -> Self {
+        let mut menu = Self::new(None, None, config);
+        menu.menu.specs = vec![
+            special(
+                "Add co-author",
+                Operation::AddCoAuthor,
+                Some("Co-author (Name <email>)"),
+                false,
+            ),
+            special(
+                "Paste commit message from clipboard",
+                Operation::PasteCommitMessage,
+                None,
+                has_text,
+            ),
+        ];
+        menu.reset_selection();
+        menu
+    }
+
+    pub fn force_push(destination: String, command: Command, config: Rc<Config>) -> Self {
+        let spec = special("Force push with lease", Operation::Push, None, true);
+        let mut menu = Self::new(None, None, config);
+        menu.menu.specs = vec![spec];
+        menu.pending = Some((spec, destination));
+        menu.confirming = true;
+        menu.force_push = Some(Box::new(command));
+        menu
+    }
+
+    pub fn continue_after_conflicts(operation: git::Operation, config: Rc<Config>) -> Option<Self> {
+        let (_, label) = operation.continuation()?;
+        let spec = special(
+            label,
+            Operation::ContinueAfterConflicts(operation),
+            None,
+            true,
+        );
+        let mut menu = Self::new(None, None, config);
+        menu.menu.specs = vec![spec];
+        menu.pending = Some((spec, String::new()));
+        menu.confirming = true;
+        Some(menu)
+    }
+
+    pub fn cherry_queue(config: Rc<Config>) -> Self {
+        let mut menu = Self::new(None, None, config);
+        let spec = special(
+            "Cherry-pick queued commits in queue order",
+            Operation::CherryQueue,
+            None,
+            true,
+        );
+        menu.menu.specs.insert(0, spec);
+        menu.pending = Some((spec, String::new()));
+        menu.confirming = true;
+        menu
+    }
+
+    pub fn rebase_from_mark(target: Item, config: Rc<Config>) -> Self {
+        let mut menu = Self::new(Some(View::Branches), Some(target), config);
+        let spec = special(
+            "Rebase current branch onto selection from marked base",
+            Operation::RebaseFromMark,
+            None,
+            true,
+        );
+        menu.menu.specs.insert(0, spec);
+        menu.pending = Some((spec, String::new()));
+        menu.confirming = true;
+        menu
+    }
+
+    pub fn historical(config: Rc<Config>) -> Self {
+        let mut menu = Self::new(None, None, config);
+        menu.menu.specs = vec![
+            special(
+                "Apply historical patch to index",
+                Operation::ApplyHistorical { reverse: false },
+                None,
+                true,
+            ),
+            special(
+                "Reverse historical patch in index",
+                Operation::ApplyHistorical { reverse: true },
+                None,
+                true,
+            ),
+            special(
+                "Remove patch from original commit (rewrite history)",
+                Operation::RewriteHistorical { split: false },
+                None,
+                true,
+            ),
+            special(
+                "Split patch into a new commit (rewrite history)",
+                Operation::RewriteHistorical { split: true },
+                Some("New commit subject"),
+                true,
+            ),
+        ];
+        menu.reset_selection();
+        menu
+    }
+
+    pub fn history_filter(
+        target: Option<Item>,
+        selected_author: bool,
+        active: bool,
+        config: Rc<Config>,
+    ) -> Self {
+        let mut menu = Self::new(None, target, config);
+        menu.menu.specs.clear();
+        if selected_author {
+            menu.menu.specs.push(special(
+                "Filter history by selected author",
+                Operation::FilterAuthor { selected: true },
+                None,
+                false,
+            ));
+        } else if menu.target.is_some() {
+            menu.menu.specs.push(special(
+                "Filter history by selected path",
+                Operation::FilterHistory,
+                None,
+                false,
+            ));
+        }
+        menu.menu.specs.push(special(
+            "Enter path to filter history",
+            Operation::FilterHistory,
+            Some("Repository-relative path"),
+            false,
+        ));
+        menu.menu.specs.push(special(
+            "Enter author to filter history",
+            Operation::FilterAuthor { selected: false },
+            Some("Author name, email, or Git pattern"),
+            false,
+        ));
+        if active {
+            menu.menu.specs.push(special(
+                "Clear history filter",
+                Operation::ClearHistoryFilter,
+                None,
+                false,
+            ));
+        }
+        menu.reset_selection();
+        menu
+    }
+
+    pub fn new(view: Option<View>, target: Option<Item>, config: Rc<Config>) -> Self {
+        let context = match (view, target.as_ref()) {
+            (Some(View::Branches), Some(item)) if item.id.starts_with("refs/heads/") => {
+                LOCAL_BRANCH
+            }
+            (Some(View::Branches | View::RemoteBranches), Some(_)) => REMOTE_BRANCH,
+            (Some(View::Commits | View::SubCommits | View::Reflog), Some(_)) => COMMIT,
+            (Some(View::Tags), Some(_)) => TAG,
+            (Some(View::Stash), Some(_)) => STASH,
+            (Some(View::Worktrees), Some(_)) => WORKTREE,
+            (Some(View::Remotes), Some(_)) => REMOTE,
+            (Some(View::Submodules), Some(_)) => SUBMODULE,
+            (Some(View::CommitFiles), Some(_)) => COMMIT_FILE,
+            (None, Some(_)) => FILE,
+            _ => &[],
+        };
+        let mut specs: Vec<_> = context.iter().chain(GENERAL).copied().collect();
+        if view == Some(View::Branches) && target.as_ref().is_some_and(|item| item.head) {
+            specs.push(special(
+                "Move unpushed commits to a new stacked branch",
+                Operation::SplitStack,
+                Some("New branch name"),
+                true,
+            ));
+        }
+        if view == Some(View::Commits) && target.is_some() {
+            specs.insert(
+                0,
+                special(
+                    "Drop selected commits (rewrite history)",
+                    Operation::DropCommits,
+                    None,
+                    true,
+                ),
+            );
+        }
+        if view == Some(View::Stash) && target.is_some() {
+            specs.push(special(
+                "Rename stash",
+                Operation::RenameStash,
+                Some("New stash message"),
+                true,
+            ));
+        }
+        if target.is_some() {
+            specs.push(special(
+                "Copy selection to clipboard",
+                Operation::Copy,
+                None,
+                false,
+            ));
+        }
+        specs.extend(
+            config
+                .custom_commands
+                .iter()
+                .enumerate()
+                .filter(|(index, command)| {
+                    !command.grouped && config.custom_matches(*index, view, target.as_ref())
+                })
+                .map(|(index, command)| {
+                    special(
+                        "Run configured command",
+                        Operation::Custom(index),
+                        None,
+                        command.imported.is_none(),
+                    )
+                }),
+        );
+        let mut nav = Navigation::default();
+        nav.select(0, specs.len());
+        Self {
+            target,
+            commits: Vec::new(),
+            config,
+            menu: Menu {
+                specs,
+                nav,
+                search: None,
+            },
+            pending: None,
+            confirming: false,
+            force_push: None,
+        }
+    }
+
+    pub fn with_commits(mut self, commits: Vec<String>) -> Self {
+        self.commits = commits;
+        self
+    }
+
+    fn filtered(&self) -> impl Iterator<Item = Spec> + '_ {
+        let search = self
+            .menu
+            .search
+            .as_deref()
+            .unwrap_or_default()
+            .to_lowercase();
+        self.menu
+            .specs
+            .iter()
+            .copied()
+            .filter(move |spec| self.label(*spec).to_lowercase().contains(&search))
+    }
+
+    fn label(&self, spec: Spec) -> &str {
+        match spec.operation {
+            Operation::Custom(index) => &self.config.custom_commands[index].name,
+            _ => spec.label,
+        }
+    }
+
+    pub fn editing(&self) -> bool {
+        !self.confirming && (self.pending.is_some() || self.menu.search.is_some())
+    }
+
+    fn request(&mut self, spec: Spec, value: String) -> Action {
+        Action::Run(Box::new(Request {
+            operation: spec.operation,
+            label: self.label(spec).to_owned(),
+            target: self.target.clone(),
+            value,
+            commits: self.commits.clone(),
+        }))
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if self.confirming {
+            return;
+        }
+        if let Some((_, value)) = &mut self.pending {
+            crate::append_paste(value, text);
+        } else if let Some(search) = &mut self.menu.search {
+            crate::append_paste(search, text);
+            self.reset_selection();
+        }
+    }
+
+    fn reset_selection(&mut self) {
+        let count = self.filtered().count();
+        self.menu.nav.select(0, count);
+    }
+
+    pub fn handle(&mut self, key: KeyEvent) -> Action {
+        if self.confirming {
+            if matches!(key.code, KeyCode::Esc) || typed_character(key) == Some('n') {
+                if self.force_push.is_some()
+                    || self.pending.as_ref().is_some_and(|(spec, _)| {
+                        matches!(
+                            spec.operation,
+                            Operation::ContinueAfterConflicts(_) | Operation::PasteCommitMessage
+                        )
+                    })
+                {
+                    return Action::Close;
+                }
+                self.confirming = false;
+                self.pending = None;
+            } else if typed_character(key) == Some('y')
+                && let Some((spec, value)) = self.pending.take()
+            {
+                if let Some(command) = self.force_push.take() {
+                    return Action::ForcePush(command);
+                }
+                return self.request(spec, value);
+            }
+            return Action::Stay;
+        }
+        if let Some((spec, value)) = &mut self.pending {
+            match key.code {
+                KeyCode::Esc => self.pending = None,
+                KeyCode::Enter if !value.trim().is_empty() => {
+                    if spec.confirm {
+                        self.confirming = true;
+                    } else {
+                        let (spec, value) = (*spec, std::mem::take(value));
+                        return self.request(spec, value);
+                    }
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                }
+                _ => {
+                    if let Some(ch) = typed_character(key) {
+                        value.push(ch);
+                    }
+                }
+            }
+            return Action::Stay;
+        }
+        let count = self.filtered().count();
+        if key.code == KeyCode::Enter {
+            let spec = self
+                .filtered()
+                .nth(self.menu.nav.state.selected().unwrap_or_default());
+            if let Some(spec) = spec {
+                if spec.input.is_some() || spec.confirm {
+                    let value = if matches!(spec.operation, Operation::SplitStack) {
+                        self.config.branch_prefix.clone()
+                    } else {
+                        String::new()
+                    };
+                    self.pending = Some((spec, value));
+                    self.confirming = spec.input.is_none();
+                } else {
+                    return self.request(spec, String::new());
+                }
+            }
+        } else if let Some(search) = &mut self.menu.search {
+            match key.code {
+                KeyCode::Esc => self.menu.search = None,
+                KeyCode::Up | KeyCode::Down => {
+                    self.menu.nav.handle(key, count);
+                    return Action::Stay;
+                }
+                KeyCode::Backspace => {
+                    search.pop();
+                }
+                _ => {
+                    if let Some(ch) = typed_character(key) {
+                        search.push(ch);
+                    }
+                }
+            }
+            self.reset_selection();
+        } else if key.code == KeyCode::Esc || typed_character(key) == Some('q') {
+            return Action::Close;
+        } else if typed_character(key) == Some('/') {
+            self.menu.search = Some(String::new());
+        } else {
+            self.menu.nav.handle(key, count);
+        }
+        Action::Stay
+    }
+
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        let [list_area, instruction] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(3)]).areas(area);
+        let items: Vec<_> = self
+            .filtered()
+            .map(|spec| ListItem::new(self.label(spec).to_owned()))
+            .collect();
+        let title = self.menu.search.as_ref().map_or_else(
+            || "Git actions · / filter".into(),
+            |text| format!("Git actions · /{text}"),
+        );
+        let list = List::new(items)
+            .block(Block::bordered().title(title))
+            .highlight_symbol("› ")
+            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        frame.render_stateful_widget(list, list_area, &mut self.menu.nav.state);
+        let prompt = match &self.pending {
+            Some((spec, value)) if self.confirming => {
+                let context = self.target.as_ref().map_or("", |item| item.name.as_str());
+                format!(
+                    " {}  {}\n {}\n y confirm · Esc cancel",
+                    self.label(*spec),
+                    git::label(context),
+                    git::label(value)
+                )
+            }
+            Some((spec, value)) => format!(
+                " {}: {}\n Enter continue · Esc cancel",
+                spec.input.unwrap_or_default(),
+                git::label(value)
+            ),
+            None => " j/k move · Enter choose · Esc back".into(),
+        };
+        frame.render_widget(Paragraph::new(prompt).style(Color::Cyan), instruction);
+    }
+}
+
+impl Request {
+    pub fn args(&self, tokens: &[&str]) -> std::io::Result<Vec<String>> {
+        let value = self.value.trim();
+        let (word, rest) = value
+            .split_once(char::is_whitespace)
+            .map_or(("", ""), |(word, rest)| (word, rest.trim()));
+        tokens
+            .iter()
+            .map(|token| {
+                Ok(match *token {
+                    "$name" => self
+                        .target
+                        .as_ref()
+                        .map(|item| item.name.as_str())
+                        .ok_or_else(|| std::io::Error::other("Select an item first"))?,
+                    "$ref" => self
+                        .target
+                        .as_ref()
+                        .map(|item| item.id.as_str())
+                        .ok_or_else(|| std::io::Error::other("Select an item first"))?,
+                    "$revision" => self
+                        .target
+                        .as_ref()
+                        .and_then(|item| item.revision.as_deref())
+                        .ok_or_else(|| std::io::Error::other("No revision was selected"))?,
+                    "$value" => value,
+                    "$word" if !word.is_empty() && !rest.is_empty() => word,
+                    "$rest" if !word.is_empty() && !rest.is_empty() => rest,
+                    "$word" | "$rest" => {
+                        return Err(std::io::Error::other(
+                            "Enter both values separated by a space",
+                        ));
+                    }
+                    token => token,
+                }
+                .to_owned())
+            })
+            .collect()
+    }
+}
