@@ -706,6 +706,25 @@ impl Repository {
         self.command_log.running()
     }
 
+    /// Load previews deferred while the selection moved.
+    pub fn tick_previews(&mut self) {
+        for panel in self
+            .panel
+            .iter_mut()
+            .chain(self.overview.iter_mut().flatten())
+        {
+            panel.tick(&self.root);
+        }
+    }
+
+    /// Whether a deferred preview is waiting, so the event loop wakes soon.
+    pub fn preview_pending(&self) -> bool {
+        self.panel
+            .iter()
+            .chain(self.overview.iter().flatten())
+            .any(Panel::preview_pending)
+    }
+
     pub fn tick_command_log(&mut self) {
         if let Some(completion) = self.command_log.tick() {
             self.custom_output = completion.popup.map(|(title, text)| (title, text, 0));
@@ -2678,11 +2697,8 @@ impl Repository {
                 panel.scroll_preview(wheel?);
             } else if contains(list, x, y) {
                 if let Some(lines) = wheel {
-                    return Some(key(if lines > 0 {
-                        KeyCode::Down
-                    } else {
-                        KeyCode::Up
-                    }));
+                    panel.scroll_list(lines);
+                    return None;
                 }
                 if panel.click_row(&self.root, row_at(list, y)?) {
                     return Some(key(KeyCode::Enter));
@@ -2708,11 +2724,19 @@ impl Repository {
         let was_focused = self.focus == window;
         self.focus = window;
         if let Some(lines) = wheel {
-            return Some(key(if lines > 0 {
-                KeyCode::Down
+            // One wheel notch moves three rows, like the right pane.
+            if window == 0 {
+                let current = self.files.nav.state.selected().unwrap_or_default();
+                let next = current.saturating_add_signed(lines as isize);
+                self.files.nav.select(next, self.files.rows.len());
+                if self.files.nav.state.selected() != Some(current) {
+                    self.choose_diff_side();
+                    self.show_diff();
+                }
             } else {
-                KeyCode::Up
-            }));
+                self.ensure_slot(window - 1).scroll_list(lines);
+            }
+            return None;
         }
         let row = row_at(windows[window], y)?;
         if window == 0 {

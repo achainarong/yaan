@@ -425,6 +425,7 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             }
             if let Some(repository) = &mut repository {
                 repository.tick_command_log();
+                repository.tick_previews();
             }
             if let Some(dashboard) = &mut dashboard {
                 dashboard.tick();
@@ -462,6 +463,10 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             let interval = [
                 busy.then_some(Duration::from_millis(100)),
                 logging.then_some(Duration::from_millis(40)),
+                repository
+                    .as_ref()
+                    .is_some_and(repository::Repository::preview_pending)
+                    .then_some(Duration::from_millis(20)),
                 (!refresh_interval.is_zero())
                     .then(|| next_refresh.saturating_duration_since(Instant::now())),
                 fetch.as_ref().map(background::Fetch::wait),

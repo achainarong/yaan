@@ -324,6 +324,11 @@ impl Dashboard {
                 return;
             }
         };
+        // A root entry first, like the repository's file tree: it shows
+        // every change at once.
+        if !self.changes.is_empty() {
+            self.changes.insert(0, ("▼".into(), "/".into(), false));
+        }
         self.preview_focus = true;
         self.change_nav = Navigation::default();
         self.change_nav.select(0, self.changes.len());
@@ -344,6 +349,10 @@ impl Dashboard {
             self.change_diff = vec!["No changes".into()];
             return;
         };
+        if file == "/" {
+            self.change_diff = whole_diff(&repo, &self.changes[1..]);
+            return;
+        }
         let mut command = git::command(&repo);
         if *untracked {
             command.args(["diff", "--no-color", "--no-index", "--", "/dev/null", file]);
@@ -752,12 +761,16 @@ impl Dashboard {
             .changes
             .iter()
             .map(|(status, path, _)| {
+                if path == "/" {
+                    return ListItem::new(Line::styled("▼ /", Color::Cyan));
+                }
                 let color = if status.starts_with('?') || !status.ends_with('.') {
                     Color::Red
                 } else {
                     Color::Green
                 };
                 ListItem::new(Line::from(vec![
+                    Span::raw("  "),
                     Span::styled(format!("{status} "), Color::Yellow),
                     Span::styled(git::label(path), color),
                 ]))
@@ -768,7 +781,7 @@ impl Dashboard {
         } else {
             format!(
                 "{name} · {} changed · j/k file · h back · + zoom · Enter open",
-                items.len()
+                self.changes.len().saturating_sub(1)
             )
         };
         let list = List::new(items)
@@ -793,6 +806,39 @@ impl Dashboard {
             Paragraph::new(lines).block(Block::bordered().title("Diff · J/K PgUp/PgDn scroll")),
             diff,
         );
+    }
+}
+
+/// Every change in the repository: tracked changes against HEAD, then each
+/// untracked file (the first 50) as a new file.
+fn whole_diff(repo: &Path, changes: &[(String, String, bool)]) -> Vec<String> {
+    let diff = |args: &[&str]| {
+        git::command(repo)
+            .args(args)
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_else(|error| format!("Cannot read diff: {error}\n"))
+    };
+    let mut text = diff(&["diff", "--no-color", "HEAD"]);
+    for (_, file, _) in changes
+        .iter()
+        .filter(|(_, _, untracked)| *untracked)
+        .take(50)
+    {
+        text.push_str(&diff(&[
+            "diff",
+            "--no-color",
+            "--no-index",
+            "--",
+            "/dev/null",
+            file,
+        ]));
+    }
+    let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if lines.is_empty() {
+        vec!["No textual changes".into()]
+    } else {
+        lines
     }
 }
 

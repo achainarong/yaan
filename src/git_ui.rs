@@ -1,11 +1,12 @@
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     io,
     path::{Path, PathBuf},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -212,6 +213,9 @@ pub struct Panel {
     /// The query, whether it is still being typed, and the current match.
     preview_search: Option<PreviewSearch>,
     preview_page: usize,
+    /// When a deferred preview should load, and previews already shown.
+    preview_due: Option<Instant>,
+    preview_cache: HashMap<String, String>,
 }
 
 pub enum Action {
@@ -249,6 +253,8 @@ impl Panel {
             preview_focus: false,
             preview_search: None,
             preview_page: 1,
+            preview_due: None,
+            preview_cache: HashMap::new(),
         };
         panel.refresh(path, history_filter);
         panel
@@ -354,6 +360,17 @@ impl Panel {
         }
     }
 
+    /// Move the selection by `rows` (mouse wheel), loading the preview once
+    /// the wheel stops.
+    pub fn scroll_list(&mut self, rows: i32) {
+        let current = self.nav.state.selected().unwrap_or_default();
+        let next = current.saturating_add_signed(rows as isize);
+        self.nav.select(next, self.visible.len());
+        if self.nav.state.selected() != Some(current) {
+            self.defer_preview();
+        }
+    }
+
     pub fn scroll_preview(&mut self, lines: i32) {
         self.offset = self
             .offset
@@ -453,6 +470,7 @@ impl Panel {
 
     pub fn set_diff_options(&mut self, path: &Path, options: git::DiffOptions) {
         self.diff_options = options;
+        self.preview_cache.clear();
         self.load_preview(path);
     }
 
@@ -551,6 +569,8 @@ impl Panel {
     }
 
     pub fn refresh(&mut self, path: &Path, history_filter: Option<&HistoryFilter>) {
+        // Refs may have moved; previews keyed by a branch name go stale.
+        self.preview_cache.clear();
         self.history_filter = history_filter
             .cloned()
             .filter(|_| self.divergence.is_none());
@@ -615,15 +635,53 @@ impl Panel {
         self.nav.select(next, self.visible.len());
     }
 
+    /// Load the selection's preview now, from the cache when this
+    /// selection was shown before.
     fn load_preview(&mut self, path: &Path) {
         self.offset = 0;
+        self.preview_due = None;
+        let key = self
+            .selected()
+            .map(|item| format!("{}\0{:?}\0{:?}", item.id, self.mark, self.range_start));
+        if let Some(text) = key.as_ref().and_then(|key| self.preview_cache.get(key)) {
+            self.preview = text.clone();
+            return;
+        }
+        self.preview = self.compute_preview(path);
+        if let Some(key) = key {
+            if self.preview_cache.len() >= 256 {
+                self.preview_cache.clear();
+            }
+            self.preview_cache.insert(key, self.preview.clone());
+        }
+    }
+
+    /// Show the new selection's preview once keys pause, so holding `j` or
+    /// typing a count moves the list without waiting for `git show`.
+    fn defer_preview(&mut self) {
+        self.offset = 0;
+        self.preview_due = Some(Instant::now() + Duration::from_millis(80));
+    }
+
+    /// Whether a deferred preview still has to load.
+    pub fn preview_pending(&self) -> bool {
+        self.preview_due.is_some()
+    }
+
+    /// Load a deferred preview whose delay has passed.
+    pub fn tick(&mut self, path: &Path) {
+        if self.preview_due.is_some_and(|due| Instant::now() >= due) {
+            self.load_preview(path);
+        }
+    }
+
+    fn compute_preview(&self, path: &Path) -> String {
         let Some(item) = self.selected() else {
-            self.preview = if self.divergence.is_some() && self.items.is_empty() {
+            return if self.divergence.is_some() && self.items.is_empty() {
                 "No divergent commits".into()
             } else {
                 String::new()
             };
-            return;
         };
         let id = item.id.as_str();
         let history_path = self.history_path();
@@ -761,11 +819,11 @@ impl Panel {
                 }
             }
         };
-        self.preview = match details {
+        match details {
             Ok(text) if !text.is_empty() => text,
             Ok(_) => "No details for this selection".into(),
             Err(error) => error.to_string(),
-        };
+        }
     }
 
     pub fn paste(&mut self, path: &Path, text: &str) {
@@ -822,7 +880,7 @@ impl Panel {
                 }
                 KeyCode::Up | KeyCode::Down => {
                     self.nav.handle(key, self.visible.len());
-                    self.load_preview(path);
+                    self.defer_preview();
                 }
                 _ => {
                     if key.code == KeyCode::Backspace {
@@ -833,7 +891,7 @@ impl Panel {
                         return Action::Stay;
                     }
                     self.filter(None);
-                    self.load_preview(path);
+                    self.defer_preview();
                 }
             }
             return Action::Stay;
@@ -861,7 +919,7 @@ impl Panel {
                     self.nav
                         .select(last.unwrap_or_default(), self.visible.len());
                 }
-                self.load_preview(path);
+                self.defer_preview();
             }
             return Action::Stay;
         }
