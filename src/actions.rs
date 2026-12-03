@@ -35,6 +35,7 @@ pub enum Operation {
     PushSetUpstream,
     PullSetUpstream,
     SquashMergeCommit,
+    AbortMergeToUpstream,
     RestoreHead,
     RedoHead,
     GithubPr,
@@ -873,6 +874,33 @@ const MERGE_HELP: &[(&str, &str)] = &[
     ),
 ];
 
+/// `X` during a merge: ways out of it.
+const ABORT_MERGE: &[Spec] = &[
+    git_op(
+        "Abort merge, back to your last commit",
+        &["merge", "--abort"],
+        None,
+        false,
+    ),
+    special(
+        "Abort merge and reset to the remote branch (drops unpushed commits)",
+        Operation::AbortMergeToUpstream,
+        None,
+        true,
+    ),
+];
+
+const ABORT_MERGE_HELP: &[(&str, &str)] = &[
+    (
+        "Abort merge, back to your last commit",
+        "Cancels the merge (git merge --abort): conflict markers and the merged-in changes go away, and your branch is back where it was before you merged. Your own commits, pushed or not, stay.",
+    ),
+    (
+        "Abort merge and reset to the remote branch (drops unpushed commits)",
+        "Cancels the merge, then makes your branch match its upstream, such as origin/main, as last fetched (git reset --hard @{upstream}). Commits you never pushed and uncommitted changes are thrown away; the reflog still has them.",
+    ),
+];
+
 const REMOTE: &[Spec] = &[
     git_op(
         "Fetch and prune this remote",
@@ -1168,6 +1196,22 @@ impl Actions {
         menu.menu.specs = MERGE.to_vec();
         menu.title = Some(git::label(&title));
         menu.help = Some(MERGE_HELP);
+        menu.reset_selection();
+        menu
+    }
+
+    /// `X` during a merge: abort it, optionally resetting to `upstream`.
+    pub fn abort_merge(upstream: Option<&str>, config: Rc<Config>) -> Self {
+        let mut menu = Self::new(None, None, config);
+        menu.menu.specs = ABORT_MERGE.to_vec();
+        if upstream.is_none() {
+            menu.menu.specs.truncate(1);
+        }
+        menu.title = Some(match upstream {
+            Some(upstream) => format!("Merge in progress · upstream {}", git::label(upstream)),
+            None => "Merge in progress · no upstream".into(),
+        });
+        menu.help = Some(ABORT_MERGE_HELP);
         menu.reset_selection();
         menu
     }
@@ -1892,9 +1936,11 @@ mod tests {
     /// `?` in the `M` menu explains every choice it offers.
     #[test]
     fn every_merge_choice_is_explained() {
-        let explained: Vec<_> = MERGE_HELP.iter().map(|(label, _)| *label).collect();
-        let offered: Vec<_> = MERGE.iter().map(|spec| spec.label).collect();
-        assert_eq!(explained, offered);
+        for (help, specs) in [(MERGE_HELP, MERGE), (ABORT_MERGE_HELP, ABORT_MERGE)] {
+            let explained: Vec<_> = help.iter().map(|(label, _)| *label).collect();
+            let offered: Vec<_> = specs.iter().map(|spec| spec.label).collect();
+            assert_eq!(explained, offered);
+        }
     }
 
     /// Deleting a branch removes the local branch only: no action may
@@ -1905,6 +1951,7 @@ mod tests {
         let tables = [
             GENERAL,
             MERGE,
+            ABORT_MERGE,
             LOCAL_BRANCH,
             REMOTE_BRANCH,
             COMMIT,

@@ -21,6 +21,7 @@ Any window, unless a popup or a text field has the keys.
 | `+ / _` | Larger / smaller right pane (in a side window, + opens it full screen) |
 | `m` | Actions menu for the selection (type / to search it) |
 | `p / P` | Pull / push the current branch |
+| `X` | During a merge: abort it, or abort and reset to the remote branch (? explains) |
 | `:` | Run a shell command (↑/↓ recall earlier ones) |
 | `Ctrl+S` | Filter history by path or author |
 | `Alt+W` | Show or ignore whitespace changes in diffs |

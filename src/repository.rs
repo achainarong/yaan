@@ -1903,6 +1903,36 @@ impl Repository {
                 let label = "Rebase command finished";
                 self.foreground = Some((rebase::interactive(&self.root, base)?, label.into()));
             }
+            Operation::AbortMergeToUpstream => {
+                if git::operation(&self.root) != Some(git::Operation::Merge) {
+                    return Err(io::Error::other("No merge in progress"));
+                }
+                let upstream = git::text(
+                    &self.root,
+                    [
+                        "rev-parse",
+                        "--abbrev-ref",
+                        "--symbolic-full-name",
+                        "@{upstream}",
+                    ],
+                )
+                .map_err(|_| io::Error::other("This branch has no upstream to reset to"))?;
+                self.command_log.run_git(
+                    git::command(&self.root).args(["merge", "--abort"]),
+                    &request.label,
+                )?;
+                self.command_log
+                    .run_git(
+                        git::command(&self.root).args(["reset", "--hard", "@{upstream}", "--"]),
+                        &request.label,
+                    )
+                    .map_err(|error| {
+                        io::Error::other(format!(
+                            "Merge aborted, but the reset to {upstream} failed:\n{error}"
+                        ))
+                    })?;
+                return Ok(Some(format!("Merge aborted; reset to {upstream}")));
+            }
             Operation::SquashMergeCommit => {
                 let source = target.ok_or_else(|| io::Error::other("Select a branch"))?;
                 self.command_log.run_git(
@@ -3517,6 +3547,28 @@ impl Repository {
                 self.open_window(window.0, window.1);
                 return false;
             }
+            // `X` during a merge: abort it, or abort and reset to the upstream.
+            if typed_character(key) == Some('X') {
+                if self.active_operation == Some(git::Operation::Merge) {
+                    let upstream = git::text(
+                        &self.root,
+                        [
+                            "rev-parse",
+                            "--abbrev-ref",
+                            "--symbolic-full-name",
+                            "@{upstream}",
+                        ],
+                    )
+                    .ok();
+                    self.actions = Some(Actions::abort_merge(
+                        upstream.as_deref(),
+                        Rc::clone(&self.config),
+                    ));
+                } else {
+                    self.message = Some(("No merge in progress".into(), Color::Yellow));
+                }
+                return false;
+            }
             // LazyGit: `p` pulls and `P` pushes from anywhere except a commit's
             // file list, where `p` builds a patch.
             let label = match typed_character(key) {
@@ -4714,8 +4766,13 @@ impl Repository {
                 ));
             }
             if let Some(operation) = self.active_operation {
+                let hint = if operation == git::Operation::Merge {
+                    " · X abort"
+                } else {
+                    ""
+                };
                 spans.push(Span::styled(
-                    format!("({}) ", operation.label()),
+                    format!("({}{hint}) ", operation.label()),
                     Color::Yellow,
                 ));
             }
