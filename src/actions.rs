@@ -1,4 +1,8 @@
-use std::{process::Command, rc::Rc};
+use std::{
+    process::Command,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -29,7 +33,9 @@ pub enum Operation {
     RevertCommits,
     ResetAuthor,
     SetAuthor,
-    Discard { unstaged_only: bool },
+    Discard {
+        unstaged_only: bool,
+    },
     AddCoAuthorToCommits,
     Push,
     PushSetUpstream,
@@ -39,9 +45,13 @@ pub enum Operation {
     RestoreHead,
     RedoHead,
     GithubPr,
-    CreatePullRequest { targeted: bool },
+    CreatePullRequest {
+        targeted: bool,
+    },
     OpenCommitInBrowser,
-    BranchDivergence { upstream: bool },
+    BranchDivergence {
+        upstream: bool,
+    },
     CommitEditor,
     CommitWithoutHooks,
     AddCoAuthor,
@@ -51,33 +61,60 @@ pub enum Operation {
     Shell,
     Custom(usize),
     RenameStash,
-    ApplyHistorical { reverse: bool },
-    RewriteHistorical { split: bool },
+    ApplyHistorical {
+        reverse: bool,
+    },
+    RewriteHistorical {
+        split: bool,
+    },
     MovePatchToIndex,
     MovePatchToCommit,
     CherryQueue,
     RebaseFromMark,
     FilterHistory,
-    FilterAuthor { selected: bool },
+    FilterAuthor {
+        selected: bool,
+    },
     FilterMessage,
     FilterDate,
     EditRebasePlan,
     ClearHistoryFilter,
     ContinueAfterConflicts(git::Operation),
-    Squash { fixup: bool },
-    MoveCommits { down: bool },
+    Squash {
+        fixup: bool,
+    },
+    MoveCommits {
+        down: bool,
+    },
     ApplyFixups,
     EditCommit,
     RewordEditor,
     HardResetAutostash,
-    StageAllAndCommit { skip_hooks: bool },
+    StageAllAndCommit {
+        skip_hooks: bool,
+    },
     NukeWorkingTree,
     FilterFiles(crate::files::FileFilter),
     Quit,
     UndoResolution,
+    /// Delete the branch on its remote (`git push <remote> --delete`),
+    /// and with `local` the local branch first.
+    DeleteRemoteBranch {
+        local: bool,
+    },
 }
 
+/// How long a destructive confirmation ignores y and Enter after it
+/// opens, so it is read before it is confirmed.
+pub const DESTRUCTIVE_DELAY: Duration = Duration::from_secs(2);
+
 impl Operation {
+    /// Operations whose confirmation is red and locked for
+    /// `DESTRUCTIVE_DELAY`: they change a server for everyone.
+    pub fn destructive(self) -> bool {
+        matches!(self, Self::DeleteRemoteBranch { .. })
+    }
+
     /// Operations that rewrite the selected commits. LazyGit disables them
     /// while history is filtered, where a selection can hide commits.
     pub fn rewrites_history(self) -> bool {
@@ -138,6 +175,12 @@ pub struct Actions {
     /// highlighted suggestion.
     authors: Option<Vec<String>>,
     suggestion: usize,
+    /// When the current confirmation opened, for the destructive delay.
+    confirm_opened: Option<Instant>,
+    /// Shown in red above a destructive confirmation, and what it names in
+    /// place of the selection (such as `origin/feature`).
+    warning: Option<String>,
+    subject: Option<String>,
 }
 
 pub struct Request {
@@ -1504,6 +1547,69 @@ impl Actions {
             popup: Rect::default(),
             authors: None,
             suggestion: 0,
+            confirm_opened: None,
+            warning: None,
+            subject: None,
+        }
+    }
+
+    /// `D` on a branch: delete it on its remote, or the local branch and
+    /// the remote one. The caller has refused protected branches.
+    pub fn delete_remote_branch(
+        config: Rc<Config>,
+        target: Item,
+        remote: &str,
+        branch: &str,
+        local: bool,
+    ) -> Self {
+        let mut menu = Self::new(None, Some(target), config);
+        menu.title = Some(format!("Delete {remote}/{branch}"));
+        menu.menu.specs = vec![special(
+            "Delete remote branch",
+            Operation::DeleteRemoteBranch { local: false },
+            None,
+            true,
+        )];
+        if local {
+            menu.menu.specs.push(special(
+                "Delete local and remote branch",
+                Operation::DeleteRemoteBranch { local: true },
+                None,
+                true,
+            ));
+        }
+        menu.subject = Some(format!("{remote}/{branch}"));
+        menu.warning = Some(format!(
+            "This deletes the branch {branch} on {remote} for everyone who uses it. \
+             Open pull requests from it close. yaan can't undo it."
+        ));
+        menu.reset_selection();
+        menu
+    }
+
+    /// Whether a destructive confirmation is still in its delay, so y and
+    /// Enter do nothing yet (and the loop should redraw its countdown).
+    pub fn locked(&self) -> bool {
+        self.remaining_lock().is_some()
+    }
+
+    fn remaining_lock(&self) -> Option<Duration> {
+        let (spec, _) = self.pending.as_ref()?;
+        if !self.confirming || !spec.operation.destructive() {
+            return None;
+        }
+        let elapsed = self.confirm_opened?.elapsed();
+        DESTRUCTIVE_DELAY
+            .checked_sub(elapsed)
+            .filter(|left| !left.is_zero())
+    }
+
+    /// Start the delay when a confirmation opens; forget it when it closes.
+    fn sync_confirm_clock(&mut self) {
+        if !self.confirming {
+            self.confirm_opened = None;
+        } else if self.confirm_opened.is_none() {
+            self.confirm_opened = Some(Instant::now());
         }
     }
 
@@ -1595,6 +1701,12 @@ impl Actions {
     /// pressed: it prompts or asks for confirmation when the item does.
     /// Returns `None` when the item is not available here.
     pub fn choose(&mut self, label: &str) -> Option<Action> {
+        let action = self.choose_spec(label);
+        self.sync_confirm_clock();
+        action
+    }
+
+    fn choose_spec(&mut self, label: &str) -> Option<Action> {
         let spec = self
             .menu
             .specs
@@ -1638,6 +1750,12 @@ impl Actions {
     }
 
     pub fn handle(&mut self, key: KeyEvent) -> Action {
+        let action = self.handle_key(key);
+        self.sync_confirm_clock();
+        action
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> Action {
         if self.confirming {
             if matches!(key.code, KeyCode::Esc) || typed_character(key) == Some('n') {
                 if self.force_push.is_some()
@@ -1656,6 +1774,7 @@ impl Actions {
                 self.confirming = false;
                 self.pending = None;
             } else if (typed_character(key) == Some('y') || key.code == KeyCode::Enter)
+                && !self.locked()
                 && let Some((spec, value)) = self.pending.take()
             {
                 if let Some(command) = self.force_push.take() {
@@ -1791,20 +1910,55 @@ impl Actions {
     /// over the current view, like LazyGit.
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
         let theme = crate::theme::get();
-        let border = theme.active_border;
+        let mut border = theme.active_border;
+        let lock = self.remaining_lock();
         if let Some((spec, value)) = &self.pending {
             let label = self.label(*spec).to_owned();
-            let context = self.target.as_ref().map_or("", |item| item.name.as_str());
+            let context = self
+                .subject
+                .as_deref()
+                .or(self.target.as_ref().map(|item| item.name.as_str()))
+                .unwrap_or_default();
+            let destructive = self.confirming && spec.operation.destructive();
+            let red = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
+            if destructive {
+                border = red;
+            }
+            let countdown;
             let (body, keys) = if self.confirming {
-                let mut body = vec![Line::from(format!(
-                    "{label}{}{}?",
-                    if context.is_empty() { "" } else { ": " },
-                    git::label(context)
-                ))];
+                // The title already names the action: the body names what
+                // it acts on.
+                let subject = if context.is_empty() {
+                    "Are you sure?".to_owned()
+                } else {
+                    format!("{}?", git::label(context))
+                };
+                let mut body = vec![Line::styled(
+                    subject,
+                    if destructive {
+                        red
+                    } else {
+                        Style::new().add_modifier(Modifier::BOLD)
+                    },
+                )];
+                if let Some(warning) = self.warning.as_deref().filter(|_| destructive) {
+                    body.push(Line::default());
+                    body.push(Line::styled(warning.to_owned(), Color::Red));
+                }
                 if !value.is_empty() {
                     body.push(Line::styled(git::label(value), Color::Cyan));
                 }
-                (body, " y confirm · Enter confirm · Esc cancel ")
+                let keys = match lock {
+                    Some(left) => {
+                        countdown = format!(
+                            " read this first · y/Enter in {:.1}s · Esc cancel ",
+                            left.as_secs_f32()
+                        );
+                        countdown.as_str()
+                    }
+                    None => " y confirm · Enter confirm · Esc cancel ",
+                };
+                (body, keys)
             } else {
                 let mut body = vec![
                     Line::styled(spec.input.unwrap_or_default().to_owned(), Color::DarkGray),
@@ -1829,9 +1983,28 @@ impl Actions {
                 };
                 (body, keys)
             };
-            let popup = centered(area, 72, u16::try_from(body.len()).unwrap_or(2) + 4);
+            // Room for the warning to wrap over a few lines.
+            // As tall as the wrapped text, inside borders and padding.
+            let inner = usize::from(centered(area, 72, 1).width.saturating_sub(4)).max(1);
+            let rows: usize = body
+                .iter()
+                .map(|line| line.width().div_ceil(inner).max(1))
+                .sum();
+            let popup = centered(
+                area,
+                72,
+                u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(2),
+            );
             self.popup = popup;
             frame.render_widget(Clear, popup);
+            let (title, footer) = if destructive {
+                (red, Style::new().fg(Color::Red))
+            } else {
+                (
+                    Style::new().add_modifier(Modifier::BOLD),
+                    Style::new().fg(Color::DarkGray),
+                )
+            };
             frame.render_widget(
                 Paragraph::new(body)
                     .wrap(ratatui::widgets::Wrap { trim: false })
@@ -1839,8 +2012,8 @@ impl Actions {
                         Block::bordered()
                             .border_type(BorderType::Rounded)
                             .border_style(border)
-                            .title(Line::styled(format!(" {label} "), Modifier::BOLD))
-                            .title_bottom(Line::styled(keys, Color::DarkGray))
+                            .title(Line::styled(format!(" {label} "), title))
+                            .title_bottom(Line::styled(keys, footer))
                             .padding(ratatui::widgets::Padding::horizontal(1)),
                     ),
                 popup,
@@ -1973,6 +2146,57 @@ pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
 mod tests {
     use super::*;
 
+    /// The remote-delete confirmation ignores y and Enter for
+    /// `DESTRUCTIVE_DELAY`, then runs; ordinary confirmations never wait.
+    #[test]
+    fn remote_delete_waits_before_it_can_be_confirmed() {
+        let key = |code| KeyEvent::from(code);
+        let target = Item::file(std::path::Path::new("feature")).unwrap();
+        let mut menu = Actions::delete_remote_branch(
+            Rc::new(Config::default()),
+            target.clone(),
+            "origin",
+            "feature",
+            true,
+        );
+        assert_eq!(menu.menu.specs.len(), 2);
+        assert!(matches!(menu.handle(key(KeyCode::Enter)), Action::Stay));
+        assert!(menu.confirming && menu.locked());
+        for code in [KeyCode::Enter, KeyCode::Char('y')] {
+            assert!(matches!(menu.handle(key(code)), Action::Stay));
+            assert!(menu.pending.is_some(), "a locked confirmation stays open");
+        }
+        menu.confirm_opened = Some(Instant::now() - DESTRUCTIVE_DELAY);
+        assert!(!menu.locked());
+        let Action::Run(request) = menu.handle(key(KeyCode::Char('y'))) else {
+            panic!("the confirmation runs once the delay is over");
+        };
+        assert!(matches!(
+            request.operation,
+            Operation::DeleteRemoteBranch { local: false }
+        ));
+        // Esc during the delay still cancels.
+        let mut menu = Actions::delete_remote_branch(
+            Rc::new(Config::default()),
+            target.clone(),
+            "origin",
+            "feature",
+            false,
+        );
+        assert_eq!(menu.menu.specs.len(), 1);
+        menu.handle(key(KeyCode::Enter));
+        menu.handle(key(KeyCode::Esc));
+        assert!(menu.pending.is_none());
+        // A local delete confirms at once.
+        let mut menu = Actions::delete_branch(Rc::new(Config::default()), target);
+        menu.handle(key(KeyCode::Enter));
+        assert!(!menu.locked());
+        assert!(matches!(
+            menu.handle(key(KeyCode::Char('y'))),
+            Action::Run(_)
+        ));
+    }
+
     /// `?` in the `M` menu explains every choice it offers.
     #[test]
     fn every_merge_choice_is_explained() {
@@ -1983,9 +2207,10 @@ mod tests {
         }
     }
 
-    /// Deleting a branch removes the local branch only: no action may
-    /// delete a branch on a remote (`git push --delete`, `-d`, or a
-    /// `:branch` refspec).
+    /// A remote branch is deleted only by `D` (`DeleteRemoteBranch`), which
+    /// refuses protected branches and confirms in red with a delay: no
+    /// plain Git action may delete a branch on a remote (`git push
+    /// --delete`, `-d`, or a `:branch` refspec).
     #[test]
     fn no_action_deletes_a_remote_branch() {
         let tables = [

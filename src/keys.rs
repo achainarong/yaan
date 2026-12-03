@@ -203,6 +203,10 @@ pub const SECTIONS: &[Section] = &[
                 "d",
                 "Delete the local branch: merged only or forced (never on a remote)",
             ),
+            (
+                "D",
+                "Delete the branch on its remote (or local and remote); never main, master, or the remote's default; confirmed in red after 2 s",
+            ),
             ("Enter", "The branch's commits, or a remote's branches"),
             ("o", "The branch's commits (full screen)"),
             (

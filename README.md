@@ -186,6 +186,12 @@ use an SSH agent or a credential helper.
   **Undo the last saved conflict resolution**, which puts the conflict
   markers and the unmerged index entries back (refused if the file changed
   since).
+- **Deleting branches:** In the branches window, `d` deletes the local
+  branch (merged only, or forced). `D` deletes the branch on its remote: a
+  local branch's upstream, or the selected branch in a remote's tab, with or
+  without the local branch. `main`, `master`, `git.mainBranches`, and the
+  remote's default branch are refused. The confirmation is red and ignores
+  `y`/Enter for 2 seconds so the warning is read first; Esc cancels.
 - **Colors:** Changed files use LazyGit's colors: a green index column for staged
   changes, a red worktree column for unstaged ones, and a green name only
   when everything is staged. Directories in the tree turn yellow when mixed.
@@ -195,7 +201,9 @@ use an SSH agent or a credential helper.
   by hash, subject, or ref are highlighted and selected as you type, Enter
   keeps the search, `n`/`N` (with counts) move between matches, and Esc clears
   it. In other panels `/` filters the list; Enter keeps the filter so keys
-  work again, and Esc clears it. `D` marks a revision for comparison, and Enter opens a commit or
+  work again, and Esc clears it. `D` marks a revision for comparison (in
+  commits, tags, and the reflog; in branch lists `D` deletes on the remote,
+  see below), and Enter opens a commit or
   stash's file list, including any files saved with `git stash
   --include-untracked`. The commit list loads more history when you reach its
   end. In a full-screen panel, `+`/`_` resize the detail pane. In diff previews, Alt+W toggles whitespace

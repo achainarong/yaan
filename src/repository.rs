@@ -1624,6 +1624,50 @@ impl Repository {
                 }
                 return true;
             }
+            // `D`: delete the branch on its remote (a local branch's upstream,
+            // or a remote branch), never main, master, the configured main
+            // branches, or the remote's default branch.
+            (View::Branches | View::RemoteBranches, 'D') => {
+                let Some(item) = self.active_panel().and_then(Panel::selected).cloned() else {
+                    return true;
+                };
+                match git::remote_branch(&self.root, &item.id) {
+                    Ok(Some((remote, branch)))
+                        if git::protected_remote_branch(
+                            &self.root,
+                            &remote,
+                            &branch,
+                            &self.config.main_branches,
+                        ) =>
+                    {
+                        self.message = Some((
+                            format!(
+                                "{remote}/{branch} is protected; yaan never deletes it on the remote"
+                            ),
+                            Color::Yellow,
+                        ));
+                    }
+                    Ok(Some((remote, branch))) => {
+                        // Offer the local branch too, unless it is checked out.
+                        let local = item.id.starts_with("refs/heads/") && !item.head;
+                        self.actions = Some(Actions::delete_remote_branch(
+                            Rc::clone(&self.config),
+                            item,
+                            &remote,
+                            &branch,
+                            local,
+                        ));
+                    }
+                    Ok(None) => {
+                        self.message = Some((
+                            "This branch has no upstream on a remote; d deletes it locally".into(),
+                            Color::Yellow,
+                        ));
+                    }
+                    Err(error) => self.message = Some((error.to_string(), Color::Red)),
+                }
+                return true;
+            }
             // LazyGit's `M`: merge the branch into the current one, or rebase.
             (View::Branches | View::RemoteBranches, 'M') => {
                 let Some(item) = self.active_panel().and_then(Panel::selected).cloned() else {
@@ -1952,6 +1996,44 @@ impl Repository {
                     command,
                     format!("Pushing {branch}"),
                     format!("Pushed {branch}"),
+                    false,
+                )?;
+            }
+            Operation::DeleteRemoteBranch { local } => {
+                let item = target.ok_or_else(|| io::Error::other("Select a branch"))?;
+                let (remote, branch) = git::remote_branch(&self.root, &item.id)?
+                    .ok_or_else(|| io::Error::other("The branch has no upstream on a remote"))?;
+                // Checked again here: the menu could be stale.
+                if git::protected_remote_branch(
+                    &self.root,
+                    &remote,
+                    &branch,
+                    &self.config.main_branches,
+                ) {
+                    return Err(io::Error::other(format!(
+                        "{remote}/{branch} is protected; yaan never deletes it on the remote"
+                    )));
+                }
+                if local {
+                    // Merged only, and before the remote branch goes, so Git
+                    // still compares it with its upstream.
+                    git::checked(
+                        git::literal_command(&self.root)
+                            .args(["branch", "-d", "--", &item.name])
+                            .output()?,
+                    )
+                    .map_err(|error| {
+                        io::Error::other(format!(
+                            "Kept both branches: the local branch is not merged ({error})"
+                        ))
+                    })?;
+                }
+                let mut command = git::literal_command(&self.root);
+                command.args(["push", &remote, "--delete", &format!("refs/heads/{branch}")]);
+                self.run_in_background(
+                    command,
+                    format!("Deleting {remote}/{branch}"),
+                    format!("Deleted {remote}/{branch}"),
                     false,
                 )?;
             }
@@ -4147,6 +4229,11 @@ impl Repository {
             self.conflict = Some(conflict);
         }
         Ok(())
+    }
+
+    /// A destructive confirmation is counting down: redraw it often.
+    pub fn countdown(&self) -> bool {
+        self.actions.as_ref().is_some_and(Actions::locked)
     }
 
     /// LazyGit's `a` in the files window: stage everything, or unstage

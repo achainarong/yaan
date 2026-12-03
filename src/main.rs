@@ -497,6 +497,10 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 logging.then_some(Duration::from_millis(40)),
                 repository
                     .as_ref()
+                    .is_some_and(repository::Repository::countdown)
+                    .then_some(Duration::from_millis(100)),
+                repository
+                    .as_ref()
                     .is_some_and(repository::Repository::preview_pending)
                     .then_some(Duration::from_millis(20)),
                 (!refresh_interval.is_zero())

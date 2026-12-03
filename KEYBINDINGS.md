@@ -130,6 +130,7 @@ Window 3 (Alt+3): Local, one tab per remote, Remotes, Tags.
 | `Space` | Check out the branch (a remote branch you have locally switches to yours; a tag as detached HEAD); on a remote in Remotes, show or hide its branches under it |
 | `n` | New branch from the selected one, and switch to it |
 | `d` | Delete the local branch: merged only or forced (never on a remote) |
+| `D` | Delete the branch on its remote (or local and remote); never main, master, or the remote's default; confirmed in red after 2 s |
 | `Enter` | The branch's commits, or a remote's branches |
 | `o` | The branch's commits (full screen) |
 | `M` | Merge into the current branch: merge, --no-ff, fast-forward only, squash, or rebase onto it; ? in that menu explains each |

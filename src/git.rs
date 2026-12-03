@@ -637,6 +637,66 @@ pub fn remotes(root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The remote and the branch name on it that a branch reference stands
+/// for: a local branch's upstream (`refs/heads/x`), or a remote-tracking
+/// branch itself (`refs/remotes/origin/x`). `None` for a local branch
+/// without an upstream on a remote.
+pub fn remote_branch(root: &Path, reference: &str) -> Result<Option<(String, String)>> {
+    if reference.starts_with("refs/heads/") {
+        let line = text(
+            root,
+            [
+                "for-each-ref",
+                "--format=%(upstream:remotename)%09%(upstream:remoteref)",
+                reference,
+            ],
+        )?;
+        let (remote, merge) = line.split_once('\t').unwrap_or_default();
+        let branch = merge.strip_prefix("refs/heads/").unwrap_or_default();
+        // An upstream in the same repository (remote ".") is local.
+        if remote.is_empty() || remote == "." || branch.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some((remote.to_owned(), branch.to_owned())));
+    }
+    let Some(rest) = reference.strip_prefix("refs/remotes/") else {
+        return Ok(None);
+    };
+    // Remote names may contain `/`: the longest remote that prefixes wins.
+    Ok(remotes(root)
+        .into_iter()
+        .filter_map(|remote| {
+            let branch = rest.strip_prefix(&format!("{remote}/"))?.to_owned();
+            Some((remote, branch))
+        })
+        .filter(|(_, branch)| !branch.is_empty() && branch != "HEAD")
+        .max_by_key(|(remote, _)| remote.len()))
+}
+
+/// Branches yaan never deletes on a remote: `main`, `master`, the
+/// configured main branches, and the remote's default branch
+/// (`refs/remotes/<remote>/HEAD`).
+pub fn protected_remote_branch(
+    root: &Path,
+    remote: &str,
+    branch: &str,
+    main_branches: &[String],
+) -> bool {
+    if ["main", "master"].contains(&branch) || main_branches.iter().any(|main| main == branch) {
+        return true;
+    }
+    text(
+        root,
+        [
+            "symbolic-ref",
+            "-q",
+            "--short",
+            &format!("refs/remotes/{remote}/HEAD"),
+        ],
+    )
+    .is_ok_and(|default| default.strip_prefix(&format!("{remote}/")) == Some(branch))
+}
+
 /// Why an operation stopped and what to do next, for the status window.
 /// Covers operations started outside yaan: Git's sequencer state says
 /// whether a rebase stopped at a conflict, an `edit`, a `break`, or a
@@ -1637,6 +1697,48 @@ mod tests {
         git(path, &["config", "commit.gpgsign", "false"]);
         git(path, &["config", "core.hooksPath", ".git/hooks"]);
         git(path, &["config", "status.renames", "true"]);
+    }
+
+    #[test]
+    fn finds_remote_branches_and_protects_main_ones() {
+        let repo = tempdir().unwrap();
+        let root = &repo.path().join("work");
+        let bare = repo.path().join("remote.git");
+        init(root);
+        git(repo.path(), &["init", "--bare", "remote.git"]);
+        git(root, &["commit", "--allow-empty", "-m", "one"]);
+        git(root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(root, &["push", "-u", "origin", "main"]);
+        git(root, &["branch", "feature"]);
+        git(root, &["push", "-u", "origin", "feature:shared/feature"]);
+        git(root, &["branch", "local-only"]);
+        git(root, &["remote", "set-head", "origin", "main"]);
+        let pair = |remote: &str, branch: &str| Some((remote.to_owned(), branch.to_owned()));
+        // A local branch stands for its upstream, under the upstream's name.
+        assert_eq!(
+            remote_branch(root, "refs/heads/feature").unwrap(),
+            pair("origin", "shared/feature")
+        );
+        assert_eq!(remote_branch(root, "refs/heads/local-only").unwrap(), None);
+        assert_eq!(
+            remote_branch(root, "refs/remotes/origin/shared/feature").unwrap(),
+            pair("origin", "shared/feature")
+        );
+        assert_eq!(
+            remote_branch(root, "refs/remotes/origin/HEAD").unwrap(),
+            None
+        );
+        let protected = |branch: &str, mains: &[&str]| {
+            let mains: Vec<String> = mains.iter().map(|main| (*main).to_owned()).collect();
+            protected_remote_branch(root, "origin", branch, &mains)
+        };
+        assert!(protected("main", &[]));
+        assert!(protected("master", &[]));
+        assert!(protected("develop", &["develop"]));
+        assert!(!protected("shared/feature", &[]));
+        // The remote's default branch is protected whatever its name.
+        git(root, &["remote", "set-head", "origin", "shared/feature"]);
+        assert!(protected("shared/feature", &[]));
     }
 
     #[test]
