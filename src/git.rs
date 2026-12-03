@@ -464,6 +464,104 @@ impl Operation {
     }
 }
 
+fn git_dir(path: &Path) -> Option<PathBuf> {
+    let git_dir = output(path, ["rev-parse", "--absolute-git-dir"]).ok()?;
+    path_from_bytes(git_dir.strip_suffix(b"\n").unwrap_or(&git_dir)).ok()
+}
+
+/// A rebase's progress, done and total steps, from Git's sequencer state;
+/// works for rebases started by yaan or outside it.
+pub fn rebase_progress(path: &Path) -> Option<(usize, usize)> {
+    let git_dir = git_dir(path)?;
+    for (dir, done, total) in [
+        ("rebase-merge", "msgnum", "end"),
+        ("rebase-apply", "next", "last"),
+    ] {
+        let read = |name: &str| -> Option<usize> {
+            fs::read_to_string(git_dir.join(dir).join(name))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        if let (Some(done), Some(total)) = (read(done), read(total)) {
+            return Some((done, total));
+        }
+    }
+    None
+}
+
+/// The steps an interactive rebase still has to run, in order: the action
+/// (`pick`, `edit`, ...), the commit, and the rest of the line.
+pub fn rebase_todo(path: &Path) -> Vec<(String, String, String)> {
+    let Some(git_dir) = git_dir(path) else {
+        return Vec::new();
+    };
+    let Ok(todo) = fs::read_to_string(git_dir.join("rebase-merge/git-rebase-todo")) else {
+        return Vec::new();
+    };
+    todo.lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let action = fields.next()?;
+            let action = match action {
+                "p" => "pick",
+                "r" => "reword",
+                "e" => "edit",
+                "s" => "squash",
+                "f" => "fixup",
+                "d" => "drop",
+                "x" => "exec",
+                "b" => "break",
+                "l" => "label",
+                "t" => "reset",
+                "m" => "merge",
+                "u" => "update-ref",
+                other => other,
+            };
+            let rest: Vec<_> = fields.collect();
+            let (id, rest) = match (action, rest.as_slice()) {
+                ("pick" | "reword" | "edit" | "squash" | "fixup" | "drop", [id, rest @ ..]) => {
+                    ((*id).to_owned(), rest.join(" "))
+                }
+                ("merge", [flag, id, rest @ ..]) if matches!(*flag, "-C" | "-c") => {
+                    ((*id).to_owned(), rest.join(" "))
+                }
+                _ => (String::new(), rest.join(" ")),
+            };
+            Some((action.to_owned(), id, rest))
+        })
+        .collect()
+}
+
+/// Authors of recent history, most frequent first, as `Name <email>`, for
+/// author prompts (LazyGit's author suggestions).
+pub fn authors(path: &Path) -> Vec<String> {
+    let Ok(log) = text(
+        path,
+        [
+            "log",
+            "--all",
+            "--max-count=5000",
+            "--no-show-signature",
+            "--format=%an <%ae>%n%cn <%ce>",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for line in log.lines().filter(|line| !line.trim().is_empty()) {
+        *counts.entry(line).or_default() += 1;
+    }
+    let mut authors: Vec<_> = counts.into_iter().collect();
+    authors.sort_by(|(left, a), (right, b)| b.cmp(a).then(left.cmp(right)));
+    authors
+        .into_iter()
+        .map(|(author, _)| label(author))
+        .collect()
+}
+
 pub fn operation(path: &Path) -> Option<Operation> {
     let git_dir = output(path, ["rev-parse", "--absolute-git-dir"]).ok()?;
     let git_dir = path_from_bytes(git_dir.strip_suffix(b"\n").unwrap_or(&git_dir)).ok()?;
@@ -669,7 +767,7 @@ pub struct Summary {
 }
 
 impl Summary {
-    fn read(path: &Path) -> Result<Self> {
+    pub fn read(path: &Path) -> Result<Self> {
         let status = status(path, false)?;
         let mut parts = Vec::new();
         let counts = [

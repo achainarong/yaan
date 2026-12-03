@@ -1,0 +1,534 @@
+//! A blame view: who last changed each line of a file, with the selected
+//! line's commit on the right. Enter blames the line's previous version
+//! (stepping back through history), Esc steps forward again, then closes.
+
+use std::{
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+};
+
+use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{List, ListItem, Paragraph},
+};
+use unicode_width::UnicodeWidthStr;
+
+use crate::{Navigation, git, typed_character};
+
+const UNCOMMITTED: &str = "0000000000000000000000000000000000000000";
+
+#[derive(Clone)]
+struct Commit {
+    author: String,
+    time: i64,
+    summary: String,
+    /// The commit and path this line came from before `commit` changed it.
+    previous: Option<(String, String)>,
+}
+
+struct Row {
+    commit: String,
+    /// The line's number in the commit that last changed it.
+    origin: usize,
+    text: String,
+}
+
+struct Version {
+    /// `None` blames the working tree, including uncommitted lines.
+    revision: Option<String>,
+    path: String,
+    rows: Vec<Row>,
+    commits: HashMap<String, Commit>,
+    nav: Navigation,
+}
+
+pub struct Blame {
+    root: PathBuf,
+    /// The current version last; Enter pushes an older one.
+    versions: Vec<Version>,
+    preview: HashMap<String, String>,
+    offset: u16,
+    search: Option<(String, bool)>,
+    area: Rect,
+}
+
+pub enum Action {
+    Stay,
+    Close,
+}
+
+impl Blame {
+    pub fn open(root: &Path, revision: Option<&str>, path: &str) -> io::Result<Self> {
+        let version = Version::load(root, revision, path, None)?;
+        Ok(Self {
+            root: root.to_owned(),
+            versions: vec![version],
+            preview: HashMap::new(),
+            offset: 0,
+            search: None,
+            area: Rect::default(),
+        })
+    }
+
+    fn version(&self) -> &Version {
+        self.versions.last().expect("a blame has a version")
+    }
+
+    fn version_mut(&mut self) -> &mut Version {
+        self.versions.last_mut().expect("a blame has a version")
+    }
+
+    pub fn typing(&self) -> bool {
+        self.search.as_ref().is_some_and(|(_, typing)| *typing)
+    }
+
+    fn selected(&self) -> Option<&Row> {
+        let version = self.version();
+        version.rows.get(version.nav.state.selected()?)
+    }
+
+    fn matches(&self) -> Vec<usize> {
+        let Some((query, _)) = &self.search else {
+            return Vec::new();
+        };
+        let query = query.to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let version = self.version();
+        version
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                let commit = version.commits.get(&row.commit);
+                row.text.to_lowercase().contains(&query)
+                    || row.commit.starts_with(&query)
+                    || commit.is_some_and(|commit| commit.author.to_lowercase().contains(&query))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn jump(&mut self, forward: bool, here: bool) {
+        let matches = self.matches();
+        let version = self.version_mut();
+        let selected = version.nav.state.selected().unwrap_or_default();
+        let target = if forward {
+            matches
+                .iter()
+                .find(|&&row| row > selected || (here && row == selected))
+                .or(matches.first())
+        } else {
+            matches
+                .iter()
+                .rev()
+                .find(|&&row| row < selected)
+                .or(matches.last())
+        };
+        if let Some(&row) = target {
+            version.nav.select(row, version.rows.len());
+        }
+        self.offset = 0;
+    }
+
+    /// Blame the selected line's previous version: the file as it was
+    /// before the commit that last changed the line.
+    fn step_back(&mut self) -> io::Result<()> {
+        let version = self.version();
+        let row = self
+            .selected()
+            .ok_or_else(|| io::Error::other("No line selected"))?;
+        if row.commit == UNCOMMITTED {
+            return Err(io::Error::other("This line is not committed yet"));
+        }
+        let (parent, path) = version
+            .commits
+            .get(&row.commit)
+            .and_then(|commit| commit.previous.clone())
+            .ok_or_else(|| io::Error::other("The line was added in this commit"))?;
+        let origin = row.origin;
+        let older = Version::load(&self.root, Some(&parent), &path, Some(origin))?;
+        self.versions.push(older);
+        self.offset = 0;
+        Ok(())
+    }
+
+    pub fn mouse(&mut self, event: MouseEvent) {
+        let area = self.area;
+        let version = self.version_mut();
+        let len = version.rows.len();
+        if crate::list_mouse(&mut version.nav, area, len, event) == crate::ListMouse::Moved {
+            self.offset = 0;
+        }
+    }
+
+    /// Returns an error message to show, or whether to close.
+    pub fn handle(&mut self, key: KeyEvent) -> Result<Action, String> {
+        if let Some((query, typing @ true)) = &mut self.search {
+            match key.code {
+                KeyCode::Esc => self.search = None,
+                KeyCode::Enter if query.is_empty() => self.search = None,
+                KeyCode::Enter => {
+                    *typing = false;
+                    self.jump(true, true);
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                }
+                _ => {
+                    if let Some(ch) = typed_character(key) {
+                        query.push(ch);
+                    }
+                }
+            }
+            return Ok(Action::Stay);
+        }
+        match (key.code, typed_character(key)) {
+            (_, Some('/')) => {
+                self.search = Some((String::new(), true));
+                return Ok(Action::Stay);
+            }
+            (_, Some(ch @ ('n' | 'N'))) if self.search.is_some() => {
+                let count = self.version_mut().nav.count.take().unwrap_or(1).min(1000);
+                for _ in 0..count {
+                    self.jump(ch == 'n', false);
+                }
+                return Ok(Action::Stay);
+            }
+            (KeyCode::Esc, _) if self.search.take().is_some() => return Ok(Action::Stay),
+            (KeyCode::Esc, _) | (_, Some('q')) => {
+                if self.versions.len() > 1 {
+                    self.versions.pop();
+                    self.offset = 0;
+                    return Ok(Action::Stay);
+                }
+                return Ok(Action::Close);
+            }
+            (KeyCode::Enter, _) => {
+                self.step_back().map_err(|error| error.to_string())?;
+                return Ok(Action::Stay);
+            }
+            (_, Some('J')) | (KeyCode::PageDown, _) => {
+                self.offset = self
+                    .offset
+                    .saturating_add(if key.code == KeyCode::PageDown { 12 } else { 3 });
+                return Ok(Action::Stay);
+            }
+            (_, Some('K')) | (KeyCode::PageUp, _) => {
+                self.offset =
+                    self.offset
+                        .saturating_sub(if key.code == KeyCode::PageUp { 12 } else { 3 });
+                return Ok(Action::Stay);
+            }
+            _ => {}
+        }
+        let version = self.version_mut();
+        let previous = version.nav.state.selected();
+        let len = version.rows.len();
+        version.nav.handle(key, len);
+        if version.nav.state.selected() != previous {
+            self.offset = 0;
+        }
+        Ok(Action::Stay)
+    }
+
+    fn commit_preview(&mut self, commit: &str) -> String {
+        if commit == UNCOMMITTED {
+            return "Not committed yet".into();
+        }
+        if let Some(text) = self.preview.get(commit) {
+            return text.clone();
+        }
+        let text = git::text(
+            &self.root,
+            [
+                "show",
+                "--stat",
+                "--no-color",
+                "--no-show-signature",
+                "--format=fuller",
+                commit,
+                "--",
+            ],
+        )
+        .unwrap_or_else(|error| error.to_string());
+        self.preview.insert(commit.to_owned(), text.clone());
+        text
+    }
+
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        let theme = crate::theme::get();
+        let [body, footer] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
+        let [list_area, preview_area] = if body.width >= 100 {
+            Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(body)
+        } else {
+            Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)]).areas(body)
+        };
+        let query = self
+            .search
+            .as_ref()
+            .map(|(query, _)| query.to_lowercase())
+            .filter(|query| !query.is_empty());
+        let version = self.version();
+        let author_width = version
+            .commits
+            .values()
+            .map(|commit| commit.author.width())
+            .max()
+            .unwrap_or(0)
+            .min(16);
+        let mut last_commit = None;
+        let items: Vec<_> = version
+            .rows
+            .iter()
+            .map(|row| {
+                let first = last_commit != Some(&row.commit);
+                last_commit = Some(&row.commit);
+                let gutter = if row.commit == UNCOMMITTED {
+                    format!("{:<8} {:<author_width$} {:<10}", "-", "Not committed", "")
+                } else if let Some(commit) = version.commits.get(&row.commit).filter(|_| first) {
+                    let author: String = commit.author.chars().take(author_width).collect();
+                    format!(
+                        "{} {:<author_width$} {}",
+                        &row.commit[..8],
+                        author,
+                        date(commit.time)
+                    )
+                } else {
+                    " ".repeat(8 + 1 + author_width + 1 + 10)
+                };
+                let color = if row.commit == UNCOMMITTED {
+                    Color::Yellow
+                } else {
+                    color_for(&row.commit)
+                };
+                let line = Line::from(vec![
+                    Span::styled(gutter, Style::new().fg(color)),
+                    Span::styled(" │ ", Color::DarkGray),
+                    Span::raw(git::label(&row.text.replace('\t', "    "))),
+                ]);
+                ListItem::new(match &query {
+                    Some(query) => git::highlight(line, query),
+                    None => line,
+                })
+            })
+            .collect();
+        let where_ = match &version.revision {
+            Some(revision) => format!(" at {}", &revision[..revision.len().min(8)]),
+            None => String::new(),
+        };
+        let mut title = format!(
+            "Blame {}{where_}{}",
+            git::label(&version.path),
+            if self.versions.len() > 1 {
+                format!(" · {} back", self.versions.len() - 1)
+            } else {
+                String::new()
+            }
+        );
+        if let Some((query, typing)) = &self.search {
+            title.push_str(&format!(
+                " · /{}{}",
+                git::label(query),
+                if *typing { "▏" } else { "" }
+            ));
+        }
+        let list = List::new(items)
+            .block(theme.block().title(title).border_style(theme.active_border))
+            .highlight_style(theme.selected_line);
+        self.area = list_area;
+        let commit = self.selected().map(|row| row.commit.clone());
+        let version = self.version_mut();
+        version.nav.set_page(list_area.height);
+        frame.render_stateful_widget(list, list_area, &mut version.nav.state);
+        let preview = commit
+            .map(|commit| self.commit_preview(&commit))
+            .unwrap_or_default();
+        frame.render_widget(
+            Paragraph::new(
+                preview
+                    .lines()
+                    .map(|line| Line::from(git::label(line)))
+                    .collect::<Vec<_>>(),
+            )
+            .scroll((self.offset, 0))
+            .block(theme.block().title("Commit")),
+            preview_area,
+        );
+        frame.render_widget(
+            Line::styled(
+                " j/k line · Enter blame the line's previous version · Esc forward/close · / search · J/K scroll commit",
+                theme.options_text.add_modifier(Modifier::empty()),
+            ),
+            footer,
+        );
+    }
+}
+
+impl Version {
+    /// Blame `path` at `revision` and select the line numbered `line` (from
+    /// 1), when given.
+    fn load(
+        root: &Path,
+        revision: Option<&str>,
+        path: &str,
+        line: Option<usize>,
+    ) -> io::Result<Self> {
+        let mut command = git::literal_command(root);
+        command.args(["blame", "--porcelain", "--no-progress"]);
+        if let Some(revision) = revision {
+            command.arg(revision);
+        }
+        command.arg("--").arg(path);
+        let output = git::checked(command.output()?)?;
+        let (rows, commits) = parse_porcelain(&output);
+        if rows.is_empty() {
+            return Err(io::Error::other("Nothing to blame: the file is empty"));
+        }
+        let mut nav = Navigation::default();
+        nav.select(line.unwrap_or(1).saturating_sub(1), rows.len());
+        Ok(Self {
+            revision: revision.map(str::to_owned),
+            path: path.to_owned(),
+            rows,
+            commits,
+            nav,
+        })
+    }
+}
+
+fn parse_porcelain(output: &[u8]) -> (Vec<Row>, HashMap<String, Commit>) {
+    let text = String::from_utf8_lossy(output);
+    let mut rows = Vec::new();
+    let mut commits: HashMap<String, Commit> = HashMap::new();
+    let mut current: Option<(String, usize)> = None;
+    for line in text.lines() {
+        if let Some(content) = line.strip_prefix('\t') {
+            if let Some((commit, origin)) = current.take() {
+                rows.push(Row {
+                    commit,
+                    origin,
+                    text: content.to_owned(),
+                });
+            }
+            continue;
+        }
+        let mut fields = line.split(' ');
+        let first = fields.next().unwrap_or_default();
+        if first.len() == 40 && first.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            let origin = fields
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(1);
+            commits.entry(first.to_owned()).or_insert(Commit {
+                author: String::new(),
+                time: 0,
+                summary: String::new(),
+                previous: None,
+            });
+            current = Some((first.to_owned(), origin));
+            continue;
+        }
+        let Some((commit, _)) = &current else {
+            continue;
+        };
+        let Some(entry) = commits.get_mut(commit) else {
+            continue;
+        };
+        let value = line.split_once(' ').map_or("", |(_, value)| value);
+        match first {
+            "author" => entry.author = value.to_owned(),
+            "author-time" => entry.time = value.parse().unwrap_or(0),
+            "summary" => entry.summary = value.to_owned(),
+            "previous" => {
+                entry.previous = value
+                    .split_once(' ')
+                    .map(|(commit, path)| (commit.to_owned(), path.to_owned()));
+            }
+            _ => {}
+        }
+    }
+    (rows, commits)
+}
+
+/// A commit's date as `YYYY-MM-DD` (UTC).
+fn date(time: i64) -> String {
+    let days = time.div_euclid(86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// A stable color per commit, so neighboring commits are told apart.
+fn color_for(commit: &str) -> Color {
+    const COLORS: [Color; 6] = [
+        Color::Cyan,
+        Color::Green,
+        Color::Magenta,
+        Color::Blue,
+        Color::LightCyan,
+        Color::LightGreen,
+    ];
+    let index = commit.bytes().take(6).fold(0usize, |acc, byte| {
+        acc.wrapping_mul(31).wrapping_add(usize::from(byte))
+    });
+    COLORS[index % COLORS.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_porcelain_and_follows_previous_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for args in [
+            ["init", "-q", "-b", "main"].as_slice(),
+            &["config", "user.name", "Blame Test"],
+            &["config", "user.email", "blame@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git::output(root, args).unwrap();
+        }
+        std::fs::write(root.join("file"), "one\ntwo\n").unwrap();
+        git::output(root, ["add", "file"]).unwrap();
+        git::commit(root, "first").unwrap();
+        std::fs::write(root.join("file"), "one\nTWO\nthree\n").unwrap();
+        git::output(root, ["add", "file"]).unwrap();
+        git::commit(root, "second").unwrap();
+        std::fs::write(root.join("file"), "one\nTWO\nthree\nlocal\n").unwrap();
+
+        let mut blame = Blame::open(root, None, "file").unwrap();
+        let version = blame.version();
+        assert_eq!(version.rows.len(), 4);
+        assert_eq!(version.rows[3].commit, UNCOMMITTED);
+        let second = &version.rows[1].commit;
+        assert_eq!(version.commits[second].summary, "second");
+        assert_eq!(version.commits[second].author, "Blame Test");
+        // Line 2 was "two" before the second commit changed it.
+        blame.version_mut().nav.select(1, 4);
+        blame.step_back().unwrap();
+        let older = blame.version();
+        assert_eq!(older.rows.len(), 2);
+        assert_eq!(older.rows[1].text, "two");
+        assert_eq!(older.nav.state.selected(), Some(1));
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(1_700_000_000), "2023-11-14");
+    }
+}

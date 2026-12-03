@@ -35,6 +35,8 @@ pub struct Form {
     pub skip_hooks: bool,
     saved: Option<String>,
     prefix: String,
+    /// `git.skipHookPrefix`: a message starting with it skips the hooks.
+    skip_hook_prefix: String,
     wrap_width: usize,
     /// The commit being reworded. Historical edits never read or write the
     /// pending new-commit draft.
@@ -63,6 +65,7 @@ impl Form {
             skip_hooks,
             saved,
             prefix,
+            skip_hook_prefix: config.skip_hook_prefix.clone(),
             wrap_width: wrap_width(config),
             reword: None,
         })
@@ -82,6 +85,7 @@ impl Form {
             skip_hooks: false,
             saved: None,
             prefix: String::new(),
+            skip_hook_prefix: config.skip_hook_prefix.clone(),
             wrap_width,
             reword: Some(target.into()),
         })
@@ -347,12 +351,14 @@ impl Form {
         let message = self.final_message();
         command.arg("commit");
         if !message.is_empty() {
-            command.arg("--message").arg(message);
+            command.arg("--message").arg(&message);
         }
         if editor {
             command.arg("--edit");
         }
-        if self.skip_hooks {
+        if self.skip_hooks
+            || !self.skip_hook_prefix.is_empty() && message.starts_with(&self.skip_hook_prefix)
+        {
             command.arg("--no-verify");
         }
         command

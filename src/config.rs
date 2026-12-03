@@ -95,6 +95,41 @@ pub struct Config {
     pub diff_options: crate::git::DiffOptions,
     pub auto_stage_conflicts: bool,
     pub custom_commands: Vec<CustomCommand>,
+    /// `gui.theme` and `gui.border`.
+    pub theme: crate::theme::Theme,
+    /// `gui.filterMode`: substring or fuzzy list filtering.
+    pub filter_mode: crate::theme::FilterMode,
+    /// `gui.sidePanelWidth` as a percentage of the screen width.
+    pub side_panel_width: Option<u16>,
+    /// `gui.expandFocusedSidePanel`: the focused window grows.
+    pub expand_focused_side_panel: bool,
+    /// `gui.screenMode`: normal, half, or full.
+    pub screen_mode: Option<String>,
+    /// `gui.scrollHeight`: rows `J`/`K` and the mouse wheel scroll.
+    pub scroll_height: usize,
+    /// `gui.statusPanelView`: the status window's main view shows the
+    /// repository dashboard (`false`) or the all-branches log (`true`).
+    pub status_all_branches_log: bool,
+    /// `git.allBranchesLogCmds`, cycled with `a` in the status window.
+    pub all_branches_log_cmds: Vec<String>,
+    /// `gui.skipDiscardChangeWarning`.
+    pub skip_discard_warning: bool,
+    /// `gui.skipStashWarning`.
+    pub skip_stash_warning: bool,
+    /// `gui.skipNoStagedFilesWarning`.
+    pub skip_no_staged_warning: bool,
+    /// `confirmOnQuit`.
+    pub confirm_on_quit: bool,
+    /// `quitOnTopLevelReturn`; unset keeps yaan's Esc-to-leave.
+    pub quit_on_top_level_return: Option<bool>,
+    /// `git.merging.args`, added to merges started from yaan.
+    pub merging_args: Vec<String>,
+    /// `git.pagers`: every configured pager, cycled with `|`.
+    pub pagers: Vec<String>,
+    /// `git.skipHookPrefix`: commits whose subject starts with it skip hooks.
+    pub skip_hook_prefix: String,
+    /// `gui.showBottomLine`: the key hints at the bottom.
+    pub show_bottom_line: bool,
     bindings: Vec<(bool, KeyEvent, Option<KeyEvent>)>,
     yaml: Option<Value>,
 }
@@ -148,6 +183,25 @@ impl Default for Config {
             diff_options: Default::default(),
             auto_stage_conflicts: true,
             custom_commands: Vec::new(),
+            theme: crate::theme::Theme::default(),
+            filter_mode: crate::theme::FilterMode::default(),
+            side_panel_width: None,
+            expand_focused_side_panel: true,
+            screen_mode: None,
+            scroll_height: 3,
+            status_all_branches_log: false,
+            all_branches_log_cmds: vec![
+                "git log --graph --all --color=always --abbrev-commit --decorate --date=relative --pretty=medium".into(),
+            ],
+            skip_discard_warning: false,
+            skip_stash_warning: false,
+            skip_no_staged_warning: false,
+            confirm_on_quit: false,
+            quit_on_top_level_return: None,
+            merging_args: Vec::new(),
+            pagers: Vec::new(),
+            skip_hook_prefix: "WIP".into(),
+            show_bottom_line: true,
             bindings: Vec::new(),
             yaml: None,
         }
@@ -642,12 +696,93 @@ impl Config {
             (Some(true), None) if self.fetch_interval == 0 => self.fetch_interval = 60,
             _ => {}
         }
-        if let Some(pager) = git["pagers"]
+        let pagers: Vec<String> = git["pagers"]
             .as_sequence()
-            .and_then(|pagers| pagers.iter().find_map(|pager| pager["pager"].as_str()))
+            .map(|pagers| {
+                pagers
+                    .iter()
+                    .filter_map(|pager| pager["pager"].as_str())
+                    .filter(|pager| !pager.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(pager) = pagers
+            .first()
+            .map(String::as_str)
             .or_else(|| git["paging"]["pager"].as_str())
         {
             self.pager = Some(pager.to_owned());
+        }
+        if !pagers.is_empty() {
+            self.pagers = pagers;
+        }
+        self.theme.apply_lazygit(gui);
+        if let Some(mode) = gui["filterMode"]
+            .as_str()
+            .and_then(crate::theme::FilterMode::from_lazygit)
+        {
+            self.filter_mode = mode;
+        }
+        if let Some(width) = gui["sidePanelWidth"].as_f64() {
+            self.side_panel_width = Some((width.clamp(0.1, 0.9) * 100.0).round() as u16);
+        }
+        if let Some(mode) = gui["screenMode"]
+            .as_str()
+            .filter(|mode| matches!(*mode, "normal" | "half" | "full"))
+        {
+            self.screen_mode = Some(mode.to_owned());
+        }
+        if let Some(height) = gui["scrollHeight"].as_u64() {
+            self.scroll_height = usize::try_from(height.clamp(1, 100)).unwrap_or(3);
+        }
+        if let Some(view) = gui["statusPanelView"].as_str() {
+            self.status_all_branches_log = view == "allBranchesLog";
+        }
+        for (setting, field) in [
+            (
+                &gui["expandFocusedSidePanel"],
+                &mut self.expand_focused_side_panel,
+            ),
+            (
+                &gui["skipDiscardChangeWarning"],
+                &mut self.skip_discard_warning,
+            ),
+            (&gui["skipStashWarning"], &mut self.skip_stash_warning),
+            (
+                &gui["skipNoStagedFilesWarning"],
+                &mut self.skip_no_staged_warning,
+            ),
+            (&source["confirmOnQuit"], &mut self.confirm_on_quit),
+            (&gui["showBottomLine"], &mut self.show_bottom_line),
+        ] {
+            if let Some(value) = setting.as_bool() {
+                *field = value;
+            }
+        }
+        if let Some(quit) = source["quitOnTopLevelReturn"].as_bool() {
+            self.quit_on_top_level_return = Some(quit);
+        }
+        let log_cmds: Vec<String> = git["allBranchesLogCmds"]
+            .as_sequence()
+            .map(|commands| {
+                commands
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !log_cmds.is_empty() {
+            self.all_branches_log_cmds = log_cmds;
+        } else if let Some(command) = git["allBranchesLogCmd"].as_str() {
+            self.all_branches_log_cmds = vec![command.to_owned()];
+        }
+        if let Some(args) = git["merging"]["args"].as_str() {
+            self.merging_args = shell_words::split(args).unwrap_or_default();
+        }
+        if let Some(prefix) = git["skipHookPrefix"].as_str() {
+            self.skip_hook_prefix = prefix.to_owned();
         }
         for (operation, native) in [
             ("quit", "q"),
@@ -665,9 +800,22 @@ impl Config {
             ("extrasMenu", "@"),
             ("executeShellCommand", ":"),
             ("filteringMenu", "ctrl-s"),
-            ("toggleWhitespaceInDiffView", "ctrl-w"),
+            ("toggleWhitespaceInDiffView", "alt-w"),
             ("increaseContextInDiffView", "}"),
             ("decreaseContextInDiffView", "{"),
+            ("prevPage", ","),
+            ("nextPage", "."),
+            ("gotoTop", "<"),
+            ("gotoBottom", ">"),
+            ("scrollUpMain-alt1", "K"),
+            ("scrollDownMain-alt1", "J"),
+            ("prevTab", "["),
+            ("nextTab", "]"),
+            ("prevBlock", "left"),
+            ("nextBlock", "right"),
+            ("prevBlock-alt", "h"),
+            ("nextBlock-alt", "l"),
+            ("cyclePagers", "|"),
         ] {
             if let Some(from) = source["keybinding"]["universal"][operation]
                 .as_str()

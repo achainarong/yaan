@@ -14,10 +14,47 @@ pub struct Row {
     untracked: bool,
 }
 
+/// LazyGit's `Ctrl+B` in the files window: show only some changes.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum FileFilter {
+    #[default]
+    All,
+    Staged,
+    Unstaged,
+    Tracked,
+    Untracked,
+    Conflicted,
+}
+
+impl FileFilter {
+    pub fn matches(self, change: &Change) -> bool {
+        match self {
+            Self::All => true,
+            Self::Staged => change.has_staged(),
+            Self::Unstaged => change.working != '.' || change.conflicted(),
+            Self::Tracked => !change.untracked(),
+            Self::Untracked => change.untracked(),
+            Self::Conflicted => change.conflicted(),
+        }
+    }
+
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Staged => Some("staged"),
+            Self::Unstaged => Some("unstaged"),
+            Self::Tracked => Some("tracked"),
+            Self::Untracked => Some("untracked"),
+            Self::Conflicted => Some("conflicted"),
+        }
+    }
+}
+
 pub struct Files {
     pub nav: Navigation,
     pub rows: Vec<Row>,
     pub tree: bool,
+    pub filter: FileFilter,
     collapsed: HashSet<PathBuf>,
     anchor: Option<usize>,
 }
@@ -64,6 +101,7 @@ impl Files {
             nav: Navigation::default(),
             rows: Vec::new(),
             tree,
+            filter: FileFilter::All,
             collapsed: HashSet::new(),
             anchor: None,
         }
@@ -95,9 +133,12 @@ impl Files {
                 self.collapsed.remove(dir);
             }
         }
-        if self.tree && !changes.is_empty() {
+        if self.tree && changes.iter().any(|change| self.filter.matches(change)) {
             let mut root = Directory::default();
             for (index, change) in changes.iter().enumerate() {
+                if !self.filter.matches(change) {
+                    continue;
+                }
                 let mut parts = change.path.iter();
                 let Some(name) = parts.next_back() else {
                     continue;
@@ -110,13 +151,19 @@ impl Files {
             }
             root.flatten(Path::new(""), 0, changes, &self.collapsed, &mut self.rows);
         } else {
-            self.rows
-                .extend(changes.iter().enumerate().map(|(index, change)| Row {
-                    path: change.path.clone(),
-                    change: Some(index),
-                    depth: 0,
-                    untracked: change.untracked(),
-                }));
+            let filter = self.filter;
+            self.rows.extend(
+                changes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, change)| filter.matches(change))
+                    .map(|(index, change)| Row {
+                        path: change.path.clone(),
+                        change: Some(index),
+                        depth: 0,
+                        untracked: change.untracked(),
+                    }),
+            );
             if self.anchor.is_some() {
                 // Porcelain status groups tracked and untracked entries separately.
                 // Keep the displayed range in order as entries move between groups.
@@ -198,11 +245,12 @@ impl Files {
             .enumerate()
             .filter(|(index, change)| {
                 files.contains(index)
-                    || change
-                        .path
-                        .ancestors()
-                        .skip(1)
-                        .any(|dir| dirs.contains(dir))
+                    || self.filter.matches(change)
+                        && change
+                            .path
+                            .ancestors()
+                            .skip(1)
+                            .any(|dir| dirs.contains(dir))
             })
             .map(|(_, change)| change)
             .collect()

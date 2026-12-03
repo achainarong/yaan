@@ -48,6 +48,8 @@ pub fn interactive_onto(path: &Path, base: &str, onto: Option<&str>) -> io::Resu
     command.env_remove("YAAN_REBASE_NONINTERACTIVE");
     command.env_remove("YAAN_REBASE_EXEC_AFTER");
     command.env_remove("YAAN_REBASE_EXEC");
+    command.env_remove("YAAN_REBASE_SQUASH");
+    command.env_remove("YAAN_REBASE_MOVE");
     track_stack(&mut command)?;
     Ok(command)
 }
@@ -176,6 +178,16 @@ fn old_commit(path: &Path, target: &str) -> io::Result<(String, String)> {
     Ok((target, base.to_owned()))
 }
 
+/// The first parent of `commit` when it is a merge.
+fn merge_parent(path: &Path, commit: &str) -> io::Result<Option<String>> {
+    let parents = git::text(
+        path,
+        ["rev-list", "--parents", "--max-count=1", commit, "--"],
+    )?;
+    let parents: Vec<_> = parents.split_whitespace().skip(1).collect();
+    Ok((parents.len() > 1).then(|| parents[0].to_owned()))
+}
+
 fn require_idle(path: &Path) -> io::Result<()> {
     if git::operation(path).is_some() {
         return Err(io::Error::other(
@@ -196,8 +208,206 @@ fn history_rebase(path: &Path, base: &str) -> io::Result<Command> {
         .env_remove("YAAN_REBASE_EDIT")
         .env_remove("YAAN_REBASE_EDITOR")
         .env_remove("YAAN_REBASE_EXEC_AFTER")
-        .env_remove("YAAN_REBASE_EXEC");
+        .env_remove("YAAN_REBASE_EXEC")
+        .env_remove("YAAN_REBASE_SQUASH")
+        .env_remove("YAAN_REBASE_MOVE");
     track_stack(&mut command)?;
+    Ok(command)
+}
+
+/// The current branch's first-parent history, newest first, as
+/// `(commit, first parent)`; the root commit's parent is `--root`.
+fn first_parent_history(path: &Path) -> io::Result<Vec<(String, String, bool)>> {
+    let history = git::text(path, ["rev-list", "--first-parent", "--parents", "HEAD"])?;
+    Ok(history
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let id = fields.next()?.to_owned();
+            let parent = fields.next().unwrap_or("--root").to_owned();
+            Some((id, parent, fields.next().is_some()))
+        })
+        .collect())
+}
+
+/// Positions of `commits` in the first-parent history, which must form one
+/// unbroken run of ordinary (non-merge) commits.
+fn contiguous_run(
+    history: &[(String, String, bool)],
+    commits: &[String],
+) -> io::Result<std::ops::RangeInclusive<usize>> {
+    if commits.is_empty() {
+        return Err(io::Error::other("Select at least one commit"));
+    }
+    let mut positions = Vec::new();
+    for commit in commits {
+        let position = history
+            .iter()
+            .position(|(id, _, _)| id == commit)
+            .ok_or_else(|| {
+                io::Error::other("Select commits on the current branch's first-parent history")
+            })?;
+        positions.push(position);
+    }
+    positions.sort_unstable();
+    let (first, last) = (positions[0], positions[positions.len() - 1]);
+    if last - first + 1 != positions.len() {
+        return Err(io::Error::other("Select one unbroken range of commits"));
+    }
+    Ok(first..=last)
+}
+
+/// Refuse history edits whose rebase would have to recreate merges.
+fn require_linear(path: &Path, base: &str) -> io::Result<()> {
+    let range = if base == "--root" {
+        "HEAD".to_owned()
+    } else {
+        format!("{base}..HEAD")
+    };
+    let merges = git::text(path, ["rev-list", "--merges", "--count", &range, "--"])?;
+    if merges != "0" {
+        return Err(io::Error::other(
+            "This range contains merge commits; use interactive rebase instead",
+        ));
+    }
+    Ok(())
+}
+
+/// LazyGit's `s` and `f`: squash (keeping both messages) or fix up
+/// (keeping the older message) the selected commits into the commit just
+/// below them.
+pub fn squash(path: &Path, commits: &[String], fixup: bool) -> io::Result<Command> {
+    require_idle(path)?;
+    branch(path)?;
+    let commits = commits
+        .iter()
+        .map(|commit| commit_id(path, commit))
+        .collect::<io::Result<Vec<_>>>()?;
+    let history = first_parent_history(path)?;
+    let run = contiguous_run(&history, &commits)?;
+    let (_, base, _) = history
+        .get(run.end() + 1)
+        .ok_or_else(|| io::Error::other("There is no commit below the selection to squash into"))?;
+    if history[*run.start()..=*run.end() + 1]
+        .iter()
+        .any(|(_, _, merge)| *merge)
+    {
+        return Err(io::Error::other("Merge commits cannot be squashed"));
+    }
+    require_linear(path, base)?;
+    let mut command = history_rebase(path, base)?;
+    command
+        .args(["--no-autosquash", "--autostash"])
+        .env(
+            "YAAN_REBASE_SQUASH",
+            format!(
+                "{} {}",
+                if fixup { "fixup" } else { "squash" },
+                commits.join(" ")
+            ),
+        )
+        // Squash keeps the combined message as Git writes it.
+        .env("GIT_EDITOR", "true");
+    Ok(command)
+}
+
+/// LazyGit's Ctrl+J and Ctrl+K: move the selected commits one step down
+/// (older) or up (newer) in the branch.
+pub fn move_commits(path: &Path, commits: &[String], down: bool) -> io::Result<Command> {
+    require_idle(path)?;
+    branch(path)?;
+    let commits = commits
+        .iter()
+        .map(|commit| commit_id(path, commit))
+        .collect::<io::Result<Vec<_>>>()?;
+    let history = first_parent_history(path)?;
+    let run = contiguous_run(&history, &commits)?;
+    let (other, oldest) = if down {
+        let other = run.end() + 1;
+        if other >= history.len() {
+            return Err(io::Error::other(
+                "The selection is already the oldest commit",
+            ));
+        }
+        (other, other)
+    } else {
+        let other = run
+            .start()
+            .checked_sub(1)
+            .ok_or_else(|| io::Error::other("The selection is already the newest commit"))?;
+        (other, *run.end())
+    };
+    if history[*run.start().min(&other)..=oldest]
+        .iter()
+        .any(|(_, _, merge)| *merge)
+    {
+        return Err(io::Error::other("Merge commits cannot be moved"));
+    }
+    let base = &history[oldest].1;
+    require_linear(path, base)?;
+    let mut command = history_rebase(path, base)?;
+    command
+        .args(["--no-autosquash", "--autostash"])
+        .env(
+            "YAAN_REBASE_MOVE",
+            format!(
+                "{} {} {}",
+                if down { "down" } else { "up" },
+                history[other].0,
+                commits.join(" ")
+            ),
+        )
+        .env("GIT_EDITOR", "true");
+    Ok(command)
+}
+
+/// LazyGit's `S`: squash every `fixup!` commit above the selected commit
+/// into its target (autosquash).
+pub fn apply_fixups(path: &Path, target: &str) -> io::Result<Command> {
+    require_idle(path)?;
+    branch(path)?;
+    let target = commit_id(path, target)?;
+    git::output(path, ["merge-base", "--is-ancestor", &target, "HEAD"])
+        .map_err(|_| io::Error::other("The selected commit is not an ancestor of HEAD"))?;
+    let parents = git::text(
+        path,
+        ["rev-list", "--parents", "--max-count=1", &target, "--"],
+    )?;
+    let base = parents
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("--root")
+        .to_owned();
+    let mut command = history_rebase(path, &base)?;
+    command
+        .args(["--autosquash", "--autostash"])
+        .env("YAAN_REBASE_NONINTERACTIVE", "1")
+        .env("GIT_EDITOR", "true");
+    Ok(command)
+}
+
+/// LazyGit's `e`: start a rebase that stops at the selected commit so it
+/// can be changed, then continued from the menu.
+pub fn edit_commit(path: &Path, target: &str) -> io::Result<Command> {
+    require_idle(path)?;
+    let target = commit_id(path, target)?;
+    let history = first_parent_history(path)?;
+    let (_, base, merge) = history
+        .iter()
+        .find(|(id, _, _)| *id == target)
+        .ok_or_else(|| {
+            io::Error::other("Select a commit on the current branch's first-parent history")
+        })?;
+    if *merge {
+        return Err(io::Error::other(
+            "Use interactive rebase to edit a merge commit",
+        ));
+    }
+    let mut command = history_rebase(path, base)?;
+    command
+        .args(["--no-autosquash", "--autostash"])
+        .env("YAAN_REBASE_EDIT", &target)
+        .env("GIT_EDITOR", "true");
     Ok(command)
 }
 
@@ -239,6 +449,30 @@ pub fn reword(path: &Path, target: &str, message: &str, editor: bool) -> io::Res
         ]);
         if editor {
             command.arg("--edit");
+        }
+        return Ok(command);
+    }
+    if let Some(first_parent) = merge_parent(path, &target)? {
+        // A merge is recreated from its original (so its conflict
+        // resolutions survive) and then amended with the new message.
+        branch(path)?;
+        git::output(path, ["merge-base", "--is-ancestor", &target, "HEAD"])
+            .map_err(|_| io::Error::other("The selected commit is not an ancestor of HEAD"))?;
+        let mut command = history_rebase(path, &first_parent)?;
+        command
+            .args(["--no-autosquash", "--autostash"])
+            .env("YAAN_REBASE_EXEC_AFTER", &target)
+            .env(
+                "YAAN_REBASE_EXEC",
+                "git commit --amend --only --allow-empty --no-verify",
+            )
+            .env("GIT_EDITOR", helper("--internal-git-message")?)
+            .env("YAAN_REBASE_MESSAGE", message);
+        if editor {
+            command.env(
+                "YAAN_REBASE_EDITOR",
+                git::text(path, ["var", "GIT_EDITOR"])?,
+            );
         }
         return Ok(command);
     }
@@ -313,12 +547,8 @@ pub fn amend_author(path: &Path, commits: &[String], change: &AuthorChange) -> i
     for line in history.lines() {
         let mut fields = line.split_whitespace();
         if fields.next().is_some_and(|id| remaining.remove(id)) {
+            // A merge is kept as it is and amended after it is recreated.
             base = fields.next().unwrap_or("--root");
-            if fields.next().is_some() {
-                return Err(io::Error::other(
-                    "Use interactive rebase to edit a merge commit",
-                ));
-            }
             if remaining.is_empty() {
                 break;
             }
@@ -342,11 +572,7 @@ pub fn amend_author(path: &Path, commits: &[String], change: &AuthorChange) -> i
 
 pub fn drop_commits(path: &Path, commits: &[String]) -> io::Result<Command> {
     branch(path)?;
-    if git::operation(path).is_some() || !git::status(path, true)?.changes.is_empty() {
-        return Err(io::Error::other(
-            "Finish Git operations and clean the index and worktree before dropping commits",
-        ));
-    }
+    require_idle(path)?;
     if commits.is_empty() {
         return Err(io::Error::other("Select at least one commit to drop"));
     }
@@ -374,7 +600,7 @@ pub fn drop_commits(path: &Path, commits: &[String]) -> io::Result<Command> {
     }
     let mut command = interactive(path, base)?;
     command
-        .arg("--no-autosquash")
+        .args(["--no-autosquash", "--autostash"])
         .env("YAAN_REBASE_DROP", commits.join(" "))
         .env("GIT_EDITOR", "true");
     Ok(command)
@@ -385,6 +611,69 @@ pub fn remove_or_split_patch(
     revision: &str,
     patch: &[u8],
     subject: Option<&str>,
+) -> io::Result<()> {
+    edit_commit_with(path, revision, |path| {
+        crate::patch::apply_bytes(path, patch, true, true)?;
+        git::output(path, ["commit", "--amend", "--no-edit", "--allow-empty"])?;
+        if let Some(subject) = subject {
+            crate::patch::apply_bytes(path, patch, true, false)?;
+            git::commit(path, subject)?;
+        }
+        Ok(())
+    })
+}
+
+/// LazyGit's "Move patch out into index": take the patch out of its commit
+/// and leave it staged.
+pub fn move_patch_to_index(path: &Path, revision: &str, patch: &[u8]) -> io::Result<()> {
+    remove_or_split_patch(path, revision, patch, None)?;
+    crate::patch::apply_bytes(path, patch, true, false).map_err(|error| {
+        io::Error::other(format!(
+            "The patch was removed from its commit but could not be staged: {error}"
+        ))
+    })
+}
+
+/// LazyGit's "Move patch to selected commit": take the patch out of `from`
+/// and add it to `to`, older or newer, on a linear branch.
+pub fn move_patch(path: &Path, from: &str, to: &str, patch: &[u8]) -> io::Result<()> {
+    let (from, _) = old_commit(path, from)?;
+    let (to, _) = old_commit(path, to)?;
+    if from == to {
+        return Err(io::Error::other(
+            "Choose a different commit to move the patch to",
+        ));
+    }
+    // Removing the patch rewrites the commits above `from`; find `to` again
+    // by its distance from HEAD.
+    let distance = git::text(
+        path,
+        [
+            "rev-list",
+            "--count",
+            "--first-parent",
+            &format!("{to}..HEAD"),
+            "--",
+        ],
+    )?;
+    let distance: usize = distance
+        .trim()
+        .parse()
+        .map_err(|_| io::Error::other("Could not count commits above the target"))?;
+    remove_or_split_patch(path, &from, patch, None)?;
+    let to = commit_id(path, &format!("HEAD~{distance}"))?;
+    edit_commit_with(path, &to, |path| {
+        crate::patch::apply_bytes(path, patch, true, false)?;
+        git::output(path, ["commit", "--amend", "--no-edit", "--allow-empty"])?;
+        Ok(())
+    })
+}
+
+/// Stop a rebase at `revision`, run `change` there, and continue.
+fn edit_commit_with(
+    path: &Path,
+    revision: &str,
+    change: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let (revision, base) = old_commit(path, revision)?;
     if !git::status(path, true)?.changes.is_empty() || git::operation(path).is_some() {
@@ -415,12 +704,7 @@ pub fn remove_or_split_patch(
                 "Rebase did not stop at the selected commit",
             ));
         }
-        crate::patch::apply_bytes(path, patch, true, true)?;
-        git::output(path, ["commit", "--amend", "--no-edit", "--allow-empty"])?;
-        if let Some(subject) = subject {
-            crate::patch::apply_bytes(path, patch, true, false)?;
-            git::commit(path, subject)?;
-        }
+        change(path)?;
         let output = git::command(path)
             .args(["rebase", "--continue"])
             .env("GIT_EDITOR", "true")
@@ -476,6 +760,15 @@ pub fn edit_todo(path: PathBuf) -> io::Result<()> {
         .or_else(|_| env::var("YAAN_REBASE_EDIT").map(|target| (target, "edit")));
     if let Ok(targets) = env::var("YAAN_REBASE_DROP") {
         change_todos(&mut lines, targets.split_whitespace(), "drop")?;
+    } else if let Ok(spec) = env::var("YAAN_REBASE_SQUASH") {
+        let mut words = spec.split_whitespace();
+        let action = words
+            .next()
+            .filter(|action| matches!(*action, "squash" | "fixup"))
+            .ok_or_else(|| io::Error::other("Invalid squash request"))?;
+        change_todos(&mut lines, words, action)?;
+    } else if let Ok(spec) = env::var("YAAN_REBASE_MOVE") {
+        move_todos(&mut lines, &spec)?;
     } else if let Ok(targets) = env::var("YAAN_REBASE_EXEC_AFTER") {
         let command = env::var("YAAN_REBASE_EXEC")
             .map_err(|_| io::Error::other("No rebase command supplied"))?;
@@ -607,9 +900,7 @@ fn exec_after<'a>(
     let mut remaining: HashSet<_> = targets.into_iter().collect();
     let mut index = 0;
     while index < lines.len() {
-        let mut fields = lines[index].split_whitespace();
-        if matches!(fields.next(), Some("pick" | "p"))
-            && let Some(id) = fields.next()
+        if let Some(id) = todo_id(&lines[index])
             && id.len() >= 4
             && let Some(target) = remaining.iter().copied().find(|hash| hash.starts_with(id))
         {
@@ -623,6 +914,53 @@ fn exec_after<'a>(
         return Err(io::Error::other(
             "Selected commits were not found in the rebase plan",
         ));
+    }
+    Ok(())
+}
+
+/// The commit a `pick` or `merge -C`/`-c` todo line names.
+fn todo_id(line: &str) -> Option<&str> {
+    let mut fields = line.split_whitespace();
+    match fields.next() {
+        Some("pick" | "p") => fields.next(),
+        Some("merge" | "m") if matches!(fields.next(), Some("-C" | "-c")) => fields.next(),
+        _ => None,
+    }
+}
+
+/// `down <other> <ids>` moves the commit `other` (just older than the
+/// selection) to after it; `up <other> <ids>` moves `other` (just newer)
+/// before it. The todo lists oldest first.
+fn move_todos(lines: &mut Vec<String>, spec: &str) -> io::Result<()> {
+    let mut words = spec.split_whitespace();
+    let direction = words.next();
+    let other = words
+        .next()
+        .ok_or_else(|| io::Error::other("Invalid move request"))?;
+    let ids: Vec<_> = words.collect();
+    let find = |lines: &[String], target: &str| {
+        lines.iter().position(|line| {
+            todo_id(line).is_some_and(|id| id.len() >= 4 && target.starts_with(id))
+        })
+    };
+    let missing = || io::Error::other("Selected commits were not found in the rebase plan");
+    let positions = ids
+        .iter()
+        .map(|id| find(lines, id))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(missing)?;
+    let (start, end) = (
+        *positions.iter().min().ok_or_else(missing)?,
+        *positions.iter().max().ok_or_else(missing)?,
+    );
+    let from = find(lines, other).ok_or_else(missing)?;
+    let line = lines.remove(from);
+    match direction {
+        // `other` sits before the block; put it after the block's end.
+        Some("down") if from < start => lines.insert(end, line),
+        // `other` sits after the block; put it before the block's start.
+        Some("up") if from > end => lines.insert(start, line),
+        _ => return Err(io::Error::other("Invalid move request")),
     }
     Ok(())
 }
@@ -673,6 +1011,7 @@ fn run_editor(terminal: &mut ratatui::DefaultTerminal, lines: &mut Vec<String>) 
         terminal.draw(|frame| {
             let [body, footer] = Layout::vertical([Constraint::Fill(1), Constraint::Length(2)]).areas(frame.area());
             let items = lines.iter().map(|line| ListItem::new(Line::raw(git::label(line))));
+            nav.set_page(body.height);
             frame.render_stateful_widget(
                 List::new(items).block(Block::bordered().title("Interactive rebase · Git todo"))
                     .highlight_symbol("› ").highlight_style(Style::new().add_modifier(Modifier::REVERSED)),

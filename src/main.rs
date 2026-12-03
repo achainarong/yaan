@@ -1,5 +1,6 @@
 mod actions;
 mod background;
+mod blame;
 mod command_log;
 mod commit_form;
 mod config;
@@ -15,6 +16,8 @@ mod patch;
 mod profiling;
 mod rebase;
 mod repository;
+mod state;
+mod theme;
 mod undo;
 
 use std::{
@@ -135,8 +138,8 @@ struct Args {
     panel: Option<git_ui::View>,
 
     /// Initial width of the repository detail pane
-    #[arg(long, value_enum, default_value_t)]
-    screen_mode: repository::ScreenMode,
+    #[arg(long, value_enum)]
+    screen_mode: Option<repository::ScreenMode>,
 
     /// Filter repository history, reflog, and stash to this path
     #[arg(short = 'f', long, value_name = "PATH")]
@@ -392,6 +395,9 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             None,
         ),
     };
+    if let Some(repository) = &mut repository {
+        repository.standalone = true;
+    }
     let mut terminal = match ratatui::try_init() {
         Ok(terminal) => terminal,
         Err(error) => {
@@ -457,11 +463,20 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             })?;
 
             let busy = dashboard.as_ref().is_some_and(dashboard::Dashboard::busy);
+            let scanning = repository.is_none()
+                && dashboard
+                    .as_ref()
+                    .is_some_and(dashboard::Dashboard::scanning);
             let logging = repository
                 .as_ref()
                 .is_some_and(repository::Repository::running_command);
             let interval = [
-                busy.then_some(Duration::from_millis(100)),
+                (busy || scanning).then_some(Duration::from_millis(100)),
+                (repository.is_none()
+                    && dashboard
+                        .as_ref()
+                        .is_some_and(dashboard::Dashboard::preview_pending))
+                .then_some(Duration::from_millis(20)),
                 logging.then_some(Duration::from_millis(40)),
                 repository
                     .as_ref()
@@ -568,9 +583,10 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             if let Some(current) = &mut repository {
                 let previous_root = current.root().to_owned();
                 if current.handle(key) {
+                    let root = current.root().to_owned();
                     repository = None;
                     if let Some(dashboard) = &mut dashboard {
-                        dashboard.refresh();
+                        dashboard.return_from(&root);
                     } else {
                         break;
                     }
@@ -707,6 +723,8 @@ struct Navigation {
     pending_g: bool,
     /// A Vim count typed before a motion, such as the 12 in `12j`.
     count: Option<usize>,
+    /// Rows the list showed when last drawn, for paging with `,` and `.`.
+    page: usize,
 }
 
 impl Navigation {
@@ -715,8 +733,15 @@ impl Navigation {
             .select(len.checked_sub(1).map(|last| index.min(last)));
     }
 
+    /// Record the list's visible height (inside its borders) when drawn.
+    fn set_page(&mut self, area_height: u16) {
+        self.page = usize::from(area_height.saturating_sub(2)).max(1);
+    }
+
     /// Handle Vim motions with an optional count: `12j`, `5k`, `20G`,
-    /// `20gg`, `gg`, and `G`. Returns whether the key was used.
+    /// `20gg`, `gg`, and `G`, plus LazyGit's paging keys: `,` and `.` move a
+    /// page up or down, `<` and `>` (or Home and End) go to the top or
+    /// bottom. Returns whether the key was used.
     fn handle(&mut self, key: KeyEvent, len: usize) -> bool {
         let pending_g = std::mem::take(&mut self.pending_g);
         if key
@@ -743,11 +768,15 @@ impl Navigation {
         let current = self.state.selected().unwrap_or_default();
         // With a count, G and gg go to that line (counting from 1).
         let line = count.map(|line| line.saturating_sub(1));
+        let page = if self.page == 0 { 10 } else { self.page };
         let next = match key.code {
             KeyCode::Up | KeyCode::Char('k') => current.saturating_sub(steps),
             KeyCode::Down | KeyCode::Char('j') => current.saturating_add(steps),
-            KeyCode::Home => 0,
-            KeyCode::End | KeyCode::Char('G') => line.unwrap_or(len.saturating_sub(1)),
+            KeyCode::Char(',') => current.saturating_sub(page.saturating_mul(steps)),
+            KeyCode::Char('.') => current.saturating_add(page.saturating_mul(steps)),
+            KeyCode::Home | KeyCode::Char('<') => 0,
+            KeyCode::End | KeyCode::Char('>') => len.saturating_sub(1),
+            KeyCode::Char('G') => line.unwrap_or(len.saturating_sub(1)),
             KeyCode::Char('g') if pending_g => line.unwrap_or(0),
             KeyCode::Char('g') => {
                 self.pending_g = true;
@@ -796,5 +825,66 @@ mod tests {
             };
             assert_eq!(error.kind(), kind);
         }
+    }
+}
+
+/// What a mouse event did to a list drawn with a border in `area`.
+#[derive(PartialEq, Eq, Debug)]
+enum ListMouse {
+    /// Not a click or wheel, or the list is empty.
+    Ignored,
+    /// The wheel or a click moved the selection.
+    Moved,
+    /// A click on the row that was already selected: choose it.
+    Chosen,
+    /// A click outside the list's box.
+    Outside,
+}
+
+/// Mouse handling shared by menus and popups: the wheel moves the
+/// selection three rows, a click selects a row, and clicking the selected
+/// row again chooses it.
+fn list_mouse(
+    nav: &mut Navigation,
+    area: ratatui::layout::Rect,
+    len: usize,
+    event: event::MouseEvent,
+) -> ListMouse {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let inside = area.contains(ratatui::layout::Position {
+        x: event.column,
+        y: event.row,
+    });
+    match event.kind {
+        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if inside => {
+            let current = nav.state.selected().unwrap_or_default();
+            let next = if event.kind == MouseEventKind::ScrollDown {
+                current.saturating_add(3)
+            } else {
+                current.saturating_sub(3)
+            };
+            nav.select(next, len);
+            ListMouse::Moved
+        }
+        MouseEventKind::Down(MouseButton::Left) if !inside => ListMouse::Outside,
+        MouseEventKind::Down(MouseButton::Left) => {
+            let Some(row) = event.row.checked_sub(area.y + 1) else {
+                return ListMouse::Ignored;
+            };
+            if row >= area.height.saturating_sub(2) {
+                return ListMouse::Ignored;
+            }
+            let index = nav.state.offset() + usize::from(row);
+            if index >= len {
+                return ListMouse::Ignored;
+            }
+            if nav.state.selected() == Some(index) {
+                ListMouse::Chosen
+            } else {
+                nav.select(index, len);
+                ListMouse::Moved
+            }
+        }
+        _ => ListMouse::Ignored,
     }
 }

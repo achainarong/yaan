@@ -38,8 +38,25 @@ the filter. Page Up/Down scrolls the selected repo preview.
 Press `l`, →, or Tab to move into the preview: it lists the repository's
 changed files as if it were open, with the selected file's diff below. `j`/`k`
 pick a file, `J`/`K` or Page Up/Down scroll the diff, `+` makes the preview
-fill the screen, and `h`, ←, or Esc go back to the list. Enter opens the
-repository. Clicking the preview focuses it; the wheel scrolls it.
+fill the screen, and `h`, ←, or Tab go back to the list. The changes stay on
+the right while you move through the list, following the selected repository,
+until Esc closes them. Enter opens the repository. Clicking the preview
+focuses it; the wheel scrolls it.
+
+The workspace never waits for Git: previews load on a background thread
+(the last one read shows at once, then refreshes), and the periodic,
+focus, and return-from-repository rescans run in the background too.
+Leaving a repository with Esc shows the workspace immediately; that
+repository's row updates first, then the rest.
+
+Ctrl+W switches windows as in Vim, in the workspace and in a repository:
+`Ctrl+W l` focuses the main view on the right (a file's line staging in the
+files window), `Ctrl+W h` the list, `Ctrl+W j`/`k` the next or previous
+window, `Ctrl+W w` (or `Ctrl+W Ctrl+W`) and `Ctrl+W W` cycle through every
+list and main view, and `Ctrl+W p` returns to the other one. Tab and Shift+Tab do the same as
+`Ctrl+W w` and `Ctrl+W W`. In the
+workspace, `Ctrl+W c` closes the changes view. While typing a search, Ctrl+W
+still clears the query.
 
 | Key | Action |
 |---|---|
@@ -56,14 +73,22 @@ upstream without force, skips divergent branches, and reports each result.
 ## Repository
 
 The repository opens on a LazyGit-style overview. The left column stacks
-four windows: **[2] changed files**, **[3] branches**, **[4] recent
-commits**, and **[5] stash**. The focused window grows and the right pane
+five windows: **[1] status**, **[2] changed files**, **[3] branches**, **[4]
+recent commits**, and **[5] stash**. The focused window grows and the right pane
 previews its selection. `h`/`l` or ←/→ move between windows, Alt+1–5 jump to
 one, and `[`/`]` (or the window's Alt+number again) cycle its tabs: branches,
 remotes, and tags, or commits and the reflog. `j`/`k` move inside the focused
 window, Enter opens the selection's child list (a commit or stash's files, a
 branch's commits, a remote's branches), and Esc goes back to the overview.
 `+` shows the focused window full screen with all its actions.
+
+The status window shows the branch, its ahead/behind counts, and any
+operation in progress (with the rebase step, such as `rebase 2/5`). Focused,
+its right pane shows the repository summary; `a` cycles through the
+`git.allBranchesLogCmds` graphs, Enter lists recent repositories to switch
+to, and `e`/`o` edit or open the config file. yaan remembers the last
+window and tabs per repository, the file tree setting, shell history, and
+diff options in `$XDG_STATE_HOME/yaan/state.yml` (or `YAAN_STATE_FILE`).
 
 The branches window has a **Local** tab with your branches, one tab per
 remote (such as **origin**) with that remote's branches, then **Remotes** and
@@ -85,20 +110,33 @@ selection.
 
 Lists take Vim counts everywhere: `12j` and `12k` move twelve rows, and
 `12G` or `12gg` go to row 12. Plain digits are always counts, which is why
-window jumps use Alt.
+window jumps use Alt. As in LazyGit, `,`/`.` page up and down and `<`/`>`
+(or Home/End) jump to the top and bottom. Popups and menus take the mouse
+too: the wheel moves, a click selects, a click on the selected row chooses
+it, and a click outside closes the popup.
 
 In the files window, use `j`/`k` or ↑/↓ to select a changed file, `gg`/`G`
-to jump, and Tab to switch between unstaged and staged patches. `/` searches
+to jump; Enter opens line staging, where Tab switches between unstaged and
+staged patches. `/` searches
 the diff on the right: type a keyword and press Enter to jump to the first
 match (matches are highlighted), `n`/`N` go to the next or previous match and
 wrap around, and Esc clears the search. `d` discards the selected file, every
 file under a selected directory, or a `v` range: choose **Discard all changes**
 (unstages, restores tracked files from HEAD, deletes new and untracked files)
-or **Discard unstaged changes** (keeps what is staged), then confirm.
+or **Discard unstaged changes** (keeps what is staged), then confirm. `D`
+offers LazyGit's reset options: nuke the working tree, discard unstaged
+changes or untracked files, or a mixed or hard reset. `a` stages every file,
+or unstages everything when it is all staged. Ctrl+B shows only staged,
+unstaged, tracked, untracked, or conflicted files; Esc clears the filter.
+`c` with nothing staged asks to stage everything first
+(`gui.skipNoStagedFilesWarning: true` skips the question). `B` opens blame.
 
 In the branches, commits, and stash windows (and their full-screen panels),
-Tab moves focus into the right pane: `j`/`k` and `J`/`K` scroll, `/` searches
-with `n`/`N`, and Esc or Tab returns to the list. The actions menu, its
+Tab moves focus into the right pane: `j`/`k` and `J`/`K` scroll (with Vim
+counts: `12j`, `5J`, `40G`), `/` searches
+with `n`/`N`, and Esc returns to the list. Tab works like `Ctrl+W w`: list,
+then its right pane, then the next window's list (the files window's right
+pane is skipped); Shift+Tab goes backward like `Ctrl+W W`. The actions menu, its
 prompts, and confirmations open as centered popups over the current view;
 `y` or Enter confirms. `s` and `u`
 stage and unstage the file; `c` commits the staged changes. `e` opens the
@@ -122,24 +160,34 @@ use an SSH agent or a credential helper.
 - **Patch staging:** Press Enter (or `p`) on a changed file to move into its
   diff. Move with `j`/`k`, use `v`
   to select a range, then press Space to apply it or `a` to apply the whole hunk.
-  Tab switches between staging and unstaging.
+  ←/→ (or `h`/`l`) jump to the previous or next hunk.
+  Tab switches between staging and unstaging. `/` searches the patch: Enter
+  moves to the first matching line, `n`/`N` (with counts) to the next or
+  previous one, and Esc clears the search.
 - **Merge conflicts:** Press Enter on a conflicted file. Use `j`/`k` to move
   by hunk, `o`/`t`/`b` to choose current, incoming, or both, and `u` to clear
   a choice. Enter saves once every hunk has a choice; Esc discards the choices.
   The resolved file is staged by default. Set `autoStageResolvedConflicts:
   false` under `git:` in imported YAML to leave staging for later.
   Once the last conflict is staged, confirm or dismiss the prompt to continue
-  the Git operation.
+  the Git operation. Changed your mind? `d` in the files window offers
+  **Undo the last saved conflict resolution**, which puts the conflict
+  markers and the unmerged index entries back (refused if the file changed
+  since).
 - **Colors:** Changed files use LazyGit's colors: a green index column for staged
   changes, a red worktree column for unstaged ones, and a green name only
   when everything is staged. Directories in the tree turn yellow when mixed.
 - **Panels:** `b` branches, `t` tags, `z` stash, `w` worktrees, `r` remotes,
-  `S` submodules, and `L` reflog open full screen directly. `/` filters a
-  panel, `D` marks a revision for comparison, and Enter opens a commit or
+  `S` submodules, and `L` reflog open full screen directly. In commit lists
+  (commits, reflog, a branch's commits), `/` searches as in LazyGit: matches
+  by hash, subject, or ref are highlighted and selected as you type, Enter
+  keeps the search, `n`/`N` (with counts) move between matches, and Esc clears
+  it. In other panels `/` filters the list; Enter keeps the filter so keys
+  work again, and Esc clears it. `D` marks a revision for comparison, and Enter opens a commit or
   stash's file list, including any files saved with `git stash
   --include-untracked`. The commit list loads more history when you reach its
-  end. In a full-screen panel, `+`/`_` resize the detail pane. In diff previews, Ctrl+W toggles whitespace
-  changes and `{`/`}` decrease or increase context.
+  end. In a full-screen panel, `+`/`_` resize the detail pane. In diff previews, Alt+W toggles whitespace
+  changes (LazyGit uses Ctrl+W, which yaan keeps for Vim window commands) and `{`/`}` decrease or increase context.
 - **Actions:** Press `m`, then `/` to find Git actions for the current
   selection. That includes branch switching, merge, stash, fetch/pull/push,
   worktrees, bisect, conflict resolution, commit editing, reset, and undo/redo.
@@ -156,7 +204,8 @@ use an SSH agent or a credential helper.
   `J`/`K` to reorder, and `p`/`r`/`e`/`s`/`f`/`d` to edit the plan. Use `B`
   in commits to mark a base for `R` in branches. In a commit's file list,
   `p` opens historical patch actions for applying, reversing, removing, or
-  splitting a selection into a separate commit. History rewrites ask for
+  splitting a selection into a separate commit, moving it out into the index,
+  or moving it to another commit (older or newer). History rewrites ask for
   confirmation. A cyan diamond marks another local branch tip in the history.
   With `git config rebase.updateRefs true` (Git 2.38+), interactive edits,
   rewording, and historical patch rewrites can move lower branches with the
@@ -171,6 +220,21 @@ use an SSH agent or a credential helper.
   HEAD reflog within the session, including branch switches. Undoing a commit
   leaves its changes staged. Undoing a rewrite moves only the checked-out
   branch and refuses to overwrite conflicting local edits.
+- **Commit keys:** In the commits window, `s` squashes and `f` fixes up the
+  selected commit or `v` range into the commit below; Ctrl+J/Ctrl+K move them
+  down or up; `S` applies the fixup commits above the selection
+  (autosquash); `r` rewords in the form and `R` in Git's editor; `d` drops;
+  `e` stops a rebase at the commit; `F` creates a fixup commit; `A` amends an
+  older commit with the staged changes; `a` changes the author; `t` reverts;
+  `T` tags. Ranges must be linear. Merge commits can be reworded anywhere in
+  the history, keeping their resolution. During a rebase the commits window
+  lists the pending steps on top with the next one marked. The actions menu
+  also has **Hard reset to commit, keeping local changes (autostash)**.
+  History-rewriting actions are disabled while history is filtered.
+- **Blame:** `B` on a changed file (or on a file in a commit's file list)
+  shows who last changed each line, with the selected line's commit on the
+  right. Enter blames the version before that commit, Esc steps forward again
+  and then closes, and `/` searches.
 
 Press `c` to compose a commit from staged changes. Tab switches between the
 subject and multiline description, Ctrl+S commits, and Ctrl+E hands off to
@@ -244,6 +308,21 @@ panel is focused. `SelectedCommit` follows the active history (including its
 child views) and otherwise uses the local commit selection.
 The log also records output and exit status from staging, unstaging, committing,
 switching branches, and Git actions that run inside the repository view.
+
+Imported LazyGit YAML also sets the look and feel: `gui.theme` colors
+(active, inactive, and searching borders, selected lines, options text,
+cherry-picked and marked-base commits, unstaged changes, default text),
+`gui.border` (rounded, single, double, bold, or hidden), `gui.filterMode`
+(`substring` or `fuzzy`, which ranks the best matches first),
+`gui.sidePanelWidth`, `gui.expandFocusedSidePanel`, `gui.screenMode`,
+`gui.scrollHeight`, `gui.showBottomLine`, `gui.skipDiscardChangeWarning`,
+`gui.skipStashWarning`, `gui.skipNoStagedFilesWarning`, `confirmOnQuit`,
+`quitOnTopLevelReturn: false` (Esc no longer quits a repository opened on
+its own), `git.allBranchesLogCmds`, `git.merging.args`, `git.skipHookPrefix`
+(a commit message starting with it, `WIP` by default, skips hooks), and every
+`git.pagers` entry (`|` in the files window switches the pager `O` uses).
+Paging, top/bottom, and tab/block keys from `keybinding.universal` are
+remappable as well.
 
 Set `fetch_interval` to seconds to fetch remotes while a repository view is
 open. The default is off; set `git.autoFetch: false` to disable it in imported

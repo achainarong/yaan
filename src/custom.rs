@@ -632,6 +632,8 @@ pub struct Form {
     prompt: Prompt,
     title: String,
     nav: Navigation,
+    /// Where the last frame drew a menu prompt's list, for the mouse.
+    list_area: Option<Rect>,
 }
 
 pub enum Action {
@@ -683,6 +685,7 @@ impl Form {
             prompt: Prompt::Run,
             title: String::new(),
             nav: Navigation::default(),
+            list_area: None,
         };
         let members = &form.command().members;
         if members.is_empty() {
@@ -930,7 +933,20 @@ impl Form {
         Ok(Action::Stay)
     }
 
+    /// A mouse event on the form: in a menu prompt the wheel moves, a click
+    /// selects, and clicking the selection chooses it. Returns the key to
+    /// handle, if any.
+    pub fn mouse(&mut self, event: crossterm::event::MouseEvent) -> Option<KeyEvent> {
+        let (Prompt::Menu(options) | Prompt::Group(options)) = &self.prompt else {
+            return None;
+        };
+        let area = self.list_area?;
+        (crate::list_mouse(&mut self.nav, area, options.len(), event) == crate::ListMouse::Chosen)
+            .then(|| KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE))
+    }
+
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        self.list_area = None;
         let [body, footer] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
         let title = git::label(&self.title);
@@ -964,6 +980,8 @@ impl Form {
                     .block(block)
                     .highlight_symbol("› ")
                     .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+                self.nav.set_page(body.height);
+                self.list_area = Some(body);
                 frame.render_stateful_widget(list, body, &mut self.nav.state);
                 "j/k move · Enter choose · Esc cancel"
             }

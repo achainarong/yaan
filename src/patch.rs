@@ -8,9 +8,9 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::Line,
-    widgets::{Block, List, ListItem},
+    widgets::{List, ListItem},
 };
 
 use crate::{Navigation, control, git, typed_character};
@@ -28,6 +28,11 @@ pub struct Patch {
     hunks: Vec<Hunk>,
     nav: Navigation,
     anchor: Option<usize>,
+    /// A `/` search: the query and whether it is still being typed.
+    /// Enter, `n`, and `N` move the cursor to a matching line.
+    search: Option<(String, bool)>,
+    /// Where the last frame drew the lines, for the mouse.
+    area: Rect,
 }
 
 pub enum Action {
@@ -111,6 +116,8 @@ impl Patch {
             hunks,
             nav,
             anchor: None,
+            search: None,
+            area: Rect::default(),
         })
     }
 
@@ -119,7 +126,86 @@ impl Patch {
         &self.raw[start..end]
     }
 
+    /// The search query is being typed, so keys are text.
+    pub fn typing(&self) -> bool {
+        self.search.as_ref().is_some_and(|(_, typing)| *typing)
+    }
+
+    /// Lines containing the query, ignoring case.
+    fn matches(&self) -> Vec<usize> {
+        let Some((query, _)) = &self.search else {
+            return Vec::new();
+        };
+        let query = query.to_lowercase();
+        (0..self.lines.len())
+            .filter(|&index| {
+                String::from_utf8_lossy(self.line(index))
+                    .to_lowercase()
+                    .contains(&query)
+            })
+            .collect()
+    }
+
+    /// Move to the next (or previous) matching line, wrapping around;
+    /// `here` accepts a match on the current line.
+    fn jump_to_match(&mut self, forward: bool, here: bool) {
+        let matches = self.matches();
+        let selected = self.nav.state.selected().unwrap_or_default();
+        let target = if forward {
+            matches
+                .iter()
+                .find(|&&row| row > selected || (here && row == selected))
+                .or(matches.first())
+        } else {
+            matches
+                .iter()
+                .rev()
+                .find(|&&row| row < selected)
+                .or(matches.last())
+        };
+        if let Some(&row) = target {
+            self.nav.select(row, self.lines.len());
+        }
+    }
+
     pub fn handle(&mut self, key: KeyEvent) -> Action {
+        if let Some((query, typing @ true)) = &mut self.search {
+            match key.code {
+                KeyCode::Esc => self.search = None,
+                KeyCode::Enter if query.is_empty() => self.search = None,
+                KeyCode::Enter => {
+                    *typing = false;
+                    self.jump_to_match(true, true);
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                }
+                _ => {
+                    if let Some(ch) = typed_character(key) {
+                        query.push(ch);
+                    }
+                }
+            }
+            return Action::Stay;
+        }
+        match typed_character(key) {
+            Some('/') => {
+                self.nav.count = None;
+                self.search = Some((String::new(), true));
+                return Action::Stay;
+            }
+            Some(ch @ ('n' | 'N')) if self.search.is_some() => {
+                let count = self.nav.count.take().unwrap_or(1).min(1000);
+                for _ in 0..count {
+                    self.jump_to_match(ch == 'n', false);
+                }
+                return Action::Stay;
+            }
+            _ => {}
+        }
+        if key.code == KeyCode::Esc && self.search.take().is_some() {
+            return Action::Stay;
+        }
         let selected = self.nav.state.selected().unwrap_or_default();
         if matches!(key.code, KeyCode::Esc) {
             if self.anchor.take().is_none() {
@@ -129,6 +215,18 @@ impl Patch {
         }
         if key.code == KeyCode::Tab {
             return Action::Toggle;
+        }
+        let hunk_step = match (key.code, typed_character(key)) {
+            (KeyCode::Left, _) | (_, Some('h' | '[' | '{')) => Some(false),
+            (KeyCode::Right, _) | (_, Some('l' | ']' | '}')) => Some(true),
+            _ => None,
+        };
+        if let Some(forward) = hunk_step {
+            let count = self.nav.count.take().unwrap_or(1).min(1000);
+            for _ in 0..count {
+                self.jump_hunk(forward);
+            }
+            return Action::Stay;
         }
         if control(key, 'u')
             || control(key, 'd')
@@ -163,6 +261,41 @@ impl Patch {
             }
         }
         Action::Stay
+    }
+
+    /// Move to the first changed line of the next or previous hunk,
+    /// like LazyGit's ←/→ in the staging view. Stays put at either end.
+    fn jump_hunk(&mut self, forward: bool) {
+        let selected = self.nav.state.selected().unwrap_or_default();
+        let current = self
+            .hunks
+            .iter()
+            .position(|hunk| (hunk.header..hunk.end).contains(&selected));
+        let target = match (current, forward) {
+            (Some(index), true) => index + 1,
+            (Some(0) | None, false) => return,
+            (Some(index), false) => index - 1,
+            (None, true) => self
+                .hunks
+                .iter()
+                .position(|hunk| hunk.header > selected)
+                .unwrap_or(self.hunks.len()),
+        };
+        let Some(hunk) = self.hunks.get(target) else {
+            return;
+        };
+        let line = (hunk.header + 1..hunk.end)
+            .find(|&line| {
+                let (start, _) = self.lines[line];
+                matches!(self.raw.get(start), Some(b'+' | b'-'))
+            })
+            .unwrap_or(hunk.header);
+        self.nav.select(line, self.lines.len());
+    }
+
+    /// The wheel moves the cursor and a click puts it on a line.
+    pub fn mouse(&mut self, event: crossterm::event::MouseEvent) {
+        crate::list_mouse(&mut self.nav, self.area, self.lines.len(), event);
     }
 
     pub fn selected_patch(&self, range: std::ops::RangeInclusive<usize>) -> io::Result<Vec<u8>> {
@@ -279,6 +412,11 @@ impl Patch {
         let range = self
             .anchor
             .map(|anchor| anchor.min(selected)..=anchor.max(selected));
+        let query = self
+            .search
+            .as_ref()
+            .map(|(query, _)| query.to_lowercase())
+            .filter(|query| !query.is_empty());
         let rows: Vec<_> = (0..self.lines.len())
             .map(|index| {
                 let bytes = self.line(index);
@@ -294,10 +432,14 @@ impl Patch {
                     Style::new().fg(color)
                 };
                 let text = String::from_utf8_lossy(bytes);
-                ListItem::new(Line::styled(
+                let line = Line::styled(
                     git::label(&text.trim_end_matches('\n').replace('\t', "    ")),
                     style,
-                ))
+                );
+                ListItem::new(match &query {
+                    Some(query) => git::highlight(line, query),
+                    None => line,
+                })
             })
             .collect();
         let title = match (historical, side) {
@@ -305,18 +447,39 @@ impl Patch {
             (_, DiffSide::Unstaged) => "Stage patch · worktree changes",
             (_, DiffSide::Staged) => "Unstage patch · reverse index changes",
         };
+        let title = match &self.search {
+            Some((query, true)) => format!("{title} · /{query}▏ · Enter jump · Esc cancel"),
+            Some((query, false)) => {
+                let matches = self.matches();
+                match matches.iter().position(|&row| row == selected) {
+                    Some(index) => format!(
+                        "{title} · /{query} · match {}/{} · n/N · Esc clear",
+                        index + 1,
+                        matches.len()
+                    ),
+                    None if matches.is_empty() => format!("{title} · /{query} · no matches"),
+                    None => format!(
+                        "{title} · /{query} · {} matches · n/N · Esc clear",
+                        matches.len()
+                    ),
+                }
+            }
+            None => title.to_owned(),
+        };
+        self.nav.set_page(body.height);
+        self.area = body;
         frame.render_stateful_widget(
             List::new(rows)
-                .block(Block::bordered().title(title))
+                .block(crate::theme::get().block().title(title))
                 .highlight_symbol("› ")
-                .highlight_style(Style::new().add_modifier(Modifier::REVERSED)),
+                .highlight_style(crate::theme::get().selected_line),
             body,
             &mut self.nav.state,
         );
         let guide = if historical {
-            " j/k move · v select range · Space choose action for selection · a choose action for hunk · Esc back"
+            " j/k move · ←/→ hunk · v select range · Space choose action for selection · a choose action for hunk · / search · Esc back"
         } else {
-            " j/k move · v select range · Space apply selection · a apply hunk · Tab switch side · Esc back"
+            " j/k move · ←/→ hunk · v select range · Space apply selection · a apply hunk · Tab switch side · / search · Esc back"
         };
         frame.render_widget(Line::from(guide), footer);
     }
@@ -349,6 +512,40 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn search_moves_to_matching_lines_with_counts_and_wraps() {
+        use crossterm::event::KeyModifiers;
+        let raw = b"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,4 +1,4 @@\n one\n-Alpha old\n+alpha new\n keep\n two alpha\n".to_vec();
+        let mut patch = Patch::from_bytes(raw).unwrap();
+        let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        let press = |patch: &mut Patch, keys: &str| {
+            for ch in keys.chars() {
+                patch.handle(key(ch));
+            }
+        };
+        let selected = |patch: &Patch| patch.nav.state.selected().unwrap();
+        patch.nav.select(0, patch.lines.len());
+        press(&mut patch, "/ALPHA");
+        assert!(patch.typing());
+        // Typing `n` is text, not a jump.
+        assert_eq!(selected(&patch), 0);
+        patch.handle(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!patch.typing());
+        assert_eq!(selected(&patch), 5);
+        press(&mut patch, "n");
+        assert_eq!(selected(&patch), 6);
+        press(&mut patch, "2n");
+        assert_eq!(selected(&patch), 5, "wraps around");
+        press(&mut patch, "N");
+        assert_eq!(selected(&patch), 8);
+        // Esc clears the search before it would close the patch.
+        assert!(matches!(
+            patch.handle(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Action::Stay
+        ));
+        assert!(patch.search.is_none());
+    }
 
     fn fixture() -> tempfile::TempDir {
         let temp = tempfile::tempdir().unwrap();
@@ -446,5 +643,27 @@ mod tests {
             "keep staged\nextra"
         );
         assert!(!root.join("new").exists());
+    }
+
+    #[test]
+    fn unstages_part_of_a_staged_new_file() {
+        let temp = fixture();
+        let root = temp.path();
+        fs::write(root.join("added"), "first\nsecond\n").unwrap();
+        git::output(root, ["add", "added"]).unwrap();
+        let status = git::status(root, true).unwrap();
+        let file = &status.changes[0];
+        let patch = Patch::load(root, file, DiffSide::Staged).unwrap();
+        let line = (0..patch.lines.len())
+            .find(|&index| patch.line(index)[1..] == *b"second\n")
+            .unwrap();
+        patch
+            .apply(root, file, DiffSide::Staged, line..=line)
+            .unwrap();
+        assert_eq!(git::text(root, ["show", ":added"]).unwrap(), "first");
+        assert_eq!(
+            fs::read_to_string(root.join("added")).unwrap(),
+            "first\nsecond\n"
+        );
     }
 }

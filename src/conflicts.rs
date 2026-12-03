@@ -102,7 +102,9 @@ impl Conflict {
         Ok(output)
     }
 
-    pub fn save(&self, root: &Path) -> io::Result<()> {
+    /// Write the chosen resolution, returning the conflicted bytes it
+    /// replaced and the bytes written, so the resolution can be undone.
+    pub fn save(&self, root: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
         let resolution = self.resolved_contents()?;
         let target = worktree_file(root, &self.path)?;
         let directory = target
@@ -121,7 +123,12 @@ impl Conflict {
         }
         temp.as_file().set_permissions(metadata.permissions())?;
         temp.persist(target).map_err(|error| error.error)?;
-        Ok(())
+        Ok((self.original.clone(), resolution))
+    }
+
+    /// The wheel scrolls both sides of the conflict.
+    pub fn scroll(&mut self, lines: i16) {
+        self.offset = self.offset.saturating_add_signed(lines);
     }
 
     pub fn handle(&mut self, key: KeyEvent) -> Action {
@@ -212,6 +219,45 @@ impl Conflict {
             guide,
         );
     }
+}
+
+/// Put a saved resolution back into conflict: restore the unmerged index
+/// entries if the file was staged since, then the conflicted bytes. Refuses
+/// when the file changed after it was resolved.
+pub fn undo_resolution(
+    root: &Path,
+    path: &Path,
+    original: &[u8],
+    resolution: &[u8],
+) -> io::Result<()> {
+    let target = worktree_file(root, path)?;
+    if fs::read(&target)? != resolution {
+        return Err(io::Error::other(
+            "The file changed after it was resolved; nothing undone",
+        ));
+    }
+    if index_entries(root, path)?.is_empty() {
+        git::checked(
+            git::literal_command(root)
+                .args(["update-index", "--unresolve", "--"])
+                .arg(path)
+                .output()?,
+        )?;
+        if index_entries(root, path)?.is_empty() {
+            return Err(io::Error::other(
+                "Git no longer records this conflict; nothing undone",
+            ));
+        }
+    }
+    let directory = target
+        .parent()
+        .ok_or_else(|| io::Error::other("No parent directory"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+    temp.write_all(original)?;
+    temp.as_file()
+        .set_permissions(fs::symlink_metadata(&target)?.permissions())?;
+    temp.persist(target).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn index_entries(root: &Path, path: &Path) -> io::Result<Vec<u8>> {

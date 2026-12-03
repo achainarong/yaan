@@ -15,7 +15,7 @@ use ratatui::{
     layout::{Layout, Rect},
     style::{Color, Modifier, Style},
     text::Line,
-    widgets::{Block, BorderType, List, ListItem, Paragraph},
+    widgets::{Block, List, ListItem, Paragraph},
 };
 
 use crate::{Navigation, config::Config, control, git, typed_character};
@@ -39,13 +39,21 @@ pub enum View {
     RemoteBranches,
 }
 
-/// The windows reachable with number keys and ←/→, left to right.
-pub const WINDOWS: [(char, &str, Option<View>); 4] = [
-    ('2', "Files", None),
-    ('3', "Branches", Some(View::Branches)),
-    ('4', "Commits", Some(View::Commits)),
-    ('5', "Stash", Some(View::Stash)),
+/// The windows reachable with Alt+number and ←/→, left to right (top to
+/// bottom in the overview): status, files, then the three side windows.
+pub const WINDOWS: [(char, &str); 5] = [
+    ('1', "Status"),
+    ('2', "Files"),
+    ('3', "Branches"),
+    ('4', "Commits"),
+    ('5', "Stash"),
 ];
+
+/// Indexes into `WINDOWS`.
+pub const STATUS: usize = 0;
+pub const FILES: usize = 1;
+/// The first side window; side windows have overview slots from here on.
+pub const FIRST_SIDE: usize = 2;
 
 impl View {
     pub fn from_key(key: KeyEvent) -> Option<Self> {
@@ -62,13 +70,13 @@ impl View {
         })
     }
 
-    /// LazyGit's numbered windows: 1 status and 2 files (both the native
-    /// changed-files view, `None`), 3 branches, 4 commits, 5 stash.
-    /// Alt+1–5, since plain digits are Vim counts. On macOS, Option+digit
-    /// types a character unless the terminal sends Option as Meta, so the
-    /// characters of the US and German layouts count too (German Option+5
-    /// is `[`, which already switches tabs).
-    pub fn window_from_key(key: KeyEvent) -> Option<Option<Self>> {
+    /// LazyGit's numbered windows: 1 status, 2 files, 3 branches, 4
+    /// commits, 5 stash, as indexes into `WINDOWS`. Alt+1–5, since plain
+    /// digits are Vim counts. On macOS, Option+digit types a character
+    /// unless the terminal sends Option as Meta, so the characters of the
+    /// US and German layouts count too (German Option+5 is `[`, which
+    /// already switches tabs).
+    pub fn window_from_key(key: KeyEvent) -> Option<usize> {
         let KeyCode::Char(ch) = key.code else {
             return None;
         };
@@ -84,24 +92,60 @@ impl View {
                 _ => return None,
             }
         };
-        Some(match digit {
-            '1' | '2' => None,
-            '3' => Some(Self::Branches),
-            '4' => Some(Self::Commits),
-            '5' => Some(Self::Stash),
-            _ => return None,
-        })
+        WINDOWS.iter().position(|(key, _)| *key == digit)
     }
 
-    /// The numbered window a view belongs to, in `WINDOWS` order.
+    /// The numbered window a view belongs to, in `WINDOWS` order; `None`
+    /// is the changed files.
     pub fn window(view: Option<Self>) -> Option<usize> {
         match view {
-            None | Some(Self::Worktrees | Self::Submodules) => Some(0),
-            Some(Self::Branches | Self::Remotes | Self::RemoteBranches | Self::Tags) => Some(1),
-            Some(Self::Commits | Self::Reflog | Self::CommitFiles | Self::SubCommits) => Some(2),
-            Some(Self::Stash) => Some(3),
+            None | Some(Self::Worktrees | Self::Submodules) => Some(FILES),
+            Some(Self::Branches | Self::Remotes | Self::RemoteBranches | Self::Tags) => {
+                Some(FIRST_SIDE)
+            }
+            Some(Self::Commits | Self::Reflog | Self::CommitFiles | Self::SubCommits) => {
+                Some(FIRST_SIDE + 1)
+            }
+            Some(Self::Stash) => Some(FIRST_SIDE + 2),
             Some(Self::Help) => None,
         }
+    }
+
+    /// A stable name for saving the view in the state file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Branches => "branches",
+            Self::Commits => "commits",
+            Self::Tags => "tags",
+            Self::Stash => "stash",
+            Self::Worktrees => "worktrees",
+            Self::Remotes => "remotes",
+            Self::Submodules => "submodules",
+            Self::Reflog => "reflog",
+            Self::Help => "help",
+            Self::CommitFiles => "commit-files",
+            Self::SubCommits => "sub-commits",
+            Self::RemoteBranches => "remote-branches",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Branches,
+            Self::Commits,
+            Self::Tags,
+            Self::Stash,
+            Self::Worktrees,
+            Self::Remotes,
+            Self::Submodules,
+            Self::Reflog,
+            Self::Help,
+            Self::CommitFiles,
+            Self::SubCommits,
+            Self::RemoteBranches,
+        ]
+        .into_iter()
+        .find(|view| view.name() == name)
     }
 
     pub fn title(self) -> &'static str {
@@ -197,7 +241,15 @@ pub struct Panel {
     items: Vec<Item>,
     visible: Vec<usize>,
     nav: Navigation,
+    /// A `/` filter narrowing the list (branches, tags, stash, ...).
     search: Option<String>,
+    /// The filter is still being typed; Enter keeps it and returns to the
+    /// list, where keys are commands again.
+    search_typing: bool,
+    /// A `/` search in a commit list, as in LazyGit: the list stays whole,
+    /// matches (hash, subject, refs) are highlighted, and `n`/`N` move
+    /// between them. The query and whether it is still being typed.
+    find: Option<(String, bool)>,
     preview: String,
     offset: u16,
     mark: Option<String>,
@@ -213,6 +265,8 @@ pub struct Panel {
     /// The query, whether it is still being typed, and the current match.
     preview_search: Option<PreviewSearch>,
     preview_page: usize,
+    /// A Vim count typed in the focused right pane (`12j`, `5J`, `40G`).
+    preview_count: Option<usize>,
     /// When a deferred preview should load, and previews already shown.
     preview_due: Option<Instant>,
     preview_cache: HashMap<String, String>,
@@ -241,6 +295,8 @@ impl Panel {
             visible: Vec::new(),
             nav: Navigation::default(),
             search: None,
+            search_typing: false,
+            find: None,
             preview: String::new(),
             offset: 0,
             mark: None,
@@ -253,6 +309,7 @@ impl Panel {
             preview_focus: false,
             preview_search: None,
             preview_page: 1,
+            preview_count: None,
             preview_due: None,
             preview_cache: HashMap::new(),
         };
@@ -353,6 +410,14 @@ impl Panel {
         false
     }
 
+    /// Move the selection by `rows` after the list changed under it, such
+    /// as commits moved down or up.
+    pub fn shift_selection(&mut self, rows: isize) {
+        let current = self.nav.state.selected().unwrap_or_default();
+        self.nav
+            .select(current.saturating_add_signed(rows), self.visible.len());
+    }
+
     /// Forget a `v` range selection, as LazyGit does once an action runs.
     pub fn clear_range(&mut self, path: &Path) {
         if self.range_start.take().is_some() {
@@ -371,18 +436,82 @@ impl Panel {
         }
     }
 
+    /// Rows `J`/`K` scroll (`gui.scrollHeight`).
+    fn step(&self) -> i32 {
+        i32::try_from(self.config.scroll_height).unwrap_or(3)
+    }
+
     pub fn scroll_preview(&mut self, lines: i32) {
         self.offset = self
             .offset
             .saturating_add_signed(lines.clamp(-1000, 1000) as i16);
     }
 
+    /// Visible rows whose hash, subject, or refs contain the search query.
+    fn find_matches(&self) -> Vec<usize> {
+        let Some((query, _)) = &self.find else {
+            return Vec::new();
+        };
+        let query = query.to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        self.visible
+            .iter()
+            .enumerate()
+            .filter(|(_, index)| {
+                let item = &self.items[**index];
+                item.label.to_lowercase().contains(&query)
+                    || item.id.to_lowercase().contains(&query)
+            })
+            .map(|(row, _)| row)
+            .collect()
+    }
+
+    /// Select the next (or previous) match, wrapping around; `here`
+    /// accepts the selected row itself (while typing).
+    fn find_next(&mut self, forward: bool, here: bool) {
+        let matches = self.find_matches();
+        let selected = self.nav.state.selected().unwrap_or_default();
+        let target = if forward {
+            matches
+                .iter()
+                .find(|&&row| row > selected || (here && row == selected))
+                .or(matches.first())
+        } else {
+            matches
+                .iter()
+                .rev()
+                .find(|&&row| row < selected)
+                .or(matches.last())
+        };
+        if let Some(&row) = target {
+            self.nav.select(row, self.visible.len());
+            self.defer_preview();
+        }
+    }
+
     pub fn editing(&self) -> bool {
-        self.search.is_some() || self.preview_focus
+        self.typing() || self.preview_focus
     }
 
     pub fn preview_focused(&self) -> bool {
         self.preview_focus
+    }
+
+    /// Text input owns the keyboard: the list filter or a preview search
+    /// still being typed.
+    pub fn typing(&self) -> bool {
+        (self.search.is_some() && self.search_typing)
+            || self.find.as_ref().is_some_and(|(_, typing)| *typing)
+            || self
+                .preview_search
+                .as_ref()
+                .is_some_and(|(_, typing, _)| *typing)
+    }
+
+    pub fn set_preview_focus(&mut self, focus: bool) {
+        self.preview_focus = focus;
     }
 
     /// Keys while the right pane has focus. Esc clears a search, then
@@ -407,25 +536,42 @@ impl Panel {
             }
             return Action::Stay;
         }
+        let typed = typed_character(key);
+        if let Some(digit) = typed.and_then(|ch| ch.to_digit(10))
+            && (digit > 0 || self.preview_count.is_some())
+        {
+            let count = self.preview_count.unwrap_or(0);
+            self.preview_count = Some(count.saturating_mul(10).saturating_add(digit as usize));
+            return Action::Stay;
+        }
+        let counted = self.preview_count.take();
+        let count = i32::try_from(counted.unwrap_or(1)).unwrap_or(i32::MAX);
         let page = i32::try_from(self.preview_page).unwrap_or(i32::MAX);
-        match (key.code, typed_character(key)) {
+        match (key.code, typed) {
             (KeyCode::Tab, _) => self.preview_focus = false,
             (KeyCode::Esc, _) if self.preview_search.is_some() => self.preview_search = None,
             (KeyCode::Esc, _) | (_, Some('q')) => self.preview_focus = false,
             (_, Some('/')) => self.preview_search = Some((String::new(), true, None)),
             (_, Some(ch @ ('n' | 'N'))) if self.preview_search.is_some() => {
-                self.jump_to_match(ch == 'n', false);
+                for _ in 0..count.min(1000) {
+                    self.jump_to_match(ch == 'n', false);
+                }
             }
-            (KeyCode::Down, _) | (_, Some('j')) => self.scroll_preview(1),
-            (KeyCode::Up, _) | (_, Some('k')) => self.scroll_preview(-1),
-            (_, Some('J')) => self.scroll_preview(3),
-            (_, Some('K')) => self.scroll_preview(-3),
-            (KeyCode::PageDown, _) => self.scroll_preview(page),
-            (KeyCode::PageUp, _) => self.scroll_preview(-page),
-            _ if control(key, 'd') => self.scroll_preview(page / 2),
-            _ if control(key, 'u') => self.scroll_preview(-page / 2),
+            (KeyCode::Down, _) | (_, Some('j')) => self.scroll_preview(count),
+            (KeyCode::Up, _) | (_, Some('k')) => self.scroll_preview(-count),
+            (_, Some('J')) => self.scroll_preview(count.saturating_mul(self.step())),
+            (_, Some('K')) => self.scroll_preview(-count.saturating_mul(self.step())),
+            (KeyCode::PageDown, _) => self.scroll_preview(page.saturating_mul(count)),
+            (KeyCode::PageUp, _) => self.scroll_preview(-page.saturating_mul(count)),
+            _ if control(key, 'd') => self.scroll_preview((page / 2).saturating_mul(count)),
+            _ if control(key, 'u') => self.scroll_preview(-(page / 2).saturating_mul(count)),
+            // Vim: `gg` is the top and `12G` is line 12.
             (_, Some('g')) => self.offset = 0,
-            (_, Some('G')) => self.offset = u16::MAX,
+            (_, Some('G')) => {
+                self.offset = counted.map_or(u16::MAX, |line| {
+                    u16::try_from(line.saturating_sub(1)).unwrap_or(u16::MAX)
+                });
+            }
             _ => {}
         }
         Action::Stay
@@ -603,8 +749,15 @@ impl Panel {
         };
         match items {
             Ok(items) => {
+                let row = self.nav.state.selected();
                 self.items = items;
                 self.filter(previous.as_deref());
+                // Rewritten history has new commit ids: stay on the same row.
+                if let (Some(name), Some(row)) = (&previous, row)
+                    && self.selected().is_none_or(|item| &item.name != name)
+                {
+                    self.nav.select(row, self.visible.len());
+                }
                 self.load_preview(path);
             }
             Err(error) => {
@@ -616,14 +769,14 @@ impl Panel {
     }
 
     fn filter(&mut self, select: Option<&str>) {
-        let filter = self.search.as_deref().unwrap_or_default().to_lowercase();
-        self.visible = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.label.to_lowercase().contains(&filter))
-            .map(|(index, _)| index)
-            .collect();
+        let filter = self.search.as_deref().unwrap_or_default();
+        self.visible = self.config.filter_mode.filter(
+            self.items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (index, item.label.as_str())),
+            filter,
+        );
         let next = select
             .and_then(|name| {
                 self.visible
@@ -827,7 +980,10 @@ impl Panel {
     }
 
     pub fn paste(&mut self, path: &Path, text: &str) {
-        if let Some(search) = &mut self.search {
+        if let Some((query, true)) = &mut self.find {
+            crate::append_paste(query, text);
+            self.find_next(true, true);
+        } else if let (Some(search), true) = (&mut self.search, self.search_typing) {
             crate::append_paste(search, text);
             self.filter(None);
             self.load_preview(path);
@@ -843,7 +999,37 @@ impl Panel {
         if self.preview_focus {
             return self.handle_preview(key);
         }
-        if key.code == KeyCode::Tab && self.search.is_none() {
+        if let Some((query, true)) = &mut self.find {
+            match key.code {
+                KeyCode::Esc => self.find = None,
+                KeyCode::Enter if query.is_empty() => self.find = None,
+                KeyCode::Enter => {
+                    if let Some((_, typing)) = &mut self.find {
+                        *typing = false;
+                    }
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    self.find_next(true, true);
+                }
+                _ => {
+                    if let Some(ch) = typed_character(key) {
+                        query.push(ch);
+                        // Incremental, like Vim's incsearch.
+                        self.find_next(true, true);
+                    }
+                }
+            }
+            return Action::Stay;
+        }
+        if self.search.is_some() && self.search_typing && key.code == KeyCode::Enter {
+            self.search_typing = false;
+            if self.search.as_deref() == Some("") {
+                self.search = None;
+            }
+            return Action::Stay;
+        }
+        if key.code == KeyCode::Tab && !self.typing() {
             self.preview_focus = true;
             return Action::Stay;
         }
@@ -860,18 +1046,18 @@ impl Panel {
             return Action::Stay;
         }
         // LazyGit's keys for scrolling the main view.
-        if self.search.is_none() && matches!(typed_character(key), Some('J' | 'K')) {
+        if !self.typing() && matches!(typed_character(key), Some('J' | 'K')) {
             self.scroll_preview(if typed_character(key) == Some('J') {
-                3
+                self.step()
             } else {
-                -3
+                -self.step()
             });
             return Action::Stay;
         }
         if key.code == KeyCode::Enter {
             return Action::Activate;
         }
-        if let Some(search) = &mut self.search {
+        if let (Some(search), true) = (&mut self.search, self.search_typing) {
             match key.code {
                 KeyCode::Esc => {
                     self.search = None;
@@ -894,6 +1080,21 @@ impl Panel {
                     self.defer_preview();
                 }
             }
+            return Action::Stay;
+        }
+        if let (Some(_), Some(ch @ ('n' | 'N'))) = (&self.find, typed_character(key)) {
+            let count = self.nav.count.take().unwrap_or(1).min(1000);
+            for _ in 0..count {
+                self.find_next(ch == 'n', false);
+            }
+            return Action::Stay;
+        }
+        if key.code == KeyCode::Esc && self.find.take().is_some() {
+            return Action::Stay;
+        }
+        if key.code == KeyCode::Esc && self.search.take().is_some() {
+            self.filter(None);
+            self.load_preview(path);
             return Action::Stay;
         }
         if key.code == KeyCode::Esc && self.range_start.take().is_some() {
@@ -924,9 +1125,14 @@ impl Panel {
             return Action::Stay;
         }
         match typed_character(key) {
+            Some('/') if self.view.commit_list() => {
+                self.find = Some((String::new(), true));
+            }
             Some('/') => {
                 self.range_start = None;
                 self.search = Some(String::new());
+                self.search_typing = true;
+                self.filter(None);
             }
             Some('v') if self.view.commit_list() && self.divergence.is_none() => {
                 if self.range_start.take().is_none() {
@@ -966,14 +1172,16 @@ impl Panel {
         if self.view == View::Help {
             frame.render_widget(
                 Paragraph::new(
-                    "FILES       j/k select, gg/G jump, Enter stage lines in the diff, / search diff (n/N next/prev), Tab staged/unstaged, s stage, u unstage, c commit\n\
+                    "FILES       j/k select, gg/G jump, Enter stage lines in the diff, / search diff (n/N next/prev), Tab staged/unstaged, s stage, u unstage, a stage/unstage all, c commit\n\
                      FILE TREE   ` toggle tree, Enter toggle directory, -/= collapse/expand, v range, Space stage/unstage\n\
-                     PATCH       j/k move, v select range, Space apply lines, a apply hunk\n\
-                     WINDOWS     h/l or ←/→ move, Alt+1-5 jump, [/] tabs, Enter open, + full screen, Space checkout branch, J/K scroll preview\n\
+                     FILE MENUS  d discard (or undo a saved conflict resolution), D reset options, Ctrl+B filter by status, B blame, O pager, | next pager\n\
+                     PATCH       j/k move, ←/→ or h/l hunk, v select range, Space apply lines, a apply hunk\n\
+                     WINDOWS     h/l or ←/→ move, Alt+1-5 jump (1 status), [/] tabs, Enter open, + full screen, Space checkout branch, J/K scroll preview\n\
+                     COMMITS     s squash, f fixup, Ctrl+J/K move, S apply fixups, r/R reword, d drop, e edit, a author, t revert, T tag\n\
                      PANELS      b branches, t tags, z stash, w worktrees, r remotes, S submodules, L reflog\n\
                      PANEL KEYS  / filter, v commit range, D compare, Enter open, Ctrl+D/U scroll\n\
-                     ACTIONS     m lists contextual and repository commands, p pull, P push, : shell, O diff in pager\n\
-                     COUNTS      12j/12k move 12 rows, 12G or 12gg go to row 12\n\
+                     ACTIONS     m lists contextual and repository commands, p pull, P push, : shell\n\
+                     COUNTS      12j/12k move 12 rows, 12G or 12gg go to row 12, ,/. page up/down, </> top/bottom\n\
                      GENERAL     +/_ resize details, Ctrl+R refresh, Esc back, Ctrl+C exit",
                 ).block(Block::bordered().title("Repository keys · Esc back")),
                 area,
@@ -999,9 +1207,28 @@ impl Panel {
             || self.view.title().to_owned(),
             |(branch, other)| format!("{} ↑ ↔ {} ↓", short_branch(branch), short_branch(other)),
         );
-        if let Some(query) = &self.search {
-            title.push_str(&format!(" · /{query}"));
-        }
+        let query_note = match (&self.find, &self.search) {
+            (Some((query, true)), _) => format!(" · /{query}▏ Enter keep · Esc cancel"),
+            (Some((query, false)), _) => {
+                let matches = self.find_matches();
+                let selected = self.nav.state.selected().unwrap_or_default();
+                match matches.iter().position(|&row| row == selected) {
+                    _ if matches.is_empty() => format!(" · /{query} · no matches"),
+                    Some(index) => format!(
+                        " · /{query} · {}/{} · n/N · Esc clear",
+                        index + 1,
+                        matches.len()
+                    ),
+                    None => format!(" · /{query} · {} matches · n/N", matches.len()),
+                }
+            }
+            (None, Some(query)) if self.search_typing => {
+                format!(" · filter /{query}▏ Enter keep · Esc clear")
+            }
+            (None, Some(query)) => format!(" · filter /{query} · Esc clear"),
+            (None, None) => String::new(),
+        };
+        title.push_str(&query_note);
         if let (View::RemoteBranches, Some(remote)) = (self.view, &self.scope)
             && window.is_none()
         {
@@ -1013,7 +1240,7 @@ impl Panel {
                 View::Stash => "Stash",
                 _ => &title,
             };
-            title = format!("[{key}] {name}");
+            title = format!("[{key}] {name}{query_note}");
         }
         // In the overview, list the window's tabs with the current one lit.
         let title = if let (Some(key), false) = (window, tabs.is_empty()) {
@@ -1031,6 +1258,12 @@ impl Panel {
                     ratatui::text::Span::styled(name.clone(), Color::DarkGray)
                 });
             }
+            if !query_note.is_empty() {
+                spans.push(ratatui::text::Span::styled(
+                    query_note.clone(),
+                    Color::Yellow,
+                ));
+            }
             Line::from(spans)
         } else {
             Line::from(title)
@@ -1039,19 +1272,28 @@ impl Panel {
             .range_start
             .as_ref()
             .and_then(|_| self.selection_range());
+        let find_query = self
+            .find
+            .as_ref()
+            .map(|(query, _)| query.to_lowercase())
+            .filter(|query| !query.is_empty());
         let items: Vec<_> = self
             .visible
             .iter()
             .enumerate()
             .map(|(row, &index)| {
                 let label = &self.items[index].label;
-                let item = match label.strip_prefix("◆ ") {
-                    Some(rest) if self.view.commit_list() => ListItem::new(Line::from(vec![
+                let line = match label.strip_prefix("◆ ") {
+                    Some(rest) if self.view.commit_list() => Line::from(vec![
                         ratatui::text::Span::styled("◆ ", Color::Cyan),
-                        rest.into(),
-                    ])),
-                    _ => ListItem::new(label.as_str()),
+                        rest.to_owned().into(),
+                    ]),
+                    _ => Line::from(label.clone()),
                 };
+                let item = ListItem::new(match &find_query {
+                    Some(query) => git::highlight(line, query),
+                    None => line,
+                });
                 if range.as_ref().is_some_and(|range| range.contains(&row)) {
                     item.style(Style::new().bg(Color::DarkGray))
                 } else {
@@ -1059,22 +1301,18 @@ impl Panel {
                 }
             })
             .collect();
-        let mut block = Block::bordered().title(title);
-        let mut highlight = Style::new().add_modifier(Modifier::REVERSED);
+        let theme = crate::theme::get();
+        let mut block = theme.block().title(title);
         if window.is_some() {
-            block = block.border_type(BorderType::Rounded);
-            if focused {
-                block =
-                    block.border_style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
-            } else {
-                block = block.border_style(Color::DarkGray);
-                highlight = Style::new().add_modifier(Modifier::BOLD);
-            }
+            block = block.border_style(theme.border_style(focused, self.typing()));
+        } else if self.typing() {
+            block = block.border_style(theme.searching_border);
         }
         let list = List::new(items)
             .block(block)
             .highlight_symbol(if focused { "› " } else { "  " })
-            .highlight_style(highlight);
+            .highlight_style(theme.selection(focused));
+        self.nav.set_page(list_area.height);
         frame.render_stateful_widget(list, list_area, &mut self.nav.state);
     }
 
@@ -1122,9 +1360,10 @@ impl Panel {
                 None => line,
             })
             .collect();
-        let mut block = Block::bordered().title(title);
+        let theme = crate::theme::get();
+        let mut block = theme.block().title(title);
         if self.preview_focus {
-            block = block.border_style(Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+            block = block.border_style(theme.active_border);
         }
         frame.render_widget(Paragraph::new(lines).block(block), preview);
     }
@@ -1312,9 +1551,53 @@ pub(crate) fn load(
             if let Some(filter) = path_filter.filter(|_| view != View::Stash) {
                 command.arg("--").arg(filter);
             }
+            // The graph of a followed file comes from a second log: the
+            // first one's -z name-status records can't carry graph lines.
+            let mut graph_command = (follow.is_some() && config.log_graph).then(|| {
+                let mut graph = git::literal_command(path);
+                graph.args([
+                    "log",
+                    count.as_str(),
+                    "--no-color",
+                    "--no-show-signature",
+                    "--graph",
+                    "--follow",
+                    "--format=%H",
+                ]);
+                graph
+            });
+            for argument in command.get_args().skip(5) {
+                if let Some(graph) = &mut graph_command
+                    && argument != "--follow"
+                    && !argument.to_string_lossy().starts_with("--format")
+                    && !matches!(
+                        argument.to_str(),
+                        Some("--find-renames" | "--no-notes" | "--name-status" | "-z")
+                    )
+                {
+                    graph.arg(argument);
+                }
+            }
             let output = git::checked(command.output()?)?;
             if let Some(filter) = follow {
                 let mut items = followed_history(&output, filter);
+                if let Some(mut graph) = graph_command
+                    && let Ok(text) = graph.output().and_then(git::checked)
+                {
+                    let text = String::from_utf8_lossy(&text);
+                    let prefixes: HashMap<&str, &str> = text
+                        .lines()
+                        .filter_map(|line| {
+                            let (graph, id) = line.rsplit_once(' ').unwrap_or(("", line));
+                            (id.len() >= 40).then_some((id, graph))
+                        })
+                        .collect();
+                    for item in &mut items {
+                        if let Some(graph) = prefixes.get(item.id.as_str()) {
+                            item.label = format!("{graph}{}", item.label);
+                        }
+                    }
+                }
                 mark_stack_heads(path, config, scope, &mut items);
                 return Ok(items);
             }
@@ -1377,6 +1660,9 @@ pub(crate) fn load(
             if matches!(view, View::Commits | View::SubCommits) {
                 mark_stack_heads(path, config, scope, &mut items);
             }
+            if view == View::Commits && filter.is_none() {
+                items.splice(0..0, rebase_steps(path));
+            }
             items
         }
         View::Remotes => raw_text(path, ["remote"])?
@@ -1437,6 +1723,38 @@ pub(crate) fn load(
         }
     };
     Ok(rows)
+}
+
+/// LazyGit lists a rebase's remaining steps above the commits, newest step
+/// first, and marks where the rebase stopped.
+fn rebase_steps(path: &Path) -> Vec<Item> {
+    let todo = git::rebase_todo(path);
+    if todo.is_empty() {
+        return Vec::new();
+    }
+    let mut items: Vec<_> = todo
+        .into_iter()
+        .rev()
+        .map(|(action, id, rest)| {
+            let short = id.get(..id.len().min(8)).unwrap_or(&id).to_owned();
+            Item {
+                id: if id.is_empty() {
+                    format!("todo:{action} {rest}")
+                } else {
+                    id.clone()
+                },
+                name: id,
+                head: false,
+                revision: None,
+                label: format!("  {action:<6} {short} {}", git::label(&rest)),
+                followed_paths: Vec::new(),
+            }
+        })
+        .collect();
+    if let Some(last) = items.last_mut() {
+        last.label.push_str("  ◀ next");
+    }
+    items
 }
 
 fn mark_stack_heads(path: &Path, config: &Config, scope: Option<&str>, items: &mut [Item]) {

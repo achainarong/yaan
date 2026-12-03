@@ -51,12 +51,50 @@ pub enum Operation {
     RenameStash,
     ApplyHistorical { reverse: bool },
     RewriteHistorical { split: bool },
+    MovePatchToIndex,
+    MovePatchToCommit,
     CherryQueue,
     RebaseFromMark,
     FilterHistory,
     FilterAuthor { selected: bool },
     ClearHistoryFilter,
     ContinueAfterConflicts(git::Operation),
+    Squash { fixup: bool },
+    MoveCommits { down: bool },
+    ApplyFixups,
+    EditCommit,
+    RewordEditor,
+    HardResetAutostash,
+    StageAllAndCommit { skip_hooks: bool },
+    NukeWorkingTree,
+    FilterFiles(crate::files::FileFilter),
+    Quit,
+    UndoResolution,
+}
+
+impl Operation {
+    /// Operations that rewrite the selected commits. LazyGit disables them
+    /// while history is filtered, where a selection can hide commits.
+    pub fn rewrites_history(self) -> bool {
+        matches!(
+            self,
+            Self::DropCommits
+                | Self::Squash { .. }
+                | Self::MoveCommits { .. }
+                | Self::ApplyFixups
+                | Self::EditCommit
+                | Self::RewordEditor
+                | Self::RebaseEdit(_)
+                | Self::CreateFixup
+                | Self::ResetAuthor
+                | Self::SetAuthor
+                | Self::AddCoAuthorToCommits
+                | Self::InteractiveRebase
+                | Self::RewriteHistorical { .. }
+                | Self::MovePatchToIndex
+                | Self::MovePatchToCommit
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -81,6 +119,12 @@ pub struct Actions {
     pending: Option<(Spec, String)>,
     confirming: bool,
     force_push: Option<Box<Command>>,
+    /// Where the last frame drew the popup, for the mouse.
+    popup: Rect,
+    /// Known authors for author prompts, loaded on first need, and the
+    /// highlighted suggestion.
+    authors: Option<Vec<String>>,
+    suggestion: usize,
 }
 
 pub struct Request {
@@ -556,6 +600,48 @@ const COMMIT: &[Spec] = &[
         false,
     ),
     special(
+        "Reword commit with editor",
+        Operation::RewordEditor,
+        None,
+        false,
+    ),
+    special(
+        "Squash selected commits into the commit below",
+        Operation::Squash { fixup: false },
+        None,
+        true,
+    ),
+    special(
+        "Fixup selected commits into the commit below (keep its message)",
+        Operation::Squash { fixup: true },
+        None,
+        true,
+    ),
+    special(
+        "Move selected commits down",
+        Operation::MoveCommits { down: true },
+        None,
+        false,
+    ),
+    special(
+        "Move selected commits up",
+        Operation::MoveCommits { down: false },
+        None,
+        false,
+    ),
+    special(
+        "Apply fixup commits above this commit (autosquash)",
+        Operation::ApplyFixups,
+        None,
+        true,
+    ),
+    special(
+        "Edit commit (stop the rebase here)",
+        Operation::EditCommit,
+        None,
+        true,
+    ),
+    special(
         "Amend an older commit with staged changes",
         Operation::RebaseEdit("amend"),
         None,
@@ -600,6 +686,12 @@ const COMMIT: &[Spec] = &[
     git_op(
         "Hard reset to commit (discard tracked changes)",
         &["reset", "--hard", "$ref"],
+        None,
+        true,
+    ),
+    special(
+        "Hard reset to commit, keeping local changes (autostash)",
+        Operation::HardResetAutostash,
         None,
         true,
     ),
@@ -807,6 +899,7 @@ impl Actions {
     /// LazyGit's `d` in the files window: discard the selected files'
     /// changes, all of them or only the unstaged part.
     pub fn discard(config: Rc<Config>, target: Option<Item>) -> Self {
+        let confirm = !config.skip_discard_warning;
         let mut menu = Self::new(None, target, config);
         menu.menu.specs = vec![
             special(
@@ -815,7 +908,7 @@ impl Actions {
                     unstaged_only: false,
                 },
                 None,
-                true,
+                confirm,
             ),
             special(
                 "Discard unstaged changes",
@@ -823,9 +916,117 @@ impl Actions {
                     unstaged_only: true,
                 },
                 None,
+                confirm,
+            ),
+        ];
+        menu.reset_selection();
+        menu
+    }
+
+    /// LazyGit's prompt when committing with nothing staged.
+    pub fn stage_all_and_commit(config: Rc<Config>, skip_hooks: bool) -> Self {
+        let spec = special(
+            "No files staged. Stage all files and commit",
+            Operation::StageAllAndCommit { skip_hooks },
+            None,
+            true,
+        );
+        let mut menu = Self::new(None, None, config);
+        menu.menu.specs = vec![spec];
+        menu.pending = Some((spec, String::new()));
+        menu.confirming = true;
+        menu
+    }
+
+    /// Offer to put the file's just-saved conflict resolution back.
+    pub fn add_undo_resolution(&mut self) {
+        self.menu.specs.insert(
+            0,
+            special(
+                "Undo the last saved conflict resolution (restore the conflict)",
+                Operation::UndoResolution,
+                None,
+                false,
+            ),
+        );
+        self.reset_selection();
+    }
+
+    /// `confirmOnQuit`: ask before leaving yaan.
+    pub fn confirm_quit(config: Rc<Config>) -> Self {
+        let spec = special("Quit yaan", Operation::Quit, None, true);
+        let mut menu = Self::new(None, None, config);
+        menu.menu.specs = vec![spec];
+        menu.pending = Some((spec, String::new()));
+        menu.confirming = true;
+        menu
+    }
+
+    /// LazyGit's `D` in the files window: ways to throw away local work.
+    pub fn reset_worktree(config: Rc<Config>) -> Self {
+        let confirm = !config.skip_discard_warning;
+        let mut menu = Self::new(None, None, config);
+        menu.menu.specs = vec![
+            special(
+                "Nuke working tree (discard all changes and untracked files)",
+                Operation::NukeWorkingTree,
+                None,
+                true,
+            ),
+            git_op(
+                "Discard unstaged changes",
+                &["restore", "--worktree", "--", "."],
+                None,
+                confirm,
+            ),
+            git_op("Discard untracked files", &["clean", "-fd"], None, confirm),
+            git_op(
+                "Mixed reset (unstage everything)",
+                &["reset", "--quiet"],
+                None,
+                false,
+            ),
+            git_op(
+                "Hard reset (discard staged and unstaged changes)",
+                &["reset", "--hard"],
+                None,
                 true,
             ),
         ];
+        menu.reset_selection();
+        menu
+    }
+
+    /// LazyGit's `Ctrl+B` in the files window: show only some changes.
+    pub fn file_filter(config: Rc<Config>, current: crate::files::FileFilter) -> Self {
+        use crate::files::FileFilter;
+        let mut menu = Self::new(None, None, config);
+        menu.menu.specs = [
+            ("Show only staged files", FileFilter::Staged),
+            ("Show only unstaged files", FileFilter::Unstaged),
+            ("Show only tracked files", FileFilter::Tracked),
+            ("Show only untracked files", FileFilter::Untracked),
+            ("Show only conflicted files", FileFilter::Conflicted),
+            ("Show all files (no filter)", FileFilter::All),
+        ]
+        .into_iter()
+        .filter(|(_, filter)| *filter != current)
+        .map(|(label, filter)| special(label, Operation::FilterFiles(filter), None, false))
+        .collect();
+        menu.reset_selection();
+        menu
+    }
+
+    /// LazyGit's `a` in the commits window: change the selected commits'
+    /// author or add a co-author.
+    pub fn author(config: Rc<Config>, target: Option<Item>, commits: Vec<String>) -> Self {
+        let mut menu = Self::new(Some(View::Commits), target, config).with_commits(commits);
+        menu.menu.specs.retain(|spec| {
+            matches!(
+                spec.operation,
+                Operation::ResetAuthor | Operation::SetAuthor | Operation::AddCoAuthorToCommits
+            )
+        });
         menu.reset_selection();
         menu
     }
@@ -930,6 +1131,18 @@ impl Actions {
                 Some("New commit subject"),
                 true,
             ),
+            special(
+                "Move patch out into index (rewrite history)",
+                Operation::MovePatchToIndex,
+                None,
+                true,
+            ),
+            special(
+                "Move patch to another commit (rewrite history)",
+                Operation::MovePatchToCommit,
+                Some("Target commit (hash or ref, e.g. HEAD~2)"),
+                true,
+            ),
         ];
         menu.reset_selection();
         menu
@@ -1018,6 +1231,14 @@ impl Actions {
                 ),
             );
         }
+        if view == Some(View::Stash) && config.skip_stash_warning {
+            // `gui.skipStashWarning`: apply and pop without asking.
+            for spec in &mut specs {
+                if let Operation::Git(["stash", "apply" | "pop", ..]) = spec.operation {
+                    spec.confirm = false;
+                }
+            }
+        }
         if view == Some(View::Stash) && target.is_some() {
             specs.push(special(
                 "Rename stash",
@@ -1065,6 +1286,9 @@ impl Actions {
             pending: None,
             confirming: false,
             force_push: None,
+            popup: Rect::default(),
+            authors: None,
+            suggestion: 0,
         }
     }
 
@@ -1080,11 +1304,12 @@ impl Actions {
             .as_deref()
             .unwrap_or_default()
             .to_lowercase();
-        self.menu
-            .specs
-            .iter()
-            .copied()
-            .filter(move |spec| self.label(*spec).to_lowercase().contains(&search))
+        self.menu.specs.iter().copied().filter(move |spec| {
+            self.config
+                .filter_mode
+                .score(self.label(*spec), &search)
+                .is_some()
+        })
     }
 
     fn label(&self, spec: Spec) -> &str {
@@ -1092,6 +1317,46 @@ impl Actions {
             Operation::Custom(index) => &self.config.custom_commands[index].name,
             _ => spec.label,
         }
+    }
+
+    /// Whether a prompt for an author is open and its suggestions are not
+    /// loaded yet.
+    pub fn wants_authors(&self) -> bool {
+        self.authors.is_none() && !self.confirming && self.author_prompt()
+    }
+
+    pub fn set_authors(&mut self, authors: Vec<String>) {
+        self.authors = Some(authors);
+    }
+
+    fn author_prompt(&self) -> bool {
+        self.pending.as_ref().is_some_and(|(spec, _)| {
+            matches!(
+                spec.operation,
+                Operation::SetAuthor
+                    | Operation::AddCoAuthor
+                    | Operation::AddCoAuthorToCommits
+                    | Operation::FilterAuthor { selected: false }
+            )
+        })
+    }
+
+    /// Authors matching what has been typed, best first.
+    fn suggestions(&self) -> Vec<&str> {
+        let (Some(authors), Some((_, value))) = (&self.authors, &self.pending) else {
+            return Vec::new();
+        };
+        if !self.author_prompt() {
+            return Vec::new();
+        }
+        self.config
+            .filter_mode
+            .filter(authors.iter().map(String::as_str).enumerate(), value.trim())
+            .into_iter()
+            .take(6)
+            .map(|index| authors[index].as_str())
+            .filter(|author| *author != value.trim())
+            .collect()
     }
 
     pub fn editing(&self) -> bool {
@@ -1164,7 +1429,10 @@ impl Actions {
                     || self.pending.as_ref().is_some_and(|(spec, _)| {
                         matches!(
                             spec.operation,
-                            Operation::ContinueAfterConflicts(_) | Operation::PasteCommitMessage
+                            Operation::ContinueAfterConflicts(_)
+                                | Operation::PasteCommitMessage
+                                | Operation::StageAllAndCommit { .. }
+                                | Operation::Quit
                         )
                     })
                 {
@@ -1182,7 +1450,32 @@ impl Actions {
             }
             return Action::Stay;
         }
+        let suggestions: Vec<String> = self.suggestions().into_iter().map(str::to_owned).collect();
+        if !suggestions.is_empty() {
+            match key.code {
+                KeyCode::Down => {
+                    self.suggestion = (self.suggestion + 1) % suggestions.len();
+                    return Action::Stay;
+                }
+                KeyCode::Up => {
+                    self.suggestion = (self.suggestion + suggestions.len() - 1) % suggestions.len();
+                    return Action::Stay;
+                }
+                KeyCode::Tab => {
+                    let choice = suggestions[self.suggestion.min(suggestions.len() - 1)].clone();
+                    if let Some((_, value)) = &mut self.pending {
+                        *value = choice;
+                    }
+                    self.suggestion = 0;
+                    return Action::Stay;
+                }
+                _ => {}
+            }
+        }
         if let Some((spec, value)) = &mut self.pending {
+            if matches!(key.code, KeyCode::Backspace | KeyCode::Char(_)) {
+                self.suggestion = 0;
+            }
             match key.code {
                 KeyCode::Esc => self.pending = None,
                 KeyCode::Enter if !value.trim().is_empty() => {
@@ -1249,10 +1542,35 @@ impl Actions {
         Action::Stay
     }
 
+    /// A mouse event on the popup. In the menu the wheel moves, a click
+    /// selects, and clicking the selection chooses it; a click outside a
+    /// menu, prompt, or confirmation cancels it. Returns the key to handle.
+    pub fn mouse(&mut self, event: crossterm::event::MouseEvent) -> Option<KeyEvent> {
+        let key = |code| KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+        if self.pending.is_some() {
+            let click = matches!(
+                event.kind,
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+            );
+            let inside = self.popup.contains(ratatui::layout::Position {
+                x: event.column,
+                y: event.row,
+            });
+            return (click && !inside).then(|| key(KeyCode::Esc));
+        }
+        let count = self.filtered().count();
+        match crate::list_mouse(&mut self.menu.nav, self.popup, count, event) {
+            crate::ListMouse::Chosen => Some(key(KeyCode::Enter)),
+            crate::ListMouse::Outside => Some(key(KeyCode::Esc)),
+            _ => None,
+        }
+    }
+
     /// Draw the menu, or its prompt or confirmation, as a centered popup
     /// over the current view, like LazyGit.
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
-        let border = Style::new().fg(Color::Cyan);
+        let theme = crate::theme::get();
+        let border = theme.active_border;
         if let Some((spec, value)) = &self.pending {
             let label = self.label(*spec).to_owned();
             let context = self.target.as_ref().map_or("", |item| item.name.as_str());
@@ -1267,15 +1585,31 @@ impl Actions {
                 }
                 (body, " y confirm · Enter confirm · Esc cancel ")
             } else {
-                (
-                    vec![
-                        Line::styled(spec.input.unwrap_or_default().to_owned(), Color::DarkGray),
-                        Line::from(format!("{}▏", git::label(value))),
-                    ],
-                    " Enter continue · Esc cancel ",
-                )
+                let mut body = vec![
+                    Line::styled(spec.input.unwrap_or_default().to_owned(), Color::DarkGray),
+                    Line::from(format!("{}▏", git::label(value))),
+                ];
+                let suggestions = self.suggestions();
+                if !suggestions.is_empty() {
+                    body.push(Line::default());
+                    for (index, author) in suggestions.iter().enumerate() {
+                        let style = if index == self.suggestion.min(suggestions.len() - 1) {
+                            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::new().fg(Color::DarkGray)
+                        };
+                        body.push(Line::styled(format!("  {}", git::label(author)), style));
+                    }
+                }
+                let keys = if suggestions.is_empty() {
+                    " Enter continue · Esc cancel "
+                } else {
+                    " Enter continue · Tab complete · ↑/↓ suggestion · Esc cancel "
+                };
+                (body, keys)
             };
             let popup = centered(area, 72, u16::try_from(body.len()).unwrap_or(2) + 4);
+            self.popup = popup;
             frame.render_widget(Clear, popup);
             frame.render_widget(
                 Paragraph::new(body)
@@ -1304,6 +1638,7 @@ impl Actions {
             .unwrap_or(u16::MAX)
             .saturating_add(2);
         let popup = centered(area, 80, height.max(5));
+        self.popup = popup;
         let list = List::new(items)
             .block(
                 Block::bordered()
@@ -1316,8 +1651,9 @@ impl Actions {
                     )),
             )
             .highlight_symbol("› ")
-            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+            .highlight_style(theme.selected_line);
         frame.render_widget(Clear, popup);
+        self.menu.nav.set_page(popup.height);
         frame.render_stateful_widget(list, popup, &mut self.menu.nav.state);
     }
 }
@@ -1364,7 +1700,7 @@ impl Request {
 }
 
 /// A rectangle of at most `width` by `height`, centered in `area`.
-fn centered(area: Rect, width: u16, height: u16) -> Rect {
+pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let width = width
         .min(area.width.saturating_sub(4))
         .max(area.width.min(20));

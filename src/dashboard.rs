@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     env, io,
     path::{Path, PathBuf},
     process::Command,
@@ -40,7 +41,23 @@ pub struct Dashboard {
     nav: Navigation,
     preview: Option<(PathBuf, String)>,
     preview_offset: u16,
+    /// Whether `preview` was read since the last change; a stale preview
+    /// stays on screen until the background read replaces it.
+    preview_fresh: bool,
+    /// The last preview read for each repository, shown at once when the
+    /// selection returns to it.
+    preview_cache: HashMap<PathBuf, String>,
+    /// A preview to read once the selection has rested, and the read
+    /// running on another thread.
+    preview_due: Option<(PathBuf, std::time::Instant)>,
+    preview_job: Option<(PathBuf, Receiver<String>)>,
     batch: Option<Receiver<Vec<String>>>,
+    /// A rescan running on another thread, so the list stays usable while
+    /// every repository's status is read.
+    scanning: Option<Receiver<(Vec<git::Summary>, Vec<String>)>>,
+    /// The repository just left, re-read on another thread ahead of the
+    /// full rescan so its row updates first.
+    revisit: Option<Receiver<(PathBuf, io::Result<git::Summary>)>>,
     report: Option<Vec<String>>,
     report_nav: Navigation,
     confirm_sync: bool,
@@ -53,6 +70,13 @@ pub struct Dashboard {
     preview_focus: bool,
     /// The preview fills the screen (`+`).
     preview_zoom: bool,
+    /// The changes view stays on the right while the list has focus, and
+    /// follows the selected repository.
+    changes_shown: bool,
+    /// The repository `changes` were read from.
+    changes_repo: Option<PathBuf>,
+    /// `Ctrl+W` was pressed; the next key picks a window, as in Vim.
+    window_prefix: bool,
     /// Changed files (status, path) of the repository the preview shows.
     changes: Vec<(String, String, bool)>,
     change_nav: Navigation,
@@ -69,6 +93,7 @@ impl Dashboard {
         config: Rc<Config>,
         session_mode: bool,
     ) -> Self {
+        crate::theme::set(config.theme);
         let scan = git::Scan {
             recursive,
             max_depth: config.max_depth,
@@ -88,7 +113,13 @@ impl Dashboard {
             nav: Navigation::default(),
             preview: None,
             preview_offset: 0,
+            preview_fresh: false,
+            preview_cache: HashMap::new(),
+            preview_due: None,
+            preview_job: None,
             batch: None,
+            scanning: None,
+            revisit: None,
             report: None,
             report_nav: Navigation::default(),
             confirm_sync: false,
@@ -97,6 +128,9 @@ impl Dashboard {
             preview_area: Rect::default(),
             preview_focus: false,
             preview_zoom: false,
+            changes_shown: false,
+            changes_repo: None,
+            window_prefix: false,
             changes: Vec::new(),
             change_nav: Navigation::default(),
             change_diff: Vec::new(),
@@ -122,13 +156,102 @@ impl Dashboard {
     }
 
     pub fn refresh(&mut self) {
+        let started = std::time::Instant::now();
+        let scan = git::scan(&self.root, self.scan);
+        crate::diagnostics::record(format_args!(
+            "workspace scan of {} repositories took {:?}",
+            scan.0.len(),
+            started.elapsed()
+        ));
+        self.scanning = None;
+        self.apply_scan(scan);
+    }
+
+    fn apply_scan(&mut self, (repos, issues): (Vec<git::Summary>, Vec<String>)) {
         let selected = self.selected().map(|repo| repo.path.clone());
-        (self.repos, self.issues) = git::scan(&self.root, self.scan);
-        self.preview = None;
+        (self.repos, self.issues) = (repos, issues);
+        self.preview_fresh = false;
+        self.changes_repo = None;
+        self.filter(selected);
+    }
+
+    /// Rescan on another thread; `tick` shows the result. A rescan already
+    /// running is kept rather than started twice.
+    pub fn refresh_in_background(&mut self) {
+        if self.scanning.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let root = self.root.clone();
+        let scan = self.scan;
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let result = git::scan(&root, scan);
+            crate::diagnostics::record(format_args!(
+                "background workspace scan of {} repositories took {:?}",
+                result.0.len(),
+                started.elapsed()
+            ));
+            let _ = sender.send(result);
+        });
+        self.scanning = Some(receiver);
+    }
+
+    pub fn scanning(&self) -> bool {
+        self.scanning.is_some() || self.revisit.is_some()
+    }
+
+    /// Back from a repository: show the list at once with that repository
+    /// re-read, and rescan the others in the background.
+    pub fn return_from(&mut self, path: &Path) {
+        if self.repos.iter().any(|repo| repo.path == path) {
+            let (sender, receiver) = mpsc::channel();
+            let target = path.to_owned();
+            thread::spawn(move || {
+                let summary = git::Summary::read(&target);
+                let _ = sender.send((target, summary));
+            });
+            self.revisit = Some(receiver);
+            if self
+                .preview
+                .as_ref()
+                .is_some_and(|(shown, _)| shown == path)
+            {
+                self.preview_fresh = false;
+            }
+        }
+        self.refresh_in_background();
+    }
+
+    fn tick_revisit(&mut self) {
+        let Some(receiver) = &self.revisit else {
+            return;
+        };
+        let (path, summary) = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.revisit = None;
+                return;
+            }
+        };
+        self.revisit = None;
+        let Some(index) = self.repos.iter().position(|repo| repo.path == path) else {
+            return;
+        };
+        match summary {
+            Ok(summary) => self.repos[index] = summary,
+            Err(error) => self.notice = Some(format!("{}: {error}", path.display())),
+        }
+        if self.changes_repo.as_deref() == Some(path.as_path()) {
+            self.changes_repo = None;
+        }
+        let selected = self.selected().map(|repo| repo.path.clone());
         self.filter(selected);
     }
 
     pub fn set_config(&mut self, config: Rc<Config>) {
+        crate::theme::set(config.theme);
         self.scan.max_depth = config.max_depth;
         self.scan.jobs = config.jobs;
         self.config = config;
@@ -153,11 +276,26 @@ impl Dashboard {
 
     pub fn refresh_if_idle(&mut self) {
         if !self.busy() && self.report.is_none() && !self.confirm_sync {
-            self.refresh();
+            self.refresh_in_background();
         }
     }
 
     pub fn tick(&mut self) {
+        self.tick_preview();
+        self.tick_revisit();
+        if let Some(scanning) = &self.scanning {
+            match scanning.try_recv() {
+                Ok(scan) => {
+                    self.scanning = None;
+                    // A batch finishing meanwhile rescans again anyway.
+                    if !self.busy() {
+                        self.apply_scan(scan);
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.scanning = None,
+            }
+        }
         let Some(batch) = &self.batch else { return };
         let report = match batch.try_recv() {
             Ok(report) => report,
@@ -189,23 +327,79 @@ impl Dashboard {
         });
     }
 
+    /// Show the selected repository's preview: the last one read at once
+    /// (or a placeholder), with a fresh read queued for when the selection
+    /// rests, so moving through the list and returning from a repository
+    /// never wait for Git.
     fn ensure_preview(&mut self) {
         let Some(repo) = self.selected() else {
             self.preview = None;
             return;
         };
+        let path = repo.path.clone();
         if self
             .preview
             .as_ref()
-            .is_some_and(|(path, _)| path == &repo.path)
+            .is_none_or(|(shown, _)| *shown != path)
         {
-            return;
+            let text = self
+                .preview_cache
+                .get(&path)
+                .cloned()
+                .unwrap_or_else(|| "Loading…".into());
+            self.preview = Some((path.clone(), text));
+            self.preview_offset = 0;
+            self.preview_fresh = false;
         }
-        let path = repo.path.clone();
-        let text = git::preview(&path)
-            .unwrap_or_else(|error| format!("Cannot preview repository: {error}"));
-        self.preview = Some((path, text));
-        self.preview_offset = 0;
+        let queued = |slot: Option<&PathBuf>| slot == Some(&path);
+        if !self.preview_fresh
+            && !queued(self.preview_due.as_ref().map(|(due, _)| due))
+            && !queued(self.preview_job.as_ref().map(|(job, _)| job))
+        {
+            self.preview_due = Some((path, std::time::Instant::now()));
+        }
+    }
+
+    pub fn preview_pending(&self) -> bool {
+        self.preview_due.is_some() || self.preview_job.is_some()
+    }
+
+    fn tick_preview(&mut self) {
+        if let Some((path, receiver)) = &self.preview_job {
+            match receiver.try_recv() {
+                Ok(text) => {
+                    let path = path.clone();
+                    self.preview_cache.insert(path.clone(), text.clone());
+                    if self
+                        .preview
+                        .as_ref()
+                        .is_some_and(|(shown, _)| *shown == path)
+                    {
+                        self.preview = Some((path, text));
+                        self.preview_fresh = true;
+                    }
+                    self.preview_job = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.preview_job = None,
+            }
+        }
+        let rested = self
+            .preview_due
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= std::time::Duration::from_millis(60));
+        if rested && let Some((path, _)) = self.preview_due.take() {
+            // A read for another repository is abandoned; its result is
+            // dropped when it arrives.
+            let (sender, receiver) = mpsc::channel();
+            let target = path.clone();
+            thread::spawn(move || {
+                let text = git::preview(&target)
+                    .unwrap_or_else(|error| format!("Cannot preview repository: {error}"));
+                let _ = sender.send(text);
+            });
+            self.preview_job = Some((path, receiver));
+        }
     }
 
     fn filter(&mut self, selected: Option<PathBuf>) {
@@ -269,7 +463,7 @@ impl Dashboard {
         if self.preview_area.contains(position) {
             if wheel == 0 && !self.preview_focus {
                 self.focus_preview();
-            } else if self.preview_focus {
+            } else if self.changes_shown {
                 self.diff_offset = self.diff_offset.saturating_add_signed(wheel as isize * 3);
             } else {
                 self.preview_offset = self.preview_offset.saturating_add_signed(wheel * 3);
@@ -302,37 +496,85 @@ impl Dashboard {
     }
 
     /// Move into the preview and list the selected repository's changes,
-    /// as if it were open.
+    /// as if it were open. The view stays when focus returns to the list.
     fn focus_preview(&mut self) {
-        let Some(path) = self.selected().map(|repo| repo.path.clone()) else {
+        if self.selected().is_none() {
+            return;
+        }
+        self.changes_shown = true;
+        self.preview_focus = true;
+        self.sync_changes();
+    }
+
+    /// Close the changes view and show the plain repository preview again.
+    fn hide_changes(&mut self) {
+        self.changes_shown = false;
+        self.preview_focus = false;
+    }
+
+    /// Reload the changed files when the selected repository differs from
+    /// the one they were read from.
+    fn sync_changes(&mut self) {
+        let path = self.selected().map(|repo| repo.path.clone());
+        if path == self.changes_repo {
+            return;
+        }
+        self.changes_repo.clone_from(&path);
+        self.changes.clear();
+        self.change_nav = Navigation::default();
+        self.diff_offset = 0;
+        let Some(path) = path else {
+            self.change_diff = vec!["Select a repository".into()];
             return;
         };
-        self.changes = match git::status(&path, true) {
-            Ok(status) => status
-                .changes
-                .iter()
-                .map(|change| {
-                    (
-                        format!("{}{}", change.index, change.working),
-                        change.path.to_string_lossy().into_owned(),
-                        change.untracked(),
-                    )
-                })
-                .collect(),
+        match git::status(&path, true) {
+            Ok(status) => {
+                self.changes = status
+                    .changes
+                    .iter()
+                    .map(|change| {
+                        (
+                            format!("{}{}", change.index, change.working),
+                            change.path.to_string_lossy().into_owned(),
+                            change.untracked(),
+                        )
+                    })
+                    .collect();
+            }
             Err(error) => {
-                self.notice = Some(format!("Cannot read changes: {error}"));
+                self.change_diff = vec![format!("Cannot read changes: {error}")];
                 return;
             }
-        };
+        }
         // A root entry first, like the repository's file tree: it shows
         // every change at once.
         if !self.changes.is_empty() {
             self.changes.insert(0, ("▼".into(), "/".into(), false));
         }
-        self.preview_focus = true;
-        self.change_nav = Navigation::default();
         self.change_nav.select(0, self.changes.len());
         self.load_change_diff();
+    }
+
+    /// The key after `Ctrl+W`: `l` focuses the changes on the right, `h` the
+    /// repository list, and `w`, `Ctrl+W` or `p` switch between them.
+    fn window_command(&mut self, key: KeyEvent) {
+        let command = if control(key, 'w') {
+            Some('w')
+        } else {
+            match key.code {
+                KeyCode::Left => Some('h'),
+                KeyCode::Right => Some('l'),
+                _ => crate::typed_character(key),
+            }
+        };
+        match command {
+            Some('l') => self.focus_preview(),
+            Some('h') => self.preview_focus = false,
+            Some('w' | 'W' | 'p') if self.preview_focus => self.preview_focus = false,
+            Some('w' | 'W' | 'p') => self.focus_preview(),
+            Some('c' | 'q') => self.hide_changes(),
+            _ => {}
+        }
     }
 
     /// The selected file's staged and unstaged changes against HEAD (or the
@@ -374,14 +616,26 @@ impl Dashboard {
     /// Keys while the preview has focus; `None` lets the dashboard handle
     /// the key (Enter opens the repository, Ctrl shortcuts still work).
     fn handle_preview(&mut self, key: KeyEvent) -> Option<Action> {
-        let page = self.diff_page.max(1);
+        // A count typed before a scroll key multiplies it (`12J`).
+        let scrolls = matches!(crate::typed_character(key), Some('J' | 'K'))
+            || matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+            || control(key, 'd')
+            || control(key, 'u');
+        let count = if scrolls {
+            self.change_nav.count.take().unwrap_or(1)
+        } else {
+            1
+        };
+        let page = self.diff_page.max(1).saturating_mul(count);
+        let step = 3usize.saturating_mul(count);
         match (key.code, crate::typed_character(key)) {
-            (KeyCode::Left | KeyCode::Esc | KeyCode::Tab, _) | (_, Some('h' | 'q')) => {
-                self.preview_focus = false;
+            (KeyCode::Left | KeyCode::Tab | KeyCode::BackTab, _) | (_, Some('h')) => {
+                self.preview_focus = false
             }
+            (KeyCode::Esc, _) | (_, Some('q')) => self.hide_changes(),
             (_, Some('+')) => self.preview_zoom = !self.preview_zoom,
-            (_, Some('J')) => self.diff_offset = self.diff_offset.saturating_add(3),
-            (_, Some('K')) => self.diff_offset = self.diff_offset.saturating_sub(3),
+            (_, Some('J')) => self.diff_offset = self.diff_offset.saturating_add(step),
+            (_, Some('K')) => self.diff_offset = self.diff_offset.saturating_sub(step),
             (KeyCode::PageDown, _) => self.diff_offset = self.diff_offset.saturating_add(page),
             (KeyCode::PageUp, _) => self.diff_offset = self.diff_offset.saturating_sub(page),
             _ if control(key, 'd') => self.diff_offset = self.diff_offset.saturating_add(page / 2),
@@ -422,6 +676,17 @@ impl Dashboard {
             }
             return Action::Stay;
         }
+        if self.window_prefix {
+            self.window_prefix = false;
+            self.notice = None;
+            self.window_command(key);
+            return Action::Stay;
+        }
+        if control(key, 'w') && !self.searching {
+            self.window_prefix = true;
+            self.notice = Some("Ctrl+W · l changes · h list · w/p switch · c close changes".into());
+            return Action::Stay;
+        }
         if self.preview_focus
             && let Some(action) = self.handle_preview(key)
         {
@@ -433,6 +698,15 @@ impl Dashboard {
         }
         if control(key, 'u') {
             self.start_batch(false);
+            return Action::Stay;
+        }
+        if self.changes_shown && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let page = self.diff_page.max(1);
+            self.diff_offset = if key.code == KeyCode::PageUp {
+                self.diff_offset.saturating_sub(page)
+            } else {
+                self.diff_offset.saturating_add(page)
+            };
             return Action::Stay;
         }
         if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
@@ -490,6 +764,8 @@ impl Dashboard {
         if key.code == KeyCode::Esc {
             if self.searching {
                 self.searching = false;
+            } else if self.changes_shown {
+                self.hide_changes();
             } else if self.query.is_empty() {
                 return Action::Quit;
             } else {
@@ -519,7 +795,7 @@ impl Dashboard {
                 self.query.push(ch);
                 self.filter(None);
             }
-        } else if matches!(key.code, KeyCode::Right | KeyCode::Tab)
+        } else if matches!(key.code, KeyCode::Right | KeyCode::Tab | KeyCode::BackTab)
             || crate::typed_character(key) == Some('l')
         {
             self.focus_preview();
@@ -568,6 +844,7 @@ impl Dashboard {
                 .block(Block::bordered().title("Git batch results · Esc close"))
                 .highlight_symbol("› ")
                 .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+            self.report_nav.set_page(contents.height);
             frame.render_stateful_widget(list, contents, &mut self.report_nav.state);
             return;
         }
@@ -665,9 +942,11 @@ impl Dashboard {
             }))
             .highlight_symbol("› ")
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+            self.nav.set_page(rows.height);
             frame.render_stateful_widget(list, rows, &mut self.nav.state);
         }
-        if self.preview_focus && preview.width > 0 && preview.height > 0 {
+        if self.changes_shown && preview.width > 0 && preview.height > 0 {
+            self.sync_changes();
             self.draw_changes(frame, preview);
         } else if preview.width > 0 && preview.height > 0 {
             self.ensure_preview();
@@ -692,7 +971,11 @@ impl Dashboard {
         let keys = if self.searching {
             " type search · ↑/↓ or ^N/^P move · Enter/Esc normal mode · ^W clear · ^D dirty · ^R refresh"
         } else {
-            " j/k move · l preview changes · + zoom preview · Enter open · / search · ^D dirty · q quit"
+            if self.changes_shown {
+                " j/k move · l focus changes · ^W w switch · Esc close changes · + zoom · Enter open · / search · q quit"
+            } else {
+                " j/k move · l preview changes · ^W l changes · + zoom preview · Enter open · / search · ^D dirty · q quit"
+            }
         };
         let tools = [
             ("Enter open", 0),
@@ -742,7 +1025,11 @@ impl Dashboard {
     /// The focused preview: the repository's changed files on top and the
     /// selected file's diff below.
     fn draw_changes(&mut self, frame: &mut Frame, area: Rect) {
-        let focus = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+        let focus = if self.preview_focus {
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::DarkGray)
+        };
         // Zoomed (or wide enough), files sit on the left and the diff on the
         // right, like the repository view; otherwise files stack above.
         let [files, diff] = if self.preview_zoom || area.width >= 140 {
@@ -776,11 +1063,16 @@ impl Dashboard {
                 ]))
             })
             .collect();
+        let keys = if self.preview_focus {
+            "j/k file · h list · Esc close · + zoom · Enter open"
+        } else {
+            "l focus · Esc close"
+        };
         let title = if items.is_empty() {
-            format!("{name} · no changes · h back")
+            format!("{name} · no changes · {keys}")
         } else {
             format!(
-                "{name} · {} changed · j/k file · h back · + zoom · Enter open",
+                "{name} · {} changed · {keys}",
                 self.changes.len().saturating_sub(1)
             )
         };
@@ -788,6 +1080,7 @@ impl Dashboard {
             .block(Block::bordered().border_style(focus).title(title))
             .highlight_symbol("› ")
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        self.change_nav.set_page(files.height);
         frame.render_stateful_widget(list, files, &mut self.change_nav.state);
         self.diff_page = usize::from(diff.height.saturating_sub(2)).max(1);
         let rows = git::diff_lines(
