@@ -153,16 +153,32 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Merge conflicts",
-        place: "Enter on a conflicted file",
+        place: "Enter on a conflicted file: the whole file, each conflict inline",
         keys: &[
-            ("j / k", "Previous / next conflict"),
+            ("j / k, n / N", "Next / previous conflict"),
+            (
+                "h / l, ← / →",
+                "Highlight the current, base, or incoming side",
+            ),
+            (
+                "Space",
+                "Keep the highlighted side and go to the next conflict",
+            ),
             (
                 "o / t / b",
-                "Keep ours (current) / theirs (incoming) / both",
+                "Keep current (ours) / incoming (theirs) / both",
             ),
-            ("u", "Clear the choice"),
-            ("Enter", "Save once every conflict has a choice"),
-            ("Esc", "Leave without saving"),
+            ("r", "Keep both, incoming first"),
+            ("a / x", "Keep the base (diff3 markers) / drop both sides"),
+            ("O / T", "Keep current / incoming for every conflict"),
+            ("u / U", "Undecide this conflict / every conflict"),
+            ("z", "Undo the last choice"),
+            ("Tab", "Switch between the whole file and side by side"),
+            ("J / K, PgUp / PgDn", "Scroll"),
+            ("e", "Save the choices, then edit the file in your editor"),
+            ("M", "Open git mergetool on the file"),
+            ("Enter", "Save the choices; staged once no conflict is left"),
+            ("Esc", "Leave (twice when choices are unsaved)"),
         ],
     },
     Section {

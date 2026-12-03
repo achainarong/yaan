@@ -1,3 +1,8 @@
+//! The merge conflict editor: Enter on a conflicted file shows the whole
+//! file with each conflict inline, lets you keep the current side, the
+//! incoming side, both, the base, or neither for every conflict, and saves
+//! the choices made so far (conflicts left undecided keep their markers).
+
 use std::{
     fs,
     io::{self, Write},
@@ -5,27 +10,144 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    widgets::{Block, Paragraph},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::Paragraph,
 };
 
 use crate::{Navigation, git, typed_character};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Choice {
+    /// Our side (HEAD).
     Current,
+    /// Their side (the branch or commit being merged, picked, or rebased).
     Incoming,
+    /// Current, then incoming.
     Both,
+    /// Incoming, then current.
+    BothReversed,
+    /// The common ancestor (only with diff3/zdiff3 markers).
+    Base,
+    /// Drop the whole conflict.
+    Neither,
+}
+
+impl Choice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Current => "kept current",
+            Self::Incoming => "kept incoming",
+            Self::Both => "kept both (current first)",
+            Self::BothReversed => "kept both (incoming first)",
+            Self::Base => "kept base",
+            Self::Neither => "dropped both sides",
+        }
+    }
+
+    /// The parts of the hunk the choice keeps, in order.
+    fn sides(self) -> &'static [Side] {
+        match self {
+            Self::Current => &[Side::Current],
+            Self::Incoming => &[Side::Incoming],
+            Self::Both => &[Side::Current, Side::Incoming],
+            Self::BothReversed => &[Side::Incoming, Side::Current],
+            Self::Base => &[Side::Base],
+            Self::Neither => &[],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Side {
+    Current,
+    Base,
+    Incoming,
+}
+
+impl Side {
+    fn color(self) -> Color {
+        match self {
+            Self::Current => Color::Green,
+            Self::Base => Color::Magenta,
+            Self::Incoming => Color::LightBlue,
+        }
+    }
+
+    fn choice(self) -> Choice {
+        match self {
+            Self::Current => Choice::Current,
+            Self::Base => Choice::Base,
+            Self::Incoming => Choice::Incoming,
+        }
+    }
 }
 
 struct Hunk {
+    /// From the `<<<<<<<` line through the `>>>>>>>` line.
     marked: Range<usize>,
     current: Range<usize>,
+    /// The `|||||||` section of diff3/zdiff3 markers.
+    base: Option<Range<usize>>,
     incoming: Range<usize>,
+    /// What follows `<<<<<<<` and `>>>>>>>`, such as `HEAD` and a branch.
+    current_label: String,
+    incoming_label: String,
     choice: Option<Choice>,
+}
+
+impl Hunk {
+    fn range(&self, side: Side) -> Option<Range<usize>> {
+        match side {
+            Side::Current => Some(self.current.clone()),
+            Side::Base => self.base.clone(),
+            Side::Incoming => Some(self.incoming.clone()),
+        }
+    }
+
+    fn sides(&self) -> Vec<Side> {
+        let mut sides = vec![Side::Current];
+        if self.base.is_some() {
+            sides.push(Side::Base);
+        }
+        sides.push(Side::Incoming);
+        sides
+    }
+}
+
+/// One row of the whole-file view.
+enum Row {
+    /// A line outside every conflict.
+    Text(Range<usize>),
+    /// A conflict marker line, or the note shown above a decided conflict.
+    Marker { hunk: usize, text: String },
+    /// A line of one side of an undecided conflict.
+    Side {
+        hunk: usize,
+        side: Side,
+        line: Range<usize>,
+    },
+    /// A line a decision keeps.
+    Kept {
+        hunk: usize,
+        side: Side,
+        line: Range<usize>,
+    },
+}
+
+impl Row {
+    fn hunk(&self) -> Option<usize> {
+        match self {
+            Self::Text(_) => None,
+            Self::Marker { hunk, .. } | Self::Side { hunk, .. } | Self::Kept { hunk, .. } => {
+                Some(*hunk)
+            }
+        }
+    }
 }
 
 pub struct Conflict {
@@ -34,13 +156,39 @@ pub struct Conflict {
     index_entries: Vec<u8>,
     hunks: Vec<Hunk>,
     nav: Navigation,
-    offset: u16,
+    /// The side of the selected conflict that Space keeps.
+    side: Side,
+    /// Earlier choices, newest last, for `z`; one entry per key press.
+    history: Vec<Vec<(usize, Option<Choice>)>>,
+    /// Side by side (Tab) instead of the whole file.
+    split: bool,
+    rows: Vec<Row>,
+    /// First row of each conflict in `rows`.
+    starts: Vec<usize>,
+    offset: usize,
+    /// Scroll the selected conflict into view at the next draw.
+    follow: bool,
+    /// Esc was pressed once with unsaved choices.
+    confirm_close: bool,
+    notice: Option<String>,
 }
 
 pub enum Action {
     Stay,
     Close,
     Save,
+    /// Save any choices, then open the file in the editor.
+    Edit,
+    /// Run `git mergetool` on the file.
+    MergeTool,
+}
+
+/// What a save wrote.
+pub struct Saved {
+    pub original: Vec<u8>,
+    pub written: Vec<u8>,
+    /// Conflicts still marked in the file.
+    pub remaining: usize,
 }
 
 impl Conflict {
@@ -67,45 +215,81 @@ impl Conflict {
         let hunks = parse_hunks(&original, width)?;
         if hunks.is_empty() {
             return Err(io::Error::other(
-                "No inline conflicts remain; stage the file after reviewing it",
+                "No conflict markers remain; stage the file after reviewing it",
             ));
         }
+        Ok(Self::new(path.to_owned(), original, index_entries, hunks))
+    }
+
+    fn new(path: PathBuf, original: Vec<u8>, index_entries: Vec<u8>, hunks: Vec<Hunk>) -> Self {
         let mut nav = Navigation::default();
         nav.select(0, hunks.len());
-        Ok(Self {
-            path: path.to_owned(),
+        let mut conflict = Self {
+            path,
             original,
             index_entries,
             hunks,
             nav,
+            side: Side::Current,
+            history: Vec::new(),
+            split: false,
+            rows: Vec::new(),
+            starts: Vec::new(),
             offset: 0,
-        })
+            follow: true,
+            confirm_close: false,
+            notice: None,
+        };
+        conflict.layout();
+        conflict
     }
 
-    fn resolved_contents(&self) -> io::Result<Vec<u8>> {
+    fn selected(&self) -> usize {
+        self.nav.state.selected().unwrap_or_default()
+    }
+
+    fn decided(&self) -> usize {
+        self.hunks
+            .iter()
+            .filter(|hunk| hunk.choice.is_some())
+            .count()
+    }
+
+    /// Whether any conflict has a choice that is not saved yet.
+    pub fn dirty(&self) -> bool {
+        self.decided() > 0
+    }
+
+    /// The file with every decided conflict replaced by its choice and the
+    /// undecided ones left as they are, markers included.
+    fn resolved_contents(&self) -> Vec<u8> {
         let mut output = Vec::with_capacity(self.original.len());
         let mut previous = 0;
         for hunk in &self.hunks {
-            let choice = hunk
-                .choice
-                .ok_or_else(|| io::Error::other("Choose a resolution for every conflict first"))?;
             output.extend_from_slice(&self.original[previous..hunk.marked.start]);
-            if matches!(choice, Choice::Current | Choice::Both) {
-                output.extend_from_slice(&self.original[hunk.current.clone()]);
-            }
-            if matches!(choice, Choice::Incoming | Choice::Both) {
-                output.extend_from_slice(&self.original[hunk.incoming.clone()]);
+            match hunk.choice {
+                None => output.extend_from_slice(&self.original[hunk.marked.clone()]),
+                Some(choice) => {
+                    for &side in choice.sides() {
+                        if let Some(range) = hunk.range(side) {
+                            output.extend_from_slice(&self.original[range]);
+                        }
+                    }
+                }
             }
             previous = hunk.marked.end;
         }
         output.extend_from_slice(&self.original[previous..]);
-        Ok(output)
+        output
     }
 
-    /// Write the chosen resolution, returning the conflicted bytes it
-    /// replaced and the bytes written, so the resolution can be undone.
-    pub fn save(&self, root: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
-        let resolution = self.resolved_contents()?;
+    /// Write the choices made so far, returning what the file held before
+    /// so the save can be undone.
+    pub fn save(&self, root: &Path) -> io::Result<Saved> {
+        if !self.dirty() {
+            return Err(io::Error::other("Choose a side for a conflict first"));
+        }
+        let resolution = self.resolved_contents();
         let target = worktree_file(root, &self.path)?;
         let directory = target
             .parent()
@@ -123,102 +307,445 @@ impl Conflict {
         }
         temp.as_file().set_permissions(metadata.permissions())?;
         temp.persist(target).map_err(|error| error.error)?;
-        Ok((self.original.clone(), resolution))
+        Ok(Saved {
+            original: self.original.clone(),
+            written: resolution,
+            remaining: self.hunks.len() - self.decided(),
+        })
     }
 
-    /// The wheel scrolls both sides of the conflict.
+    /// The wheel scrolls the view.
     pub fn scroll(&mut self, lines: i16) {
-        self.offset = self.offset.saturating_add_signed(lines);
+        self.follow = false;
+        self.offset = self.offset.saturating_add_signed(isize::from(lines));
+    }
+
+    /// Record and apply choices for several conflicts as one undo step.
+    fn choose(&mut self, changes: Vec<(usize, Option<Choice>)>) {
+        let previous: Vec<_> = changes
+            .iter()
+            .map(|&(index, _)| (index, self.hunks[index].choice))
+            .collect();
+        if changes
+            .iter()
+            .zip(&previous)
+            .all(|(change, before)| change.1 == before.1)
+        {
+            return;
+        }
+        for (index, choice) in changes {
+            self.hunks[index].choice = choice;
+        }
+        self.history.push(previous);
+        self.layout();
+    }
+
+    /// After deciding the selected conflict, move to the next undecided one.
+    fn advance(&mut self) {
+        let len = self.hunks.len();
+        let current = self.selected();
+        if let Some(next) = (1..len)
+            .map(|step| (current + step) % len)
+            .find(|&index| self.hunks[index].choice.is_none())
+        {
+            self.select(next);
+        }
+    }
+
+    fn select(&mut self, index: usize) {
+        self.nav.select(index, self.hunks.len());
+        let sides = self.hunks[self.selected()].sides();
+        if !sides.contains(&self.side) {
+            self.side = Side::Current;
+        }
+        self.follow = true;
+    }
+
+    fn move_side(&mut self, forward: bool) {
+        let sides = self.hunks[self.selected()].sides();
+        let position = sides
+            .iter()
+            .position(|&side| side == self.side)
+            .unwrap_or_default();
+        let next = if forward {
+            (position + 1).min(sides.len() - 1)
+        } else {
+            position.saturating_sub(1)
+        };
+        self.side = sides[next];
     }
 
     pub fn handle(&mut self, key: KeyEvent) -> Action {
+        let confirm_close = std::mem::take(&mut self.confirm_close);
+        self.notice = None;
+        let index = self.selected();
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
+            KeyCode::Esc if self.dirty() && !confirm_close => {
+                self.confirm_close = true;
+                self.notice = Some(format!(
+                    "{} unsaved choice(s): Esc again to discard them, Enter to save",
+                    self.decided()
+                ));
+            }
             KeyCode::Esc => return Action::Close,
             KeyCode::Enter => return Action::Save,
-            KeyCode::PageUp => self.offset = self.offset.saturating_sub(12),
-            KeyCode::PageDown => self.offset = self.offset.saturating_add(12),
-            _ => {
-                let choice = match typed_character(key) {
-                    Some('o') => Some(Choice::Current),
-                    Some('t') => Some(Choice::Incoming),
-                    Some('b') => Some(Choice::Both),
-                    Some('u') => None,
-                    _ => {
-                        if self.nav.handle(key, self.hunks.len()) {
-                            self.offset = 0;
-                        }
-                        return Action::Stay;
-                    }
-                };
-                let index = self.nav.state.selected().unwrap_or_default();
-                self.hunks[index].choice = choice;
+            KeyCode::Tab => {
+                self.split = !self.split;
+                self.follow = true;
             }
+            KeyCode::Left => self.move_side(false),
+            KeyCode::Right => self.move_side(true),
+            KeyCode::PageUp => self.scroll(-12),
+            KeyCode::PageDown => self.scroll(12),
+            KeyCode::Char('u') if control => self.scroll(-12),
+            KeyCode::Char('d') if control => self.scroll(12),
+            _ => match typed_character(key) {
+                Some('h') => self.move_side(false),
+                Some('l') => self.move_side(true),
+                Some('J') => self.scroll(1),
+                Some('K') => self.scroll(-1),
+                Some('n') => self.select((index + 1) % self.hunks.len()),
+                Some('N' | 'p') => {
+                    self.select((index + self.hunks.len() - 1) % self.hunks.len());
+                }
+                Some(character @ (' ' | 'o' | 't' | 'b' | 'r' | 'a' | 'x')) => {
+                    let choice = match character {
+                        ' ' => self.side.choice(),
+                        'o' => Choice::Current,
+                        't' => Choice::Incoming,
+                        'b' => Choice::Both,
+                        'r' => Choice::BothReversed,
+                        'a' => Choice::Base,
+                        _ => Choice::Neither,
+                    };
+                    if choice == Choice::Base && self.hunks[index].base.is_none() {
+                        self.notice = Some(
+                            "No base in these markers; set merge.conflictStyle to zdiff3 to see it"
+                                .into(),
+                        );
+                    } else {
+                        self.choose(vec![(index, Some(choice))]);
+                        self.advance();
+                    }
+                }
+                Some(character @ ('O' | 'T')) => {
+                    let choice = if character == 'O' {
+                        Choice::Current
+                    } else {
+                        Choice::Incoming
+                    };
+                    self.choose((0..self.hunks.len()).map(|i| (i, Some(choice))).collect());
+                }
+                Some('u') => self.choose(vec![(index, None)]),
+                Some('U') => self.choose((0..self.hunks.len()).map(|i| (i, None)).collect()),
+                Some('z') => match self.history.pop() {
+                    Some(previous) => {
+                        let first = previous.first().map(|&(i, _)| i);
+                        for (i, choice) in previous {
+                            self.hunks[i].choice = choice;
+                        }
+                        self.layout();
+                        if let Some(first) = first.filter(|_| self.hunks.len() > 1) {
+                            self.select(first);
+                        }
+                    }
+                    None => self.notice = Some("Nothing to undo".into()),
+                },
+                Some('e') => return Action::Edit,
+                Some('M') if self.dirty() => {
+                    self.notice = Some(
+                        "Save (Enter) or clear (U) your choices before opening the merge tool"
+                            .into(),
+                    );
+                }
+                Some('M') => return Action::MergeTool,
+                _ => {
+                    if self.nav.handle(key, self.hunks.len()) {
+                        self.select(self.selected());
+                    }
+                }
+            },
         }
         Action::Stay
     }
 
+    /// Rebuild the rows of the whole-file view after a choice changed.
+    fn layout(&mut self) {
+        let mut rows = Vec::new();
+        let mut starts = Vec::with_capacity(self.hunks.len());
+        let mut previous = 0;
+        let lines = |range: Range<usize>| line_ranges(&self.original, range).into_iter();
+        for (number, hunk) in self.hunks.iter().enumerate() {
+            rows.extend(lines(previous..hunk.marked.start).map(Row::Text));
+            starts.push(rows.len());
+            match hunk.choice {
+                Some(choice) => {
+                    rows.push(Row::Marker {
+                        hunk: number,
+                        text: format!("✓ {} · u to undecide", choice.label()),
+                    });
+                    for &side in choice.sides() {
+                        if let Some(range) = hunk.range(side) {
+                            rows.extend(lines(range).map(|line| Row::Kept {
+                                hunk: number,
+                                side,
+                                line,
+                            }));
+                        }
+                    }
+                }
+                None => {
+                    rows.push(Row::Marker {
+                        hunk: number,
+                        text: format!("<<<<<<< current · {}", hunk.current_label),
+                    });
+                    rows.extend(lines(hunk.current.clone()).map(|line| Row::Side {
+                        hunk: number,
+                        side: Side::Current,
+                        line,
+                    }));
+                    if let Some(base) = hunk.base.clone() {
+                        rows.push(Row::Marker {
+                            hunk: number,
+                            text: "||||||| base".into(),
+                        });
+                        rows.extend(lines(base).map(|line| Row::Side {
+                            hunk: number,
+                            side: Side::Base,
+                            line,
+                        }));
+                    }
+                    rows.push(Row::Marker {
+                        hunk: number,
+                        text: "=======".into(),
+                    });
+                    rows.extend(lines(hunk.incoming.clone()).map(|line| Row::Side {
+                        hunk: number,
+                        side: Side::Incoming,
+                        line,
+                    }));
+                    rows.push(Row::Marker {
+                        hunk: number,
+                        text: format!(">>>>>>> incoming · {}", hunk.incoming_label),
+                    });
+                }
+            }
+            previous = hunk.marked.end;
+        }
+        rows.extend(lines(previous..self.original.len()).map(Row::Text));
+        self.rows = rows;
+        self.starts = starts;
+    }
+
+    fn text(&self, line: &Range<usize>) -> String {
+        let text = String::from_utf8_lossy(&self.original[line.clone()]);
+        let text = text.trim_end_matches(['\n', '\r']).replace('\t', "    ");
+        git::label(&text)
+    }
+
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
-        let index = self.nav.state.selected().unwrap_or_default();
-        let hunk = &self.hunks[index];
-        let resolved = self
-            .hunks
-            .iter()
-            .filter(|hunk| hunk.choice.is_some())
-            .count();
-        let [title, body, guide] = Layout::vertical([
+        let theme = crate::theme::get();
+        let index = self.selected();
+        let [title, body, notice, guide] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
             Constraint::Length(1),
+            Constraint::Length(1),
         ])
         .areas(area);
-        let [current, incoming] =
-            Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(body);
-        let choice = match hunk.choice {
-            None => "undecided",
-            Some(Choice::Current) => "current",
-            Some(Choice::Incoming) => "incoming",
-            Some(Choice::Both) => "both",
+        let hunk = &self.hunks[index];
+        let state = match hunk.choice {
+            None => "undecided".to_owned(),
+            Some(choice) => choice.label().to_owned(),
         };
+        let left = self.hunks.len() - self.decided();
         frame.render_widget(
-            Paragraph::new(format!(
-                " Resolve {} · hunk {}/{} · {choice} · {resolved} chosen",
-                git::label(&self.path.to_string_lossy()),
-                index + 1,
-                self.hunks.len(),
-            )),
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!(" Resolve {} ", git::label(&self.path.to_string_lossy())),
+                    Style::new().add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!(
+                    "· conflict {}/{} · {state} · {left} undecided",
+                    index + 1,
+                    self.hunks.len(),
+                )),
+                Span::styled(
+                    if self.dirty() { " · unsaved" } else { "" },
+                    Style::new().fg(Color::Yellow),
+                ),
+            ])),
             title,
         );
-        let max_lines = [&hunk.current, &hunk.incoming]
-            .into_iter()
-            .map(|range| {
-                self.original[range.clone()]
-                    .split_inclusive(|&byte| byte == b'\n')
-                    .count()
-            })
-            .max()
-            .unwrap_or_default();
-        let max_offset = max_lines.saturating_sub(usize::from(body.height.saturating_sub(2)));
-        self.offset = self
-            .offset
-            .min(u16::try_from(max_offset).unwrap_or(u16::MAX));
-        for (area, title, range) in [
-            (current, " Current (ours) ", &hunk.current),
-            (incoming, " Incoming (theirs) ", &hunk.incoming),
-        ] {
-            let text = String::from_utf8_lossy(&self.original[range.clone()]);
-            let text = text.lines().map(git::label).collect::<Vec<_>>().join("\n");
-            frame.render_widget(
-                Paragraph::new(text)
-                    .scroll((self.offset, 0))
-                    .block(Block::bordered().title(title)),
-                area,
-            );
+        if self.split {
+            self.draw_split(frame, body);
+        } else {
+            self.draw_file(frame, body);
         }
+        let notice_text = self.notice.clone().unwrap_or_else(|| {
+            let side = match self.side {
+                Side::Current => "current",
+                Side::Base => "base",
+                Side::Incoming => "incoming",
+            };
+            format!(" Space keeps the highlighted side ({side})")
+        });
+        let notice_style = if self.notice.is_some() {
+            Style::new().fg(Color::Yellow)
+        } else {
+            theme.options_text
+        };
         frame.render_widget(
-            Paragraph::new(" j/k hunk · o current · t incoming · b both · u clear choice · Enter save · Esc cancel"),
+            Paragraph::new(format!(" {}", notice_text.trim_start())).style(notice_style),
+            notice,
+        );
+        frame.render_widget(
+            Paragraph::new(
+                " j/k conflict · h/l side · Space pick · o/t/b current/incoming/both · O/T all · z undo · Tab split · e edit · Enter save · ? keys",
+            )
+            .style(theme.options_text),
             guide,
         );
     }
+
+    fn draw_file(&mut self, frame: &mut Frame, area: Rect) {
+        let theme = crate::theme::get();
+        let block = theme
+            .block()
+            .border_style(theme.border_style(true, false))
+            .title(" Merged file ");
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let height = usize::from(inner.height);
+        let index = self.selected();
+        if self.follow {
+            self.follow = false;
+            let start = self.starts.get(index).copied().unwrap_or_default();
+            self.offset = start.saturating_sub(height / 3);
+        }
+        self.offset = self.offset.min(self.rows.len().saturating_sub(height));
+        let lines: Vec<Line> = self
+            .rows
+            .iter()
+            .skip(self.offset)
+            .take(height)
+            .map(|row| {
+                let selected = row.hunk() == Some(index);
+                let gutter = |side: Option<Side>| {
+                    let color = side.map_or(Color::DarkGray, Side::color);
+                    let mark = match (selected, side) {
+                        (true, Some(side)) if side == self.side => "▶ ",
+                        (true, _) => "┃ ",
+                        _ => "│ ",
+                    };
+                    Span::styled(mark, Style::new().fg(color))
+                };
+                match row {
+                    Row::Text(line) => {
+                        Line::from(vec![Span::raw("  "), Span::raw(self.text(line))])
+                    }
+                    Row::Marker { text, hunk } => {
+                        let decided = self.hunks[*hunk].choice.is_some();
+                        let mut style = Style::new().fg(Color::DarkGray);
+                        if selected {
+                            style = style.fg(Color::Yellow).add_modifier(Modifier::BOLD);
+                        }
+                        if decided {
+                            style = style.add_modifier(Modifier::ITALIC);
+                        }
+                        Line::from(vec![gutter(None), Span::styled(git::label(text), style)])
+                    }
+                    Row::Side { side, line, .. } => {
+                        let mut style = Style::new().fg(side.color());
+                        if selected && *side == self.side {
+                            style = style.add_modifier(Modifier::BOLD);
+                        } else if selected {
+                            style = style.add_modifier(Modifier::DIM);
+                        }
+                        Line::from(vec![
+                            gutter(Some(*side)),
+                            Span::styled(self.text(line), style),
+                        ])
+                    }
+                    Row::Kept { side, line, .. } => Line::from(vec![
+                        Span::styled(
+                            if selected { "┃ " } else { "✓ " },
+                            Style::new().fg(side.color()),
+                        ),
+                        Span::raw(self.text(line)),
+                    ]),
+                }
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_split(&mut self, frame: &mut Frame, area: Rect) {
+        let theme = crate::theme::get();
+        let hunk = &self.hunks[self.selected()];
+        let sides = if area.width >= 120 {
+            hunk.sides()
+        } else {
+            vec![Side::Current, Side::Incoming]
+        };
+        let areas = Layout::horizontal(vec![Constraint::Fill(1); sides.len()]).split(area);
+        let height = usize::from(area.height.saturating_sub(2));
+        let max_lines = sides
+            .iter()
+            .filter_map(|&side| hunk.range(side))
+            .map(|range| line_ranges(&self.original, range).len())
+            .max()
+            .unwrap_or_default();
+        if self.follow {
+            self.follow = false;
+            self.offset = 0;
+        }
+        self.offset = self.offset.min(max_lines.saturating_sub(height));
+        for (&side, &area) in sides.iter().zip(areas.iter()) {
+            let name = match side {
+                Side::Current => format!(" Current · {} ", hunk.current_label),
+                Side::Base => " Base ".to_owned(),
+                Side::Incoming => format!(" Incoming · {} ", hunk.incoming_label),
+            };
+            let highlighted = side == self.side;
+            let border = if highlighted {
+                Style::new().fg(side.color()).add_modifier(Modifier::BOLD)
+            } else {
+                theme.inactive_border
+            };
+            let text: Vec<Line> = hunk
+                .range(side)
+                .map(|range| line_ranges(&self.original, range))
+                .unwrap_or_default()
+                .iter()
+                .skip(self.offset)
+                .map(|line| Line::styled(self.text(line), Style::new().fg(side.color())))
+                .collect();
+            frame.render_widget(
+                Paragraph::new(text).block(
+                    theme
+                        .block()
+                        .border_style(border)
+                        .title(Span::styled(name, border)),
+                ),
+                area,
+            );
+        }
+    }
+}
+
+/// The byte ranges of the lines in `range`, newlines included.
+fn line_ranges(bytes: &[u8], range: Range<usize>) -> Vec<Range<usize>> {
+    let mut end = range.start;
+    bytes[range]
+        .split_inclusive(|&byte| byte == b'\n')
+        .map(|line| {
+            let start = end;
+            end += line.len();
+            start..end
+        })
+        .collect()
 }
 
 /// Put a saved resolution back into conflict: restore the unmerged index
@@ -288,12 +815,16 @@ fn worktree_file(root: &Path, path: &Path) -> io::Result<PathBuf> {
 fn parse_hunks(bytes: &[u8], width: usize) -> io::Result<Vec<Hunk>> {
     struct Open {
         start: usize,
+        current_label: String,
         current_start: usize,
         current_end: Option<usize>,
+        base_start: Option<usize>,
+        divider: Option<usize>,
         incoming_start: Option<usize>,
     }
     let invalid =
         || io::Error::other("Incomplete or nested conflict markers; use an external merge tool");
+    let label = |rest: &[u8]| String::from_utf8_lossy(rest).trim().to_owned();
     let mut hunks = Vec::new();
     let mut open: Option<Open> = None;
     let mut end = 0;
@@ -317,21 +848,38 @@ fn parse_hunks(bytes: &[u8], width: usize) -> io::Result<Vec<Hunk>> {
             (b'<', None) => {
                 open = Some(Open {
                     start,
+                    current_label: label(rest),
                     current_start: end,
                     current_end: None,
+                    base_start: None,
+                    divider: None,
                     incoming_start: None,
                 })
             }
-            (b'|', Some(hunk)) if hunk.current_end.is_none() => hunk.current_end = Some(start),
+            (b'|', Some(hunk)) if hunk.current_end.is_none() => {
+                hunk.current_end = Some(start);
+                hunk.base_start = Some(end);
+            }
             (b'=', Some(hunk)) if hunk.incoming_start.is_none() => {
                 hunk.current_end.get_or_insert(start);
+                hunk.divider = Some(start);
                 hunk.incoming_start = Some(end);
             }
             (b'>', Some(hunk)) if hunk.incoming_start.is_some() => {
+                let current_end = hunk.current_end.ok_or_else(invalid)?;
+                let incoming_start = hunk.incoming_start.ok_or_else(invalid)?;
+                // diff3/zdiff3: the base runs from after `|||||||` to `=======`.
+                let base = hunk
+                    .base_start
+                    .zip(hunk.divider)
+                    .map(|(base_start, divider)| base_start..divider);
                 hunks.push(Hunk {
                     marked: hunk.start..end,
-                    current: hunk.current_start..hunk.current_end.ok_or_else(invalid)?,
-                    incoming: hunk.incoming_start.ok_or_else(invalid)?..start,
+                    current: hunk.current_start..current_end,
+                    base,
+                    incoming: incoming_start..start,
+                    current_label: std::mem::take(&mut hunk.current_label),
+                    incoming_label: label(rest),
                     choice: None,
                 });
                 open = None;
@@ -350,26 +898,92 @@ fn parse_hunks(bytes: &[u8], width: usize) -> io::Result<Vec<Hunk>> {
 mod tests {
     use super::*;
 
+    fn conflict(original: &[u8], width: usize) -> Conflict {
+        let hunks = parse_hunks(original, width).unwrap();
+        Conflict::new(PathBuf::from("file"), original.to_vec(), Vec::new(), hunks)
+    }
+
     #[test]
     fn resolves_diff3_without_rewriting_unrelated_bytes() {
         let original = b"start\r\n<<<<<<<<< HEAD\r\ncurrent\r\n||||||||| base\r\nancestor\r\n=========\r\nincoming\r\n>>>>>>>>> other\r\nend";
-        let mut hunks = parse_hunks(original, 9).unwrap();
-        assert_eq!(hunks.len(), 1);
-        assert_eq!(&original[hunks[0].current.clone()], b"current\r\n");
-        assert_eq!(&original[hunks[0].incoming.clone()], b"incoming\r\n");
-        hunks[0].choice = Some(Choice::Both);
-        let conflict = Conflict {
-            path: PathBuf::from("file"),
-            original: original.to_vec(),
-            index_entries: Vec::new(),
-            hunks,
-            nav: Navigation::default(),
-            offset: 0,
-        };
-        assert_eq!(
-            conflict.resolved_contents().unwrap(),
-            b"start\r\ncurrent\r\nincoming\r\nend",
-        );
+        let mut conflict = conflict(original, 9);
+        assert_eq!(conflict.hunks.len(), 1);
+        let hunk = &conflict.hunks[0];
+        assert_eq!(&original[hunk.current.clone()], b"current\r\n");
+        assert_eq!(&original[hunk.base.clone().unwrap()], b"ancestor\r\n");
+        assert_eq!(&original[hunk.incoming.clone()], b"incoming\r\n");
+        assert_eq!(hunk.current_label, "HEAD");
+        assert_eq!(hunk.incoming_label, "other");
+        for (choice, expected) in [
+            (Choice::Both, &b"start\r\ncurrent\r\nincoming\r\nend"[..]),
+            (Choice::BothReversed, b"start\r\nincoming\r\ncurrent\r\nend"),
+            (Choice::Base, b"start\r\nancestor\r\nend"),
+            (Choice::Neither, b"start\r\nend"),
+        ] {
+            conflict.hunks[0].choice = Some(choice);
+            assert_eq!(conflict.resolved_contents(), expected);
+        }
         assert!(parse_hunks(b"<<<<<<< HEAD\ncurrent\n=======\nincoming\n", 7).is_err());
+    }
+
+    #[test]
+    fn saves_partial_choices_and_keeps_undecided_markers() {
+        let original = b"a\n<<<<<<< HEAD\none\n=======\nuno\n>>>>>>> es\nb\n<<<<<<< HEAD\ntwo\n=======\ndos\n>>>>>>> es\nc\n";
+        let mut conflict = conflict(original, 7);
+        assert_eq!(conflict.hunks.len(), 2);
+        assert!(conflict.hunks[0].base.is_none());
+        assert!(!conflict.dirty());
+        // Space keeps the highlighted side and moves to the next conflict.
+        conflict.handle(KeyEvent::from(KeyCode::Char('l')));
+        conflict.handle(KeyEvent::from(KeyCode::Char(' ')));
+        assert_eq!(conflict.hunks[0].choice, Some(Choice::Incoming));
+        assert_eq!(conflict.selected(), 1);
+        assert_eq!(
+            conflict.resolved_contents(),
+            b"a\nuno\nb\n<<<<<<< HEAD\ntwo\n=======\ndos\n>>>>>>> es\nc\n"
+        );
+        // All current, then undo back to the single choice.
+        conflict.handle(KeyEvent::from(KeyCode::Char('O')));
+        assert_eq!(conflict.resolved_contents(), b"a\none\nb\ntwo\nc\n");
+        conflict.handle(KeyEvent::from(KeyCode::Char('z')));
+        assert_eq!(conflict.hunks[0].choice, Some(Choice::Incoming));
+        assert_eq!(conflict.hunks[1].choice, None);
+        // The base is refused without diff3 markers.
+        conflict.handle(KeyEvent::from(KeyCode::Char('a')));
+        assert_eq!(conflict.hunks[1].choice, None);
+        // Esc with unsaved choices asks first.
+        assert!(matches!(
+            conflict.handle(KeyEvent::from(KeyCode::Esc)),
+            Action::Stay
+        ));
+        assert!(matches!(
+            conflict.handle(KeyEvent::from(KeyCode::Esc)),
+            Action::Close
+        ));
+    }
+
+    #[test]
+    fn whole_file_rows_show_decisions_inline() {
+        let original = b"a\n<<<<<<< HEAD\none\n||||||| base\nzero\n=======\nuno\n>>>>>>> es\nb\n";
+        let mut conflict = conflict(original, 7);
+        // a, <<<, one, |||, zero, ===, uno, >>>, b
+        assert_eq!(conflict.rows.len(), 9);
+        conflict.handle(KeyEvent::from(KeyCode::Char('b')));
+        // a, note, one, uno, b
+        assert_eq!(conflict.rows.len(), 5);
+        assert!(matches!(
+            conflict.rows[2],
+            Row::Kept {
+                side: Side::Current,
+                ..
+            }
+        ));
+        assert!(matches!(
+            conflict.rows[3],
+            Row::Kept {
+                side: Side::Incoming,
+                ..
+            }
+        ));
     }
 }

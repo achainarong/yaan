@@ -3402,33 +3402,25 @@ impl Repository {
                     self.conflict = None;
                     self.message = None;
                 }
-                conflicts::Action::Save => match conflict.save(&self.root) {
-                    Ok((original, resolution)) => {
-                        let path = conflict.path.clone();
-                        self.conflict = None;
-                        self.last_resolution = Some((path.clone(), original, resolution));
-                        if self.config.auto_stage_conflicts {
-                            let result = git::literal_command(&self.root)
-                                .args(["add", "--"])
-                                .arg(path)
-                                .output()
-                                .and_then(git::checked)
-                                .map(|_| ())
-                                .map_err(|error| {
-                                    io::Error::other(format!(
-                                        "Resolution saved; staging failed: {error}"
-                                    ))
-                                });
-                            self.finish(result, "Resolved and staged file · d to undo");
-                        } else {
-                            self.finish(
-                                Ok(()),
-                                "Resolution saved; stage the file when ready · d to undo",
-                            );
-                        }
+                conflicts::Action::MergeTool => {
+                    let mut command = git::literal_command(&self.root);
+                    command.args(["mergetool", "--"]).arg(&conflict.path);
+                    self.conflict = None;
+                    self.foreground = Some((command, "Returned from the merge tool".into()));
+                }
+                conflicts::Action::Edit => {
+                    let path = self.root.join(&conflict.path);
+                    if conflict.dirty() && !self.save_conflict() {
+                        return false;
                     }
-                    Err(error) => self.message = Some((error.to_string(), Color::Yellow)),
-                },
+                    self.conflict = None;
+                    let mut command = self.config.editor(&self.root);
+                    command.arg(path);
+                    self.foreground = Some((command, "Returned from editor".into()));
+                }
+                conflicts::Action::Save => {
+                    self.save_conflict();
+                }
             }
             return false;
         }
@@ -4023,6 +4015,52 @@ impl Repository {
                 Color::Green,
             )
         });
+    }
+
+    /// Write the open conflict's choices. Once no conflict is left in the
+    /// file it is staged (unless `autoStageResolvedConflicts` is off) and
+    /// the editor closes; otherwise the editor closes with the markers that
+    /// are left still in the file. Returns whether the save worked.
+    fn save_conflict(&mut self) -> bool {
+        let Some(conflict) = &self.conflict else {
+            return false;
+        };
+        let saved = match conflict.save(&self.root) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.message = Some((error.to_string(), Color::Yellow));
+                return false;
+            }
+        };
+        let path = conflict.path.clone();
+        self.conflict = None;
+        self.last_resolution = Some((path.clone(), saved.original, saved.written));
+        if saved.remaining > 0 {
+            self.finish(
+                Ok(()),
+                &format!(
+                    "Choices saved; {} conflict(s) left · Enter to keep resolving · d to undo",
+                    saved.remaining
+                ),
+            );
+        } else if self.config.auto_stage_conflicts {
+            let result = git::literal_command(&self.root)
+                .args(["add", "--"])
+                .arg(path)
+                .output()
+                .and_then(git::checked)
+                .map(|_| ())
+                .map_err(|error| {
+                    io::Error::other(format!("Resolution saved; staging failed: {error}"))
+                });
+            self.finish(result, "Resolved and staged file · d to undo");
+        } else {
+            self.finish(
+                Ok(()),
+                "Resolution saved; stage the file when ready · d to undo",
+            );
+        }
+        true
     }
 
     /// Undo the last saved conflict resolution and reopen the conflict.

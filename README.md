@@ -164,10 +164,17 @@ use an SSH agent or a credential helper.
   Tab switches between staging and unstaging. `/` searches the patch: Enter
   moves to the first matching line, `n`/`N` (with counts) to the next or
   previous one, and Esc clears the search.
-- **Merge conflicts:** Press Enter on a conflicted file. Use `j`/`k` to move
-  by hunk, `o`/`t`/`b` to choose current, incoming, or both, and `u` to clear
-  a choice. Enter saves once every hunk has a choice; Esc discards the choices.
-  The resolved file is staged by default. Set `autoStageResolvedConflicts:
+- **Merge conflicts:** Press Enter on a conflicted file to open the conflict
+  editor: the whole file with each conflict inline (current in green, base in
+  magenta, incoming in blue). `j`/`k` move between conflicts, `h`/`l` highlight
+  a side and Space keeps it; `o`/`t`/`b` keep current, incoming, or both, `r`
+  both with incoming first, `a` the base (diff3/zdiff3 markers), `x` neither,
+  and `O`/`T` apply current or incoming to every conflict. Decided conflicts
+  show their result in place; `u` undecides one, `z` undoes the last choice,
+  Tab switches to a side-by-side view, `e` saves and opens your editor, and
+  `M` runs `git mergetool`. Enter saves the choices made so far: conflicts
+  left undecided keep their markers, so you can come back to them.
+  Once no conflict is left, the file is staged by default. Set `autoStageResolvedConflicts:
   false` under `git:` in imported YAML to leave staging for later.
   Once the last conflict is staged, confirm or dismiss the prompt to continue
   the Git operation. Changed your mind? `d` in the files window offers

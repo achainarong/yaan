@@ -98,15 +98,25 @@ Enter on a changed file.
 
 ## Merge conflicts
 
-Enter on a conflicted file.
+Enter on a conflicted file: the whole file, each conflict inline.
 
 | Key | Action |
 |---|---|
-| `j / k` | Previous / next conflict |
-| `o / t / b` | Keep ours (current) / theirs (incoming) / both |
-| `u` | Clear the choice |
-| `Enter` | Save once every conflict has a choice |
-| `Esc` | Leave without saving |
+| `j / k, n / N` | Next / previous conflict |
+| `h / l, ← / →` | Highlight the current, base, or incoming side |
+| `Space` | Keep the highlighted side and go to the next conflict |
+| `o / t / b` | Keep current (ours) / incoming (theirs) / both |
+| `r` | Keep both, incoming first |
+| `a / x` | Keep the base (diff3 markers) / drop both sides |
+| `O / T` | Keep current / incoming for every conflict |
+| `u / U` | Undecide this conflict / every conflict |
+| `z` | Undo the last choice |
+| `Tab` | Switch between the whole file and side by side |
+| `J / K, PgUp / PgDn` | Scroll |
+| `e` | Save the choices, then edit the file in your editor |
+| `M` | Open git mergetool on the file |
+| `Enter` | Save the choices; staged once no conflict is left |
+| `Esc` | Leave (twice when choices are unsaved) |
 
 ## Branches window
 
