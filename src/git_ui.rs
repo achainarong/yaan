@@ -1081,6 +1081,9 @@ impl Panel {
     }
 
     fn compute_preview(&self, path: &Path) -> String {
+        // The changed-files summary fits the pane (the last drawn width;
+        // 60 before the first frame).
+        let stat = format!("--stat={}", self.preview_width.max(60));
         let Some(item) = self.selected() else {
             return if self.divergence.is_some() && self.items.is_empty() {
                 "No divergent commits".into()
@@ -1149,6 +1152,10 @@ impl Panel {
                             "--no-show-signature",
                             "--find-renames",
                             "--format=fuller",
+                            // What changed, above the diff.
+                            &stat,
+                            "--compact-summary",
+                            "--patch",
                             id,
                             "--",
                         ]
@@ -1162,6 +1169,8 @@ impl Panel {
                     &["stash", "show"],
                     [
                         "--include-untracked",
+                        &stat,
+                        "--compact-summary",
                         "--patch",
                         "--no-color",
                         "--no-ext-diff",

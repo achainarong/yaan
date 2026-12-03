@@ -1752,6 +1752,49 @@ impl DiffSyntax {
     }
 }
 
+/// A `--stat` row (` src/a.rs | 5 ++---`, ` img.png | Bin 0 -> 12 bytes`)
+/// with its `+`/`-` bar colored, or its closing `N files changed` line.
+/// Commit messages are indented further, so they never match.
+fn stat_line(text: &str) -> Option<ratatui::text::Line<'static>> {
+    use ratatui::{
+        style::{Color, Modifier, Style},
+        text::{Line, Span},
+    };
+    if !text.starts_with(' ') || text.starts_with("  ") {
+        return None;
+    }
+    if text.contains(" changed") && (text.contains(" file changed") || text.contains(" files changed")) {
+        return Some(Line::styled(
+            text.to_owned(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ));
+    }
+    let (path, rest) = text.rsplit_once(" | ")?;
+    let count = rest.trim_start();
+    let digits = count.bytes().take_while(u8::is_ascii_digit).count();
+    let bar = &count[digits..];
+    let binary = count.starts_with("Bin");
+    if !binary && (digits == 0 || !bar.trim_start().bytes().all(|b| matches!(b, b'+' | b'-'))) {
+        return None;
+    }
+    let mut spans = vec![
+        Span::raw(path.to_owned()),
+        Span::styled(" | ", Style::new().fg(Color::DarkGray)),
+    ];
+    if binary {
+        spans.push(Span::styled(rest.to_owned(), Style::new().fg(Color::DarkGray)));
+    } else {
+        let lead = rest.len() - count.len();
+        spans.push(Span::raw(rest[..lead + digits].to_owned()));
+        let bar_text = bar.trim_start();
+        spans.push(Span::raw(bar[..bar.len() - bar_text.len()].to_owned()));
+        let plus = bar_text.bytes().take_while(|b| *b == b'+').count();
+        spans.push(Span::styled(bar_text[..plus].to_owned(), Style::new().fg(Color::Green)));
+        spans.push(Span::styled(bar_text[plus..].to_owned(), Style::new().fg(Color::Red)));
+    }
+    Some(Line::from(spans))
+}
+
 pub fn diff_lines<'a>(
     lines: impl IntoIterator<Item = &'a str>,
     width: u16,
@@ -1789,6 +1832,10 @@ pub fn diff_lines<'a>(
         }
         // Above the first file: a branch's log graph, or `git show`'s header.
         if files == 0 {
+            if let Some(colored) = stat_line(&text) {
+                output.push(colored);
+                continue;
+            }
             if let Some(colored) = crate::log_colors::log_line(&text) {
                 output.push(colored);
                 continue;
@@ -2139,6 +2186,32 @@ mod tests {
             fs::read_to_string(root.join("new")).unwrap(),
             "original data\n"
         );
+    }
+
+    #[test]
+    fn colors_the_stat_summary_but_not_the_message() {
+        let text = |line: &ratatui::text::Line| -> String {
+            line.spans.iter().map(|span| span.content.as_ref()).collect()
+        };
+        let row = stat_line(" src/a.rs (new) |  12 ++++++++----").unwrap();
+        assert_eq!(text(&row), " src/a.rs (new) |  12 ++++++++----");
+        let colored: Vec<_> = row
+            .spans
+            .iter()
+            .filter(|span| span.style.fg.is_some())
+            .map(|span| (span.content.as_ref(), span.style.fg))
+            .collect();
+        assert!(colored.contains(&("++++++++", Some(ratatui::style::Color::Green))));
+        assert!(colored.contains(&("----", Some(ratatui::style::Color::Red))));
+        assert!(stat_line(" img.png | Bin 0 -> 12 bytes").is_some());
+        assert!(stat_line(" src/{a => b}.rs | 0").is_some());
+        assert!(stat_line(" 3 files changed, 10 insertions(+), 2 deletions(-)").is_some());
+        assert!(stat_line(" 1 file changed, 1 deletion(-)").is_some());
+        // Message lines are indented by four spaces.
+        assert!(stat_line("    a | 5 ++").is_none());
+        assert!(stat_line("    1 file changed").is_none());
+        assert!(stat_line(" table | 5 rows").is_none());
+        assert!(stat_line("commit abc").is_none());
     }
 
     #[test]
