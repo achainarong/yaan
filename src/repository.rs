@@ -1459,6 +1459,23 @@ impl Repository {
         }
     }
 
+    /// Scroll the files diff to its next or previous file; false when
+    /// there is none further that way.
+    fn jump_diff_file(&mut self, forward: bool) -> bool {
+        let rows = self
+            .diff_render
+            .rows(self.diff_version, self.diff_width, || {
+                self.diff.iter().map(String::as_str)
+            });
+        match git::file_header_row(rows, self.offset, self.page, forward) {
+            Some(row) => {
+                self.offset = row;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Rows of the rendered diff that contain the search query.
     fn search_matches(&mut self) -> Vec<usize> {
         let Some((query, _)) = &self.diff_search else {
@@ -3941,6 +3958,24 @@ impl Repository {
             if self.change_diff_options(key) {
                 return false;
             }
+            // A folder (or `/`) shows the diff of every file in it: `]`/`[`
+            // scroll to the next or previous file, from the list or the diff.
+            if let Some(forward) = match typed_character(key) {
+                Some(']') => Some(true),
+                Some('[') => Some(false),
+                _ => None,
+            } && self.panel.is_none()
+                && self.focus == FILES
+                && self.files.selected().is_some_and(|row| row.change.is_none())
+            {
+                let count = self.files.nav.count.take().unwrap_or(1).min(1000);
+                for _ in 0..count {
+                    if !self.jump_diff_file(forward) {
+                        break;
+                    }
+                }
+                return false;
+            }
             if self.zoomed_key(key) {
                 return false;
             }
@@ -5178,6 +5213,7 @@ impl Repository {
         } else if self.active_panel().is_some_and(Panel::preview_focused) {
             push(&[
                 "j/k scroll",
+                "]/[ next/prev file",
                 "J/K faster",
                 "/ search",
                 "n/N match",
@@ -5204,6 +5240,9 @@ impl Repository {
             }
             push(&["Space stage", "c commit", "d discard"]);
             push(&operation_keys);
+            if self.files.selected().is_some_and(|row| row.change.is_none()) {
+                push(&["]/[ next/prev file"]);
+            }
             push(&[
                 "a all",
                 "J/K diff",
@@ -6059,6 +6098,60 @@ mod tests {
             assert_eq!(repo.focus, window, "Tab moved to a hidden window");
             assert!(repo.main_focused());
         }
+    }
+
+    #[test]
+    fn brackets_in_a_focused_preview_step_files_then_commits() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        let selected = |repo: &Repository| {
+            repo.active_panel()
+                .and_then(|panel| panel.selected())
+                .map(|item| item.id.clone())
+        };
+        press(&mut repo, KeyCode::Char('j'), KeyModifiers::NONE);
+        press(&mut repo, KeyCode::Char('k'), KeyModifiers::NONE);
+        let first = selected(&repo);
+        assert!(first.is_some());
+        press(&mut repo, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(repo.main_focused());
+        // One file per commit: `]` passes it and goes to the next commit.
+        press(&mut repo, KeyCode::Char(']'), KeyModifiers::NONE);
+        assert!(repo.main_focused(), "focus stays in the preview");
+        assert_ne!(selected(&repo), first, "] went on to the next commit");
+        press(&mut repo, KeyCode::Char('['), KeyModifiers::NONE);
+        assert_eq!(selected(&repo), first, "[ came back");
+    }
+
+    #[test]
+    fn brackets_on_a_folder_scroll_its_diff_file_by_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        std::fs::write(temp.path().join("a"), "one\nmore\n").unwrap();
+        std::fs::write(temp.path().join("b"), "two\nmore\n").unwrap();
+        repo.refresh();
+        press(&mut repo, KeyCode::Char('2'), KeyModifiers::ALT);
+        press(&mut repo, KeyCode::Char('g'), KeyModifiers::NONE);
+        assert!(repo.files.selected().is_some_and(|row| row.change.is_none()));
+        repo.page = 3;
+        let top = |repo: &mut Repository| {
+            let offset = repo.offset;
+            let rows = repo
+                .diff_render
+                .rows(repo.diff_version, repo.diff_width, || {
+                    repo.diff.iter().map(String::as_str)
+                });
+            rows[offset].spans.iter().map(|span| span.content.to_string()).collect::<String>()
+        };
+        assert!(top(&mut repo).starts_with("diff --git a/a"), "{}", top(&mut repo));
+        press(&mut repo, KeyCode::Char(']'), KeyModifiers::NONE);
+        assert!(top(&mut repo).starts_with("diff --git a/b"), "{}", top(&mut repo));
+        press(&mut repo, KeyCode::Char('['), KeyModifiers::NONE);
+        assert!(top(&mut repo).starts_with("diff --git a/a"), "{}", top(&mut repo));
+        assert!(
+            repo.files.selected().is_some_and(|row| row.change.is_none()),
+            "the folder stays selected"
+        );
     }
 
     #[test]

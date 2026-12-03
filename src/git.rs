@@ -1752,6 +1752,32 @@ impl DiffSyntax {
     }
 }
 
+/// The row to scroll to for the next (`forward`) or previous file of a
+/// rendered diff: the next `diff --git` header below the top row `current`,
+/// or the start of this file or the one before. A header near the end can
+/// only scroll as far as the last page (`page` rows), so one already reached
+/// that way counts as passed. `None` when there is no file further that way.
+pub fn file_header_row(
+    rows: &[ratatui::text::Line],
+    current: usize,
+    page: usize,
+    forward: bool,
+) -> Option<usize> {
+    let max = rows.len().saturating_sub(page);
+    let mut headers = rows.iter().enumerate().filter_map(|(index, row)| {
+        let text = row.spans.first().map(|span| span.content.as_ref())?;
+        ["diff --git ", "diff --cc ", "diff --combined "]
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+            .then_some(index.min(max))
+    });
+    if forward {
+        headers.find(|&row| row > current)
+    } else {
+        headers.rfind(|&row| row < current)
+    }
+}
+
 /// A `--stat` row (` src/a.rs | 5 ++---`, ` img.png | Bin 0 -> 12 bytes`)
 /// with its `+`/`-` bar colored, or its closing `N files changed` line.
 /// Commit messages are indented further, so they never match.

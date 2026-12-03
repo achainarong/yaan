@@ -79,6 +79,7 @@ Window 2 (Alt+2).
 | `` ` `` | Tree or flat list |
 | `- / =` | Collapse / expand the whole tree |
 | `/` | Search the diff; n / N next / previous match |
+| `] / [` | On a folder or /: scroll its diff to the next / previous file |
 | `Tab` | Move into the diff: j/k scroll, ]/[ next / previous file, Esc back; Tab again goes to window 3 |
 | `e` | Open the file in the editor |
 | `B` | Blame the file |
@@ -199,7 +200,7 @@ Enter on a window's selection, or w worktrees, r remotes, S submodules (b, t, z,
 |---|---|
 | `/` | Filter (search in commit lists) |
 | `Enter` | Keep the filter, or open the selection |
-| `Tab` | Move into the right pane: j/k J/K scroll, / search, Esc back |
+| `Tab` | Move into the right pane: j/k J/K scroll, ]/[ next / previous file (then item), / search, Esc back |
 | `+ / _` | Bigger / smaller detail pane |
 | `Esc` | Clear, or back to the overview |
 

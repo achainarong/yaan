@@ -659,6 +659,25 @@ impl Panel {
         i32::try_from(self.config.scroll_height).unwrap_or(3)
     }
 
+    /// `]`/`[` in the preview: scroll to the next file's `diff --git`
+    /// header, or back to the start of this file or the one before.
+    /// False when there is no file further that way.
+    pub fn jump_file(&mut self, forward: bool) -> bool {
+        let rows = self
+            .preview_render
+            .rows(self.preview_version, self.preview_width, || {
+                self.preview.lines()
+            });
+        let current = usize::from(self.offset);
+        match git::file_header_row(rows, current, self.preview_page, forward) {
+            Some(row) => {
+                self.offset = u16::try_from(row).unwrap_or(u16::MAX);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn scroll_preview(&mut self, lines: i32) {
         self.offset = self
             .offset
@@ -784,6 +803,18 @@ impl Panel {
             (_, Some(ch @ ('n' | 'N'))) if self.preview_search.is_some() => {
                 for _ in 0..count.min(1000) {
                     self.jump_to_match(ch == 'n', false);
+                }
+            }
+            // The next or previous file of the diff; past the last (or
+            // first) one, the next (or previous) item, as `]`/`[` step
+            // through files in the files window.
+            (_, Some(ch @ (']' | '['))) => {
+                let forward = ch == ']';
+                for _ in 0..count.min(1000) {
+                    if !self.jump_file(forward) {
+                        self.scroll_list(if forward { 1 } else { -1 });
+                        break;
+                    }
                 }
             }
             (KeyCode::Down, _) | (_, Some('j')) => self.scroll_preview(count),

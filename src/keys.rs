@@ -138,6 +138,10 @@ pub const SECTIONS: &[Section] = &[
             ("- / =", "Collapse / expand the whole tree"),
             ("/", "Search the diff; n / N next / previous match"),
             (
+                "] / [",
+                "On a folder or /: scroll its diff to the next / previous file",
+            ),
+            (
                 "Tab",
                 "Move into the diff: j/k scroll, ]/[ next / previous file, Esc back; Tab again goes to window 3",
             ),
@@ -312,7 +316,7 @@ pub const SECTIONS: &[Section] = &[
             ("Enter", "Keep the filter, or open the selection"),
             (
                 "Tab",
-                "Move into the right pane: j/k J/K scroll, / search, Esc back",
+                "Move into the right pane: j/k J/K scroll, ]/[ next / previous file (then item), / search, Esc back",
             ),
             ("+ / _", "Bigger / smaller detail pane"),
             ("Esc", "Clear, or back to the overview"),
