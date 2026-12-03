@@ -53,8 +53,10 @@ Ctrl+W switches windows as in Vim, in the workspace and in a repository:
 `Ctrl+W l` focuses the main view on the right (a file's diff viewer in the
 files window), `Ctrl+W h` the list, `Ctrl+W j`/`k` the next or previous
 window, `Ctrl+W w` (or `Ctrl+W Ctrl+W`) and `Ctrl+W W` cycle through every
-list and main view, and `Ctrl+W p` returns to the other one. Tab and Shift+Tab do the same as
-`Ctrl+W w` and `Ctrl+W W`. In the
+list and main view, and `Ctrl+W p` returns to the other one. In the overview,
+Tab and Shift+Tab do the same as `Ctrl+W w` and `Ctrl+W W`; in a full-screen
+list (a zoomed window, a commit's files) they switch between its list and main
+view, and at full size (`+` twice) they keep focus on the main view. In the
 workspace, `Ctrl+W c` closes the changes view. While typing a search, Ctrl+W
 still clears the query.
 
@@ -149,8 +151,9 @@ unstaged, tracked, untracked, or conflicted files; Esc clears the filter.
 In the branches, commits, and stash windows (and their full-screen panels),
 Tab moves focus into the right pane: `j`/`k` and `J`/`K` scroll (with Vim
 counts: `12j`, `5J`, `40G`), `/` searches
-with `n`/`N`, and Esc returns to the list. Tab works like `Ctrl+W w`: list,
-then its right pane, then the next window's list. In the files window the
+with `n`/`N`, and Esc returns to the list. In the overview Tab works like
+`Ctrl+W w`: list, then its right pane, then the next window's list; in a
+full-screen list it only switches between the list and its right pane. In the files window the
 right pane is the diff viewer: `j`/`k` scroll it, `]`/`[` show the next or
 previous file, Enter opens line staging, and Esc returns to the list; Shift+Tab goes backward like `Ctrl+W W`. The actions menu, its
 prompts, and confirmations open as centered popups over the current view;

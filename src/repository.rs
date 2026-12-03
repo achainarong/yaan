@@ -1140,6 +1140,27 @@ impl Repository {
         }
     }
 
+    /// Tab and Shift+Tab move between the windows on screen. A full-screen
+    /// list (a zoomed window, commit files) has only its list and main view,
+    /// so Tab switches between those two. At full size (`+`) the lists are
+    /// hidden, so Tab goes to the main view and stays there. Otherwise Tab
+    /// cycles the overview like `Ctrl+W w` / `Ctrl+W W`.
+    fn tab(&mut self, forward: bool) {
+        if self.screen == ScreenMode::Full {
+            self.focus_main(true);
+            return;
+        }
+        if let Some(panel) = &self.panel {
+            if panel.view != View::Help {
+                let in_main = self.main_focused();
+                self.focus_main(!in_main);
+            }
+            return;
+        }
+        let step = if forward { 'w' } else { 'W' };
+        self.window_command(KeyEvent::new(KeyCode::Char(step), KeyModifiers::NONE));
+    }
+
     fn active_panel(&self) -> Option<&Panel> {
         self.panel
             .as_ref()
@@ -3835,14 +3856,12 @@ impl Repository {
             self.window_command(key);
             return false;
         }
-        // Tab and Shift+Tab cycle windows like `Ctrl+W w` and `Ctrl+W W`;
-        // in line staging, Tab still switches staged and unstaged.
+        // In line staging, Tab still switches staged and unstaged.
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
             && !self.typing()
             && self.patch.is_none()
         {
-            let step = if key.code == KeyCode::Tab { 'w' } else { 'W' };
-            self.window_command(KeyEvent::new(KeyCode::Char(step), KeyModifiers::NONE));
+            self.tab(key.code == KeyCode::Tab);
             return false;
         }
         if control(key, 'w') && !self.typing() {
@@ -5970,4 +5989,86 @@ fn discard_subject(
     } else {
         format!("{files} in {}/", row.path.display())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(repo: &mut Repository, code: KeyCode, modifiers: KeyModifiers) {
+        repo.handle(KeyEvent::new(code, modifiers));
+        repo.settle_pending();
+    }
+
+    /// A repository with two commits, open on its commits window.
+    fn commits_window(temp: &Path) -> Repository {
+        for args in [
+            ["init", "-q", "-b", "main"].as_slice(),
+            &["config", "user.name", "Tab Test"],
+            &["config", "user.email", "tab@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git::output(temp, args).unwrap();
+        }
+        for (name, text) in [("a", "one\n"), ("b", "two\n")] {
+            std::fs::write(temp.join(name), text).unwrap();
+            git::output(temp, ["add", name]).unwrap();
+            git::commit(temp, name).unwrap();
+        }
+        let mut repo = Repository::new(
+            temp.to_owned(),
+            None,
+            None,
+            Rc::new(Config::default()),
+            Some(ScreenMode::Normal),
+        );
+        repo.settle_pending();
+        press(&mut repo, KeyCode::Char('4'), KeyModifiers::ALT);
+        repo
+    }
+
+    #[test]
+    fn tab_stays_inside_commit_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        press(&mut repo, KeyCode::Enter, KeyModifiers::NONE);
+        let view = |repo: &Repository| repo.panel.as_ref().map(|panel| panel.view);
+        assert!(view(&repo) == Some(View::CommitFiles));
+        for (code, main) in [
+            (KeyCode::Tab, true),
+            (KeyCode::Tab, false),
+            (KeyCode::BackTab, true),
+            (KeyCode::BackTab, false),
+        ] {
+            press(&mut repo, code, KeyModifiers::NONE);
+            assert!(view(&repo) == Some(View::CommitFiles), "{code:?} left the files");
+            assert_eq!(repo.main_focused(), main, "after {code:?}");
+        }
+    }
+
+    #[test]
+    fn tab_at_full_size_stays_in_the_visible_main_view() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        let window = repo.focus;
+        press(&mut repo, KeyCode::Char('+'), KeyModifiers::NONE);
+        press(&mut repo, KeyCode::Char('+'), KeyModifiers::NONE);
+        assert!(repo.screen == ScreenMode::Full);
+        for _ in 0..3 {
+            press(&mut repo, KeyCode::Tab, KeyModifiers::NONE);
+            assert_eq!(repo.focus, window, "Tab moved to a hidden window");
+            assert!(repo.main_focused());
+        }
+    }
+
+    #[test]
+    fn tab_still_cycles_the_overview() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        let window = repo.focus;
+        press(&mut repo, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(repo.main_focused(), "the commits window's preview first");
+        press(&mut repo, KeyCode::Tab, KeyModifiers::NONE);
+        assert_ne!(repo.focus, window, "then the next window");
+    }
 }

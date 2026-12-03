@@ -541,7 +541,8 @@ impl Dashboard {
     /// Move into the preview and list the selected repository's changes,
     /// as if it were open. The view stays when focus returns to the list.
     fn focus_preview(&mut self) {
-        if self.selected().is_none() {
+        // `preview: 0` hides the preview; there is nothing to focus.
+        if self.selected().is_none() || self.config.preview == 0 {
             return;
         }
         self.changes_shown = true;
@@ -706,6 +707,8 @@ impl Dashboard {
         let page = self.diff_page.max(1).saturating_mul(count);
         let step = 3usize.saturating_mul(count);
         match (key.code, crate::typed_character(key)) {
+            // At full size the list is hidden; Tab stays in the changes.
+            (KeyCode::Tab | KeyCode::BackTab, _) if self.screen == ScreenMode::Full => {}
             (KeyCode::Left | KeyCode::Tab | KeyCode::BackTab, _) | (_, Some('h')) => {
                 self.preview_focus = false
             }

@@ -33,7 +33,10 @@ pub const SECTIONS: &[Section] = &[
                 "Jump to window 1 status, 2 files, 3 branches, 4 commits, 5 stash (Option+digit on macOS)",
             ),
             ("h / l, ← / →", "Previous / next window"),
-            ("Tab / Shift+Tab", "Next / previous list or right pane"),
+            (
+                "Tab / Shift+Tab",
+                "Next / previous list or right pane (full screen: list ⇄ right pane)",
+            ),
             ("[ / ]", "Previous / next tab of the window"),
             (
                 "Ctrl+W h/l/j/k",

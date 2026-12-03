@@ -14,7 +14,7 @@ Any window, unless a popup or a text field has the keys.
 | `?` | This list |
 | `Alt+1 … Alt+5` | Jump to window 1 status, 2 files, 3 branches, 4 commits, 5 stash (Option+digit on macOS) |
 | `h / l, ← / →` | Previous / next window |
-| `Tab / Shift+Tab` | Next / previous list or right pane |
+| `Tab / Shift+Tab` | Next / previous list or right pane (full screen: list ⇄ right pane) |
 | `[ / ]` | Previous / next tab of the window |
 | `Ctrl+W h/l/j/k` | Vim window moves: list, right pane, next or previous window |
 | `Ctrl+W w / W / p` | Cycle forward / backward, return to the last window |
