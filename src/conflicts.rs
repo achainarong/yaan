@@ -70,11 +70,30 @@ enum Side {
 }
 
 impl Side {
+    /// Section colors stay clear of the red and green of the change marks.
+    /// Incoming is a medium blue (256-color 69) so it differs from cyan.
     fn color(self) -> Color {
         match self {
-            Self::Current => Color::Green,
-            Self::Base => Color::Magenta,
-            Self::Incoming => Color::LightBlue,
+            Self::Current => Color::Cyan,
+            Self::Base => Color::Yellow,
+            Self::Incoming => Color::Indexed(69),
+        }
+    }
+
+    /// The letter in the gutter, so a side is known without its color.
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Current => "C",
+            Self::Base => "B",
+            Self::Incoming => "I",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Base => "base",
+            Self::Incoming => "incoming",
         }
     }
 
@@ -109,6 +128,46 @@ impl Hunk {
         }
     }
 
+    /// What the side is compared with: the base, or for incoming without
+    /// a base, the current side.
+    fn reference(&self, side: Side) -> Option<(Range<usize>, &'static str)> {
+        match (side, &self.base) {
+            (Side::Base, _) => None,
+            (_, Some(base)) => Some((base.clone(), "base")),
+            (Side::Incoming, None) => Some((self.current.clone(), "current")),
+            (Side::Current, None) => None,
+        }
+    }
+
+    /// The side's lines as a diff against its reference.
+    fn diff(&self, bytes: &[u8], side: Side) -> Vec<(Sign, Range<usize>)> {
+        let Some(range) = self.range(side) else {
+            return Vec::new();
+        };
+        match self.reference(side) {
+            Some((reference, _)) => diff_lines(bytes, reference, range),
+            None => line_ranges(bytes, range)
+                .into_iter()
+                .map(|line| (Sign::Context, line))
+                .collect(),
+        }
+    }
+
+    fn header(&self, side: Side) -> String {
+        let name = match side {
+            Side::Current => format!("CURRENT · {} (yours)", self.current_label),
+            Side::Base if self.base.as_ref().is_some_and(Range::is_empty) => {
+                "BASE · common ancestor · empty: both sides added lines here".to_owned()
+            }
+            Side::Base => "BASE · common ancestor".to_owned(),
+            Side::Incoming => format!("INCOMING · {} (theirs)", self.incoming_label),
+        };
+        match self.reference(side) {
+            Some((_, reference)) => format!("{name} · changes vs {reference}"),
+            None => name,
+        }
+    }
+
     fn sides(&self) -> Vec<Side> {
         let mut sides = vec![Side::Current];
         if self.base.is_some() {
@@ -119,16 +178,48 @@ impl Hunk {
     }
 }
 
+/// How a line of a side differs from what the side is compared with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sign {
+    Context,
+    Added,
+    Removed,
+}
+
+impl Sign {
+    fn mark(self) -> Span<'static> {
+        match self {
+            Self::Context => Span::raw(" "),
+            Self::Added => Span::styled("+", Style::new().fg(Color::Green)),
+            Self::Removed => Span::styled("-", Style::new().fg(Color::Red)),
+        }
+    }
+
+    fn style(self) -> Style {
+        match self {
+            Self::Context => Style::new(),
+            Self::Added => Style::new().fg(Color::Green),
+            Self::Removed => Style::new().fg(Color::Red),
+        }
+    }
+}
+
 /// One row of the whole-file view.
 enum Row {
     /// A line outside every conflict.
     Text(Range<usize>),
-    /// A conflict marker line, or the note shown above a decided conflict.
-    Marker { hunk: usize, text: String },
-    /// A line of one side of an undecided conflict.
+    /// A section header, the end of a conflict, or the note shown above a
+    /// decided conflict.
+    Marker {
+        hunk: usize,
+        side: Option<Side>,
+        text: String,
+    },
+    /// A line of one side of an undecided conflict, as a diff line.
     Side {
         hunk: usize,
         side: Side,
+        sign: Sign,
         line: Range<usize>,
     },
     /// A line a decision keeps.
@@ -483,6 +574,7 @@ impl Conflict {
                 Some(choice) => {
                     rows.push(Row::Marker {
                         hunk: number,
+                        side: None,
                         text: format!("✓ {} · u to undecide", choice.label()),
                     });
                     for &side in choice.sides() {
@@ -496,38 +588,25 @@ impl Conflict {
                     }
                 }
                 None => {
-                    rows.push(Row::Marker {
-                        hunk: number,
-                        text: format!("<<<<<<< current · {}", hunk.current_label),
-                    });
-                    rows.extend(lines(hunk.current.clone()).map(|line| Row::Side {
-                        hunk: number,
-                        side: Side::Current,
-                        line,
-                    }));
-                    if let Some(base) = hunk.base.clone() {
+                    for side in hunk.sides() {
                         rows.push(Row::Marker {
                             hunk: number,
-                            text: "||||||| base".into(),
+                            side: Some(side),
+                            text: hunk.header(side),
                         });
-                        rows.extend(lines(base).map(|line| Row::Side {
-                            hunk: number,
-                            side: Side::Base,
-                            line,
-                        }));
+                        rows.extend(hunk.diff(&self.original, side).into_iter().map(
+                            |(sign, line)| Row::Side {
+                                hunk: number,
+                                side,
+                                sign,
+                                line,
+                            },
+                        ));
                     }
                     rows.push(Row::Marker {
                         hunk: number,
-                        text: "=======".into(),
-                    });
-                    rows.extend(lines(hunk.incoming.clone()).map(|line| Row::Side {
-                        hunk: number,
-                        side: Side::Incoming,
-                        line,
-                    }));
-                    rows.push(Row::Marker {
-                        hunk: number,
-                        text: format!(">>>>>>> incoming · {}", hunk.incoming_label),
+                        side: None,
+                        text: format!("end of conflict {}", number + 1),
                     });
                 }
             }
@@ -584,12 +663,10 @@ impl Conflict {
             self.draw_file(frame, body);
         }
         let notice_text = self.notice.clone().unwrap_or_else(|| {
-            let side = match self.side {
-                Side::Current => "current",
-                Side::Base => "base",
-                Side::Incoming => "incoming",
-            };
-            format!(" Space keeps the highlighted side ({side})")
+            format!(
+                " Space keeps the highlighted side ({}) · + added, - removed vs the side it is compared with",
+                self.side.name()
+            )
         });
         let notice_style = if self.notice.is_some() {
             Style::new().fg(Color::Yellow)
@@ -632,45 +709,62 @@ impl Conflict {
             .take(height)
             .map(|row| {
                 let selected = row.hunk() == Some(index);
-                let gutter = |side: Option<Side>| {
+                // Tag letter, bar (▶ on the side Space keeps), change mark.
+                let gutter = |side: Option<Side>, sign: Span<'static>| {
                     let color = side.map_or(Color::DarkGray, Side::color);
-                    let mark = match (selected, side) {
-                        (true, Some(side)) if side == self.side => "▶ ",
-                        (true, _) => "┃ ",
-                        _ => "│ ",
+                    let bar = match (selected, side) {
+                        (true, Some(side)) if side == self.side => "▶",
+                        (true, _) => "┃",
+                        _ => "│",
                     };
-                    Span::styled(mark, Style::new().fg(color))
+                    vec![
+                        Span::styled(
+                            side.map_or(" ", Side::tag),
+                            Style::new().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(bar, Style::new().fg(color)),
+                        sign,
+                        Span::raw(" "),
+                    ]
                 };
                 match row {
                     Row::Text(line) => {
-                        Line::from(vec![Span::raw("  "), Span::raw(self.text(line))])
+                        Line::from(vec![Span::raw("    "), Span::raw(self.text(line))])
                     }
-                    Row::Marker { text, hunk } => {
+                    Row::Marker { text, side, hunk } => {
                         let decided = self.hunks[*hunk].choice.is_some();
-                        let mut style = Style::new().fg(Color::DarkGray);
-                        if selected {
-                            style = style.fg(Color::Yellow).add_modifier(Modifier::BOLD);
+                        let mut style = Style::new().fg(side.map_or(Color::DarkGray, Side::color));
+                        if side.is_some() || selected {
+                            style = style.add_modifier(Modifier::BOLD);
+                        }
+                        if selected && *side == Some(self.side) {
+                            style = style.add_modifier(Modifier::REVERSED);
                         }
                         if decided {
-                            style = style.add_modifier(Modifier::ITALIC);
+                            style = style.fg(Color::Green).add_modifier(Modifier::ITALIC);
                         }
-                        Line::from(vec![gutter(None), Span::styled(git::label(text), style)])
+                        let mut spans = gutter(*side, Span::raw(" "));
+                        spans.push(Span::styled(format!(" {} ", git::label(text)), style));
+                        Line::from(spans)
                     }
-                    Row::Side { side, line, .. } => {
-                        let mut style = Style::new().fg(side.color());
+                    Row::Side {
+                        side, sign, line, ..
+                    } => {
+                        let mut style = sign.style();
                         if selected && *side == self.side {
                             style = style.add_modifier(Modifier::BOLD);
-                        } else if selected {
-                            style = style.add_modifier(Modifier::DIM);
                         }
-                        Line::from(vec![
-                            gutter(Some(*side)),
-                            Span::styled(self.text(line), style),
-                        ])
+                        let mut spans = gutter(Some(*side), sign.mark());
+                        spans.push(Span::styled(self.text(line), style));
+                        Line::from(spans)
                     }
                     Row::Kept { side, line, .. } => Line::from(vec![
                         Span::styled(
-                            if selected { "┃ " } else { "✓ " },
+                            side.tag(),
+                            Style::new().fg(side.color()).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            if selected { "┃✓ " } else { "│✓ " },
                             Style::new().fg(side.color()),
                         ),
                         Span::raw(self.text(line)),
@@ -693,8 +787,7 @@ impl Conflict {
         let height = usize::from(area.height.saturating_sub(2));
         let max_lines = sides
             .iter()
-            .filter_map(|&side| hunk.range(side))
-            .map(|range| line_ranges(&self.original, range).len())
+            .map(|&side| hunk.diff(&self.original, side).len())
             .max()
             .unwrap_or_default();
         if self.follow {
@@ -703,36 +796,89 @@ impl Conflict {
         }
         self.offset = self.offset.min(max_lines.saturating_sub(height));
         for (&side, &area) in sides.iter().zip(areas.iter()) {
-            let name = match side {
-                Side::Current => format!(" Current · {} ", hunk.current_label),
-                Side::Base => " Base ".to_owned(),
-                Side::Incoming => format!(" Incoming · {} ", hunk.incoming_label),
-            };
+            let name = format!(" {} ", hunk.header(side));
             let highlighted = side == self.side;
-            let border = if highlighted {
-                Style::new().fg(side.color()).add_modifier(Modifier::BOLD)
+            let mut border = Style::new().fg(side.color());
+            if highlighted {
+                border = border.add_modifier(Modifier::BOLD);
+            }
+            let title = if highlighted {
+                border.add_modifier(Modifier::REVERSED)
             } else {
-                theme.inactive_border
+                border
             };
             let text: Vec<Line> = hunk
-                .range(side)
-                .map(|range| line_ranges(&self.original, range))
-                .unwrap_or_default()
+                .diff(&self.original, side)
                 .iter()
                 .skip(self.offset)
-                .map(|line| Line::styled(self.text(line), Style::new().fg(side.color())))
+                .map(|(sign, line)| {
+                    Line::from(vec![
+                        sign.mark(),
+                        Span::raw(" "),
+                        Span::styled(self.text(line), sign.style()),
+                    ])
+                })
                 .collect();
             frame.render_widget(
                 Paragraph::new(text).block(
                     theme
                         .block()
                         .border_style(border)
-                        .title(Span::styled(name, border)),
+                        .title(Span::styled(name, title)),
                 ),
                 area,
             );
         }
     }
+}
+
+/// Lines of `new` as a diff against `old`: kept lines, lines of `old` that
+/// `new` removed (byte ranges into `old`), and lines it added. A longest
+/// common subsequence of whole lines, as conflict sections are short; huge
+/// ones fall back to removing every old line and adding every new one.
+fn diff_lines(bytes: &[u8], old: Range<usize>, new: Range<usize>) -> Vec<(Sign, Range<usize>)> {
+    let old = line_ranges(bytes, old);
+    let new = line_ranges(bytes, new);
+    let text = |line: &Range<usize>| {
+        let line = &bytes[line.clone()];
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        line.strip_suffix(b"\r").unwrap_or(line)
+    };
+    let (n, m) = (old.len(), new.len());
+    if n.saturating_mul(m) > 4_000_000 {
+        return old
+            .into_iter()
+            .map(|line| (Sign::Removed, line))
+            .chain(new.into_iter().map(|line| (Sign::Added, line)))
+            .collect();
+    }
+    // lengths[i][j]: common lines of old[i..] and new[j..].
+    let mut lengths = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lengths[i][j] = if text(&old[i]) == text(&new[j]) {
+                lengths[i + 1][j + 1] + 1
+            } else {
+                lengths[i + 1][j].max(lengths[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut rows = Vec::with_capacity(n + m);
+    while i < n || j < m {
+        if i < n && j < m && text(&old[i]) == text(&new[j]) {
+            rows.push((Sign::Context, new[j].clone()));
+            i += 1;
+            j += 1;
+        } else if i < n && (j == m || lengths[i + 1][j] >= lengths[i][j + 1]) {
+            rows.push((Sign::Removed, old[i].clone()));
+            i += 1;
+        } else {
+            rows.push((Sign::Added, new[j].clone()));
+            j += 1;
+        }
+    }
+    rows
 }
 
 /// The byte ranges of the lines in `range`, newlines included.
@@ -963,11 +1109,39 @@ mod tests {
     }
 
     #[test]
+    fn diffs_lines_against_the_reference() {
+        let bytes = b"a\nb\nc\na\nB\nc\nd\n";
+        let diff = diff_lines(bytes, 0..6, 6..bytes.len());
+        let signs: Vec<_> = diff
+            .iter()
+            .map(|(sign, line)| (*sign, &bytes[line.clone()]))
+            .collect();
+        assert_eq!(
+            signs,
+            [
+                (Sign::Context, &b"a\n"[..]),
+                (Sign::Removed, b"b\n"),
+                (Sign::Added, b"B\n"),
+                (Sign::Context, b"c\n"),
+                (Sign::Added, b"d\n"),
+            ]
+        );
+    }
+
+    #[test]
     fn whole_file_rows_show_decisions_inline() {
         let original = b"a\n<<<<<<< HEAD\none\n||||||| base\nzero\n=======\nuno\n>>>>>>> es\nb\n";
         let mut conflict = conflict(original, 7);
-        // a, <<<, one, |||, zero, ===, uno, >>>, b
-        assert_eq!(conflict.rows.len(), 9);
+        // a, CURRENT, -zero, +one, BASE, zero, INCOMING, -zero, +uno, end, b
+        assert_eq!(conflict.rows.len(), 11);
+        assert!(matches!(
+            conflict.rows[2],
+            Row::Side {
+                side: Side::Current,
+                sign: Sign::Removed,
+                ..
+            }
+        ));
         conflict.handle(KeyEvent::from(KeyCode::Char('b')));
         // a, note, one, uno, b
         assert_eq!(conflict.rows.len(), 5);

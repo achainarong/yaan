@@ -5061,11 +5061,13 @@ fn selected_or_target(request: &Request) -> io::Result<Vec<String>> {
 
 /// LazyGit's file colors: the index column is green when something is
 /// staged, the worktree column red when something is unstaged, and the name
-/// is green only when every change is staged. Conflicts are magenta.
+/// is green only when every change is staged. Conflicts are orange.
 fn change_colors(change: &git::Change) -> (Style, Style, Style) {
     let unchanged = Style::new().fg(Color::DarkGray);
     if change.conflicted() {
-        let conflict = Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD);
+        let conflict = Style::new()
+            .fg(crate::theme::CONFLICT)
+            .add_modifier(Modifier::BOLD);
         return (conflict, conflict, conflict);
     }
     if change.untracked() {
@@ -5095,7 +5097,7 @@ fn directory_color<'a>(changes: impl Iterator<Item = &'a git::Change>) -> Color 
     let (mut staged, mut unstaged) = (false, false);
     for change in changes {
         if change.conflicted() {
-            return Color::Magenta;
+            return crate::theme::CONFLICT;
         }
         staged |= change.has_staged();
         unstaged |= change.untracked() || change.working != '.';

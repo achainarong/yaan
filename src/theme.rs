@@ -57,6 +57,10 @@ impl Default for Theme {
     }
 }
 
+/// Conflicted files and the directories holding them: orange (256-color
+/// 208), a warning color apart from the yellow of mixed directories.
+pub const CONFLICT: Color = Color::Indexed(208);
+
 static THEME: RwLock<Option<Theme>> = RwLock::new(None);
 
 /// The active theme.

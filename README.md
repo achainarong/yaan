@@ -165,8 +165,10 @@ use an SSH agent or a credential helper.
   moves to the first matching line, `n`/`N` (with counts) to the next or
   previous one, and Esc clears the search.
 - **Merge conflicts:** Press Enter on a conflicted file to open the conflict
-  editor: the whole file with each conflict inline (current in green, base in
-  magenta, incoming in blue). `j`/`k` move between conflicts, `h`/`l` highlight
+  editor: the whole file with each conflict inline, split into CURRENT (cyan,
+  tagged `C`), BASE (yellow, `B`), and INCOMING (blue, `I`) sections. Each
+  side is shown as a diff against the base (or incoming against current
+  without diff3 markers): `-` red lines were removed, `+` green lines added. `j`/`k` move between conflicts, `h`/`l` highlight
   a side and Space keeps it; `o`/`t`/`b` keep current, incoming, or both, `r`
   both with incoming first, `a` the base (diff3/zdiff3 markers), `x` neither,
   and `O`/`T` apply current or incoming to every conflict. Decided conflicts
