@@ -37,8 +37,8 @@ the filter. Page Up/Down scrolls the selected repo preview.
 
 Press `l`, →, or Tab to move into the preview: it lists the repository's
 changed files as if it were open, with the selected file's diff below. `j`/`k`
-pick a file, `J`/`K` or Page Up/Down scroll the diff, `+` makes the preview
-fill the screen, and `h`, ←, or Tab go back to the list. The changes stay on
+pick a file, `J`/`K` or Page Up/Down scroll the diff, `+`/`_` make the
+diff bigger or smaller (as in a repository), and `h`, ←, or Tab go back to the list. The changes stay on
 the right while you move through the list, following the selected repository,
 until Esc closes them. Enter opens the repository. Clicking the preview
 focuses it; the wheel scrolls it.
@@ -50,7 +50,7 @@ Leaving a repository with Esc shows the workspace immediately; that
 repository's row updates first, then the rest.
 
 Ctrl+W switches windows as in Vim, in the workspace and in a repository:
-`Ctrl+W l` focuses the main view on the right (a file's line staging in the
+`Ctrl+W l` focuses the main view on the right (a file's diff viewer in the
 files window), `Ctrl+W h` the list, `Ctrl+W j`/`k` the next or previous
 window, `Ctrl+W w` (or `Ctrl+W Ctrl+W`) and `Ctrl+W W` cycle through every
 list and main view, and `Ctrl+W p` returns to the other one. Tab and Shift+Tab do the same as
@@ -61,10 +61,15 @@ still clears the query.
 | Key | Action |
 |---|---|
 | Ctrl+D / Ctrl+R | Toggle dirty filtering / rescan |
+| `c` | Only repositories with conflicts or a stopped merge/rebase |
 | Ctrl+E / Ctrl+G / Ctrl+O | Launch editor / open remote / open a shell |
 | Ctrl+T | Open in `tea` or tmux; `--session` makes this the default action |
 | Ctrl+U | Fetch and prune across the scan scope |
 | Ctrl+S | Confirm workspace sync |
+
+Repositories with a merge, rebase, cherry-pick, or revert stopped midway, or
+with conflicted files, sort first and show in red (`MERGING !3`); the header
+counts them. Opening one goes straight to its first conflicted file.
 
 Batch operations include repos hidden by the search or dirty filter. Sync
 fast-forwards clean behind-only branches, pushes ahead-only branches to their
@@ -80,7 +85,13 @@ one, and `[`/`]` (or the window's Alt+number again) cycle its tabs: branches,
 remotes, and tags, or commits and the reflog. `j`/`k` move inside the focused
 window, Enter opens the selection's child list (a commit or stash's files, a
 branch's commits, a remote's branches), and Esc goes back to the overview.
-`+` shows the focused window full screen with all its actions.
+`+` makes the diff or preview on the right bigger (normal → half → full)
+and `_` makes it smaller again, the same in every view. While it is bigger
+you read the diff: `j`/`k` scroll it, `g`/`G` go to its top or bottom, and
+`]`/`[` show the next or previous file (or commit, branch, stash). The title bar shows `⤢ half` or `⤢ full` while it is larger,
+and Esc returns to the normal size before it does anything else.
+The title bar also shows the views stacked over the overview (`› Branches ›
+Commit graph`), and the footer ends with where Esc goes.
 
 The status window shows the branch, its ahead/behind counts, and any
 operation in progress (with the rebase step, such as `rebase 2/5`). Focused,
@@ -139,8 +150,9 @@ In the branches, commits, and stash windows (and their full-screen panels),
 Tab moves focus into the right pane: `j`/`k` and `J`/`K` scroll (with Vim
 counts: `12j`, `5J`, `40G`), `/` searches
 with `n`/`N`, and Esc returns to the list. Tab works like `Ctrl+W w`: list,
-then its right pane, then the next window's list (the files window's right
-pane is skipped); Shift+Tab goes backward like `Ctrl+W W`. The actions menu, its
+then its right pane, then the next window's list. In the files window the
+right pane is the diff viewer: `j`/`k` scroll it, `]`/`[` show the next or
+previous file, Enter opens line staging, and Esc returns to the list; Shift+Tab goes backward like `Ctrl+W W`. The actions menu, its
 prompts, and confirmations open as centered popups over the current view;
 `y` or Enter confirms. `s` and `u`
 stage and unstage the file; `c` commits the staged changes. `e` opens the
@@ -185,8 +197,12 @@ use an SSH agent or a credential helper.
   conflicted files (both modified or both added) without markers are staged.
   Set `autoStageResolvedConflicts: false` under `git:` in imported YAML to
   leave staging for later.
-  Once the last conflict is staged, confirm or dismiss the prompt to continue
-  the Git operation. Changed your mind? `d` in the files window offers
+  When a file has no conflict left, Enter stages it and opens the next
+  conflicted file, and `]`/`[` save and move to the next or previous one;
+  the title shows the merge (`Merge branch 'feature'`) and how many
+  conflicted files are left. Opening a repository that has conflicts goes
+  straight to the first one. Once the last conflict is staged, confirm (or
+  press Esc to review first) to continue the Git operation. Changed your mind? `d` in the files window offers
   **Undo the last saved conflict resolution**, which puts the conflict
   markers and the unmerged index entries back (refused if the file changed
   since).
@@ -200,7 +216,8 @@ use an SSH agent or a credential helper.
   changes, a red worktree column for unstaged ones, and a green name only
   when everything is staged. Directories in the tree turn yellow when mixed.
 - **Panels:** `b` branches, `t` tags, `z` stash, `w` worktrees, `r` remotes,
-  `S` submodules, and `L` reflog open full screen directly. In commit lists
+  `S` submodules, and `L` reflog jump to their window (`w`, `r`, and `S`
+  open full screen, as they have no window). In commit lists
   (commits, reflog, a branch's commits), `/` searches as in LazyGit: matches
   by hash, subject, or ref are highlighted and selected as you type, Enter
   keeps the search, `n`/`N` (with counts) move between matches, and Esc clears
@@ -210,8 +227,8 @@ use an SSH agent or a credential helper.
   see below), and Enter opens a commit or
   stash's file list, including any files saved with `git stash
   --include-untracked`. The commit list loads more history when you reach its
-  end. In a full-screen panel, `+`/`_` resize the detail pane. In diff previews, Alt+W toggles whitespace
-  changes (LazyGit uses Ctrl+W, which yaan keeps for Vim window commands) and `{`/`}` decrease or increase context. Alt+Z (Option+Z) wraps long diff lines; it is off at start and stays as set until you quit.
+  end. In diff previews, Alt+W toggles whitespace
+  changes (LazyGit uses Ctrl+W, which yaan keeps for Vim window commands) and `{`/`}` decrease or increase context. `W` wraps long diff lines; it is off at start and stays as set until you quit.
 - **Actions:** Press `m`, then `/` to find Git actions for the current
   selection. That includes branch switching, merge, stash, fetch/pull/push,
   worktrees, bisect, conflict resolution, commit editing, reset, and undo/redo.

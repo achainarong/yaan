@@ -1362,6 +1362,7 @@ impl Actions {
         menu.menu.specs = vec![spec];
         menu.pending = Some((spec, String::new()));
         menu.confirming = true;
+        menu.subject = Some("Continue now (Esc to review the staged result first)".into());
         Some(menu)
     }
 

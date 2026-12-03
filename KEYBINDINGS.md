@@ -18,7 +18,8 @@ Any window, unless a popup or a text field has the keys.
 | `[ / ]` | Previous / next tab of the window |
 | `Ctrl+W h/l/j/k` | Vim window moves: list, right pane, next or previous window |
 | `Ctrl+W w / W / p` | Cycle forward / backward, return to the last window |
-| `+ / _` | Larger / smaller right pane (in a side window, + opens it full screen); Esc returns to the normal size first |
+| `+ / _` | Bigger / smaller diff or preview: normal → half → full, shown in the title bar; Esc returns to normal first |
+| `j / k, ] / [ (bigger diff)` | While the diff is bigger: scroll it / show the next or previous file (or commit, branch); gg/G top or bottom |
 | `m` | Actions menu for the selection (type / to search it) |
 | `p / P` | Pull / push the current branch |
 | `X` | During a merge: abort it, or abort and reset to the remote branch (? explains) |
@@ -26,7 +27,7 @@ Any window, unless a popup or a text field has the keys.
 | `Ctrl+S` | Filter history by path, author, message, or date |
 | `Alt+W` | Show or ignore whitespace changes in diffs |
 | `F` | Show the whole file around the changes in diffs (Alt+F in the commits window) |
-| `Alt+Z` | Wrap long diff lines (off at start) |
+| `W` | Wrap long diff lines (off at start) |
 | `{ / }` | Less / more diff context |
 | `Ctrl+R` | Refresh |
 | `Esc` | Back, clear, or close |
@@ -77,6 +78,7 @@ Window 2 (Alt+2).
 | `` ` `` | Tree or flat list |
 | `- / =` | Collapse / expand the whole tree |
 | `/` | Search the diff; n / N next / previous match |
+| `Tab` | Move into the diff: j/k scroll, ]/[ next / previous file, Esc back; Tab again goes to window 3 |
 | `e` | Open the file in the editor |
 | `B` | Blame the file |
 | `O / \|` | Open the diff in the pager / switch to the next pager |
@@ -115,7 +117,8 @@ Enter on a conflicted file: the whole file, each conflict inline.
 | `J / K, PgUp / PgDn` | Scroll |
 | `e` | Save the choices, then edit the file in your editor |
 | `M` | Open git mergetool on the file |
-| `Enter` | Save the choices; staged once no conflict is left |
+| `Enter` | Save the choices; once no conflict is left the file is staged and the next conflicted file opens |
+| `] / [` | Save the choices and open the next / previous conflicted file |
 | `Esc` | Leave (twice when choices are unsaved) |
 
 ## Branches window
@@ -132,9 +135,9 @@ Window 3 (Alt+3): Local, one tab per remote, Remotes, Tags.
 | `d` | Delete the local branch: merged only or forced (never on a remote) |
 | `D` | Delete the branch on its remote (or local and remote); never main, master, or the remote's default; confirmed in red after 2 s |
 | `Enter` | The branch's commits, or a remote's branches |
-| `o` | The branch's commits (full screen) |
+| `o` | The branch's commits |
 | `M` | Merge into the current branch: merge, --no-ff, fast-forward only, squash, or rebase onto it; ? in that menu explains each |
-| `R` | Rebase onto the base marked with B in the commits (full screen) |
+| `R` | Rebase onto the base marked with B in the commits |
 
 ## Commits window
 
@@ -160,8 +163,8 @@ Window 4 (Alt+4): Commits and Reflog tabs.
 | `n` | New branch at the commit, and switch to it |
 | `D` | Mark for comparison |
 | `/` | Search; n / N next / previous match |
-| `C / V` | Queue for cherry-pick / cherry-pick the queue (full screen) |
-| `B` | Mark as the rebase base for R in branches (full screen) |
+| `C / V` | Queue for cherry-pick / cherry-pick the queue |
+| `B` | Mark as the rebase base for R in branches |
 
 ## Commit files
 
@@ -186,14 +189,14 @@ Window 5 (Alt+5).
 
 ## Full-screen panels
 
-+ on a window, or b branches, t tags, z stash, w worktrees, r remotes, S submodules, L reflog.
+Enter on a window's selection, or w worktrees, r remotes, S submodules (b, t, z, L focus their window).
 
 | Key | Action |
 |---|---|
 | `/` | Filter (search in commit lists) |
 | `Enter` | Keep the filter, or open the selection |
 | `Tab` | Move into the right pane: j/k J/K scroll, / search, Esc back |
-| `+ / _` | Larger / smaller detail pane |
+| `+ / _` | Bigger / smaller detail pane |
 | `Esc` | Clear, or back to the overview |
 
 ## Commit message
@@ -249,9 +252,11 @@ The overview of several repositories.
 | `Enter` | Open the repository |
 | `/ or i` | Search; Ctrl+N/P or Ctrl+J/K move, Ctrl+W clears |
 | `Esc` | Clear the filter |
-| `l, →, Tab` | Its changed files: j/k pick, J/K scroll, + full screen |
+| `l, →, Tab` | Its changed files: j/k pick, J/K scroll, +/_ bigger or smaller |
 | `h, ←, Tab` | Back to the list (Ctrl+W c closes the changes) |
 | `Ctrl+D` | Only dirty repositories |
+| `c` | Only repositories with conflicts or a stopped merge or rebase (they sort first, marked red) |
+| `W` | Wrap long diff lines in the changes view |
 | `Ctrl+R` | Rescan |
 | `Ctrl+E` | Open in the editor |
 | `Ctrl+G` | Open the remote in the browser |

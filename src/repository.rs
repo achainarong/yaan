@@ -41,11 +41,22 @@ pub enum ScreenMode {
 }
 
 impl ScreenMode {
-    fn cycle(self, forward: bool) -> Self {
-        match (self, forward) {
+    /// `+` grows the diff/preview one step and `_` shrinks it back:
+    /// normal → half → full. Neither wraps around.
+    pub fn step(self, grow: bool) -> Self {
+        match (self, grow) {
             (Self::Normal, true) | (Self::Full, false) => Self::Half,
-            (Self::Half, true) | (Self::Normal, false) => Self::Full,
-            (Self::Half, false) | (Self::Full, true) => Self::Normal,
+            (Self::Half, true) | (Self::Full, true) => Self::Full,
+            (Self::Half, false) | (Self::Normal, false) => Self::Normal,
+        }
+    }
+
+    /// The title-bar tag, such as ` · ⤢ half (_ shrink · Esc reset)`.
+    pub fn tag(self) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::Half => Some(" ⤢ half · _ shrink · Esc reset "),
+            Self::Full => Some(" ⤢ full · _ shrink · Esc reset "),
         }
     }
 
@@ -59,14 +70,16 @@ impl ScreenMode {
     }
 
     /// `side` is `gui.sidePanelWidth` as a percentage, for normal mode.
-    fn layout(self, size: Rect, side: Option<u16>) -> Layout {
+    /// Half and full mode always grow the diff/preview on the right; the
+    /// list keeps working (j/k still pick what the diff shows).
+    pub fn layout(self, size: Rect, side: Option<u16>) -> Layout {
         let detail = match self {
             Self::Normal => match side {
                 Some(side) => 100 - side.clamp(10, 90),
                 None if size.width >= 90 => 60,
                 None => 50,
             },
-            Self::Half => 75,
+            Self::Half => 80,
             Self::Full => 100,
         };
         let constraints = [
@@ -122,6 +135,12 @@ pub struct Repository {
     message: Option<(String, Color)>,
     patch: Option<Patch>,
     conflict: Option<Conflict>,
+    /// A conflicted file was just resolved from the editor: once the status
+    /// refreshes, open the next conflicted file.
+    conflict_flow: bool,
+    /// Tab from the files list: the diff on the right has the keys (`j`/`k`
+    /// scroll, `]`/`[` next file); the next Tab goes to window 3.
+    diff_focus: bool,
     patch_commit: Option<String>,
     historical_selection: Option<Vec<u8>>,
     panel: Option<Panel>,
@@ -290,6 +309,8 @@ impl Repository {
             message: None,
             patch: None,
             conflict: None,
+            conflict_flow: false,
+            diff_focus: false,
             last_resolution: None,
             pager_index: 0,
             standalone: false,
@@ -455,6 +476,7 @@ impl Repository {
                 self.overview = [None, None, None];
                 self.zoomed = None;
                 self.focus = FILES;
+                self.diff_focus = false;
                 self.panel_selections.clear();
                 self.message = None;
                 self.status_main = None;
@@ -536,6 +558,7 @@ impl Repository {
             self.remotes.replace(Some(remotes));
         }
         let previous_operation = self.active_operation;
+        let first_status = self.status.is_none();
         let had_conflicts = self
             .status
             .as_ref()
@@ -599,6 +622,37 @@ impl Repository {
                 self.load_slot_in_background(slot);
             }
         }
+        let conflicted = self
+            .status
+            .as_ref()
+            .and_then(|status| status.changes.iter().find(|change| change.conflicted()))
+            .map(|change| change.path.clone());
+        if first_status
+            && self.conflict.is_none()
+            && let Some(path) = &conflicted
+        {
+            // Opened on a repository with conflicts: go straight to them.
+            self.focus = FILES;
+            self.open_conflict(path);
+        } else if std::mem::take(&mut self.conflict_flow)
+            && self.conflict.is_none()
+            && self.actions.is_none()
+            && let Some(path) = self
+                .selected()
+                .filter(|change| change.conflicted())
+                .map(|change| change.path.clone())
+                .or(conflicted)
+        {
+            let notice = self.message.as_ref().map(|(text, _)| text.clone());
+            if self.open_conflict(&path)
+                && let (Some(conflict), Some(notice)) = (&mut self.conflict, notice)
+            {
+                conflict.notice = Some(format!(
+                    "{notice} · now {}",
+                    git::label(&path.to_string_lossy())
+                ));
+            }
+        }
         if had_conflicts
             && let Some(operation) = self.active_operation
             && Some(operation) == previous_operation
@@ -643,11 +697,10 @@ impl Repository {
         self.unzoom();
         // Views that live in an overview window open as that window zoomed
         // in, so Esc returns to the overview with the same selection.
+        // Views that live in an overview window (b, t, z, L) focus that
+        // window and tab rather than covering the screen.
         if let Some(window @ FIRST_SIDE..) = View::window(Some(view)) {
             self.open_window(window, Some((view, None)));
-            if self.focus == window {
-                self.zoom();
-            }
             return;
         }
         self.panel = Some(Panel::new(
@@ -868,6 +921,7 @@ impl Repository {
     /// any zoomed panel.
     fn open_window(&mut self, window: usize, tab: Option<Tab>) {
         self.message = None;
+        self.diff_focus = false;
         self.unzoom();
         self.focus = window.min(git_ui::WINDOWS.len() - 1);
         if let (Some(tab), Some(slot)) = (tab, self.slot())
@@ -987,7 +1041,14 @@ impl Repository {
     /// Whether the main view on the right has focus: a panel's preview, or
     /// the line-staging view of a changed file.
     fn main_focused(&self) -> bool {
-        self.patch.is_some() || self.active_panel().is_some_and(Panel::preview_focused)
+        self.patch.is_some()
+            || self.files_diff_focused()
+            || self.active_panel().is_some_and(Panel::preview_focused)
+    }
+
+    /// The files window's diff viewer has focus (Tab from the files list).
+    fn files_diff_focused(&self) -> bool {
+        self.diff_focus && self.panel.is_none() && self.focus == FILES
     }
 
     /// Move focus between a window's list and the main view on the right.
@@ -1000,8 +1061,10 @@ impl Repository {
         }
         if let Some(panel) = self.active_panel_mut() {
             panel.set_preview_focus(focus);
-        } else if focus && self.patch.is_none() && self.selected().is_some() {
-            self.open_patch();
+        } else if self.focus == FILES && self.panel.is_none() {
+            // The files window's main view is its diff viewer; Enter
+            // still opens line staging.
+            self.diff_focus = focus;
         }
     }
 
@@ -1034,8 +1097,9 @@ impl Repository {
             }
         };
         let in_main = self.main_focused();
-        // The files window's main view is a popup, so cycling skips it.
-        let files = self.active_panel().is_none();
+        // The status window's main view takes no keys, so cycling skips it;
+        // the files window's is its diff viewer.
+        let files = self.active_panel().is_none() && self.focus != FILES;
         match command {
             Some('l') => self.focus_main(true),
             Some('h') => self.focus_main(false),
@@ -1052,7 +1116,7 @@ impl Repository {
             Some('W') if in_main => self.focus_main(false),
             Some('W') => {
                 self.step_window(false);
-                if self.active_panel().is_some() {
+                if self.active_panel().is_some() || self.focus == FILES {
                     self.focus_main(true);
                 }
             }
@@ -3113,12 +3177,9 @@ impl Repository {
             return;
         };
         if change.conflicted() {
-            match Conflict::load(&self.root, &change.path) {
-                Ok(conflict) => {
-                    self.conflict = Some(conflict);
-                    self.message = None;
-                }
-                Err(error) => self.message = Some((error.to_string(), Color::Yellow)),
+            let path = change.path.clone();
+            if self.open_conflict(&path) {
+                self.message = None;
             }
             return;
         }
@@ -3222,14 +3283,90 @@ impl Repository {
         true
     }
 
+    /// While the diff is bigger (`+`), you read it rather than the list:
+    /// `j`/`k` scroll it, `gg`/`G` go to its top or bottom, and `]`/`[`
+    /// show the next or previous file (or commit, branch, stash).
+    fn zoomed_key(&mut self, key: KeyEvent) -> bool {
+        let diff_focus = self.files_diff_focused();
+        if self.screen == ScreenMode::Normal && !diff_focus {
+            return false;
+        }
+        // Esc leaves the diff viewer for the list (after a search or a
+        // bigger size are cleared).
+        if diff_focus
+            && key.code == KeyCode::Esc
+            && self.diff_search.is_none()
+            && self.screen == self.start_screen
+        {
+            self.diff_focus = false;
+            return true;
+        }
+        let typed = typed_character(key);
+        let down = matches!(key.code, KeyCode::Down) || typed == Some('j');
+        let up = matches!(key.code, KeyCode::Up) || typed == Some('k');
+        let step = match typed {
+            Some(']') => Some(true),
+            Some('[') => Some(false),
+            _ => None,
+        };
+        let top = typed == Some('g');
+        let bottom = typed == Some('G');
+        if !(down || up || top || bottom || step.is_some()) {
+            return false;
+        }
+        if self.panel.is_none() && self.focus == FILES {
+            let count = self.files.nav.count.take().unwrap_or(1);
+            let max = self
+                .diff_rows
+                .max(self.diff.len())
+                .saturating_sub(self.page);
+            if let Some(forward) = step {
+                // Skip directory rows: only files have a diff.
+                let rows = &self.files.rows;
+                let current = self.files.nav.state.selected().unwrap_or_default();
+                let next = if forward {
+                    (current + 1..rows.len()).find(|&index| rows[index].change.is_some())
+                } else {
+                    (0..current)
+                        .rev()
+                        .find(|&index| rows[index].change.is_some())
+                };
+                if let Some(next) = next {
+                    self.files.nav.select(next, rows.len());
+                    self.choose_diff_side();
+                    self.show_diff();
+                }
+            } else if top {
+                self.offset = 0;
+            } else if bottom {
+                self.offset = max;
+            } else if down {
+                self.offset = self.offset.saturating_add(count).min(max);
+            } else {
+                self.offset = self.offset.saturating_sub(count);
+            }
+            return true;
+        }
+        let Some(panel) = self.active_panel_mut() else {
+            return false;
+        };
+        if panel.editing() {
+            return false;
+        }
+        match step {
+            Some(forward) => panel.scroll_list(if forward { 1 } else { -1 }),
+            None if top => panel.scroll_preview(-i32::from(i16::MAX)),
+            None if bottom => panel.scroll_preview(i32::from(i16::MAX)),
+            None => panel.scroll_preview(if down { 1 } else { -1 }),
+        }
+        true
+    }
+
     fn change_diff_options(&mut self, key: KeyEvent) -> bool {
         // `Ctrl+W` is Vim's window prefix here, so whitespace is Alt+W (on
         // macOS, Option+W types `∑`).
         let whitespace = (key.code == KeyCode::Char('w') && key.modifiers == KeyModifiers::ALT)
             || typed_character(key) == Some('∑');
-        // Alt+Z wraps long lines, as in VS Code (Option+Z types `Ω`).
-        let wrap = (key.code == KeyCode::Char('z') && key.modifiers == KeyModifiers::ALT)
-            || typed_character(key) == Some('Ω');
         // `F` shows whole files, except in the commits window, where it is
         // LazyGit's fixup commit; Alt+F works there too (Option+F types `ƒ`).
         let in_commits = self
@@ -3239,15 +3376,6 @@ impl Repository {
         let full_file = (key.code == KeyCode::Char('f') && key.modifiers == KeyModifiers::ALT)
             || typed_character(key) == Some('ƒ')
             || (typed_character(key) == Some('F') && !in_commits);
-        if wrap {
-            let label = if git::toggle_wrap_diffs() {
-                "Wrapping long diff lines"
-            } else {
-                "Not wrapping diff lines"
-            };
-            self.message = Some((label.into(), Color::Cyan));
-            return true;
-        }
         let label = if whitespace {
             options.ignore_whitespace = !options.ignore_whitespace;
             if options.ignore_whitespace {
@@ -3543,6 +3671,7 @@ impl Repository {
                 conflicts::Action::Stay => {}
                 conflicts::Action::Close => {
                     self.conflict = None;
+                    self.conflict_flow = false;
                     self.message = None;
                 }
                 conflicts::Action::MergeTool => {
@@ -3563,6 +3692,14 @@ impl Repository {
                 }
                 conflicts::Action::Save => {
                     self.save_conflict();
+                }
+                conflicts::Action::Step(forward) => {
+                    let current = conflict.path.clone();
+                    if conflict.dirty() && !self.save_conflict() {
+                        return false;
+                    }
+                    self.conflict_flow = false;
+                    self.step_conflict(&current, forward);
                 }
             }
             return false;
@@ -3628,21 +3765,17 @@ impl Repository {
             self.command_log.visible = true;
             return false;
         }
-        if !self.editing()
+        // `+`/`_` grow or shrink the diff/preview, the same in every view.
+        if !self.typing()
+            && self.actions.is_none()
+            && self.custom.is_none()
+            && self.patch.is_none()
+            && self.conflict.is_none()
+            && self.blame.is_none()
+            && self.help.is_none()
             && let Some(ch @ ('+' | '_')) = typed_character(key)
         {
-            let overview = self.panel.is_none()
-                && self.actions.is_none()
-                && self.custom.is_none()
-                && self.commit_form.is_none()
-                && self.patch.is_none()
-                && self.conflict.is_none();
-            if ch == '+' && overview && self.slot().is_some() {
-                // In the overview, `+` shows the focused window full screen.
-                self.zoom();
-            } else {
-                self.screen = self.screen.cycle(ch == '+');
-            }
+            self.screen = self.screen.step(ch == '+');
             return false;
         }
         if let Some(actions) = &mut self.actions {
@@ -3748,6 +3881,16 @@ impl Repository {
             return false;
         }
 
+        // `W` wraps long diff lines, also while a right pane has focus.
+        if !self.typing() && self.patch.is_none() && typed_character(key) == Some('W') {
+            let label = if git::toggle_wrap_diffs() {
+                "Wrapping long diff lines · W to stop"
+            } else {
+                "Not wrapping diff lines · W to wrap"
+            };
+            self.message = Some((label.into(), Color::Cyan));
+            return false;
+        }
         if !self.editing() {
             if control(key, 's') {
                 self.open_history_filter();
@@ -3758,6 +3901,9 @@ impl Repository {
                 return false;
             }
             if self.change_diff_options(key) {
+                return false;
+            }
+            if self.zoomed_key(key) {
                 return false;
             }
             if let Some(window) = self.window_for_key(key) {
@@ -3819,7 +3965,16 @@ impl Repository {
         }
         // Esc leaves a larger right pane (`+`/`_`) before it clears a
         // filter, closes a panel, or leaves the repository.
-        if key.code == KeyCode::Esc && self.screen != self.start_screen && !self.editing() {
+        if key.code == KeyCode::Esc
+            && self.screen != self.start_screen
+            && !self.typing()
+            && self.patch.is_none()
+            && self.conflict.is_none()
+            && self.blame.is_none()
+            && !self
+                .active_panel()
+                .is_some_and(|panel| panel.preview_focused() && panel.searching_preview())
+        {
             self.screen = self.start_screen;
             return false;
         }
@@ -3942,6 +4097,33 @@ impl Repository {
             return false;
         }
         if let Some(slot) = self.slot() {
+            let panel = self.ensure_slot(slot);
+            let view = panel.view;
+            if !panel.editing()
+                && let Some(ch) = typed_character(key)
+                && match ch {
+                    'o' => matches!(view, View::Branches | View::RemoteBranches),
+                    'C' | 'B' => view == View::Commits,
+                    'V' => !self.cherry_queue.is_empty(),
+                    'R' => view == View::Branches && self.rebase_base.is_some(),
+                    _ => false,
+                }
+            {
+                // Keys that full-screen panels handle work in the overview
+                // too: run them in the panel, then come back unless they
+                // opened a child list (Esc then returns here).
+                let focus = self.focus;
+                self.zoom();
+                let depth = self.parent_panels.len();
+                let quit = self.handle(key);
+                if self.parent_panels.len() > depth {
+                    self.drilled = true;
+                } else if self.parent_panels.is_empty() && self.zoomed.is_some() {
+                    self.unzoom();
+                    self.focus = focus;
+                }
+                return quit;
+            }
             let panel = self.ensure_slot(slot);
             if !panel.editing() {
                 // Window keys first: in the commits window `r`, `t`, and
@@ -4214,7 +4396,8 @@ impl Repository {
                 .map_err(|error| {
                     io::Error::other(format!("Resolution saved; staging failed: {error}"))
                 });
-            self.finish(result, "Resolved and staged file · d to undo");
+            self.conflict_flow = result.is_ok();
+            self.finish(result, "✓ Resolved and staged · d to undo");
         } else {
             self.finish(
                 Ok(()),
@@ -4281,6 +4464,87 @@ impl Repository {
             };
         }
         self.finish(result, success);
+    }
+
+    /// Open the conflict editor on `path`, selecting it in the files window
+    /// and labelling the editor with the operation and file progress.
+    fn open_conflict(&mut self, path: &Path) -> bool {
+        match Conflict::load(&self.root, path) {
+            Ok(mut conflict) => {
+                conflict.context = self.conflict_context(path);
+                if let Some(status) = &self.status {
+                    self.files.rebuild(&status.changes, Some(path));
+                }
+                self.conflict = Some(conflict);
+                true
+            }
+            Err(error) => {
+                self.message = Some((
+                    format!("{}: {error}", git::label(&path.to_string_lossy())),
+                    Color::Yellow,
+                ));
+                false
+            }
+        }
+    }
+
+    /// The conflicted files, in status order.
+    fn conflicted_paths(&self) -> Vec<PathBuf> {
+        self.status.as_ref().map_or_else(Vec::new, |status| {
+            status
+                .changes
+                .iter()
+                .filter(|change| change.conflicted())
+                .map(|change| change.path.clone())
+                .collect()
+        })
+    }
+
+    /// `Merge branch 'feature' into main · 3 conflicted files left`.
+    fn conflict_context(&self, path: &Path) -> Option<String> {
+        let paths = self.conflicted_paths();
+        paths.iter().position(|other| other == path)?;
+        let file = match paths.len() {
+            1 => "last conflicted file".to_owned(),
+            count => format!("{count} conflicted files left"),
+        };
+        let operation = match self.active_operation? {
+            git::Operation::Merge => git::git_dir(&self.root)
+                .and_then(|dir| std::fs::read_to_string(dir.join("MERGE_MSG")).ok())
+                .and_then(|message| message.lines().next().map(git::label))
+                .unwrap_or_else(|| "merge".into()),
+            operation => operation.label().to_owned(),
+        };
+        Some(format!("{operation} · {file}"))
+    }
+
+    /// `]`/`[` in the conflict editor: the next or previous conflicted file
+    /// after `current`, wrapping around.
+    fn step_conflict(&mut self, current: &Path, forward: bool) {
+        let paths = self.conflicted_paths();
+        let position = paths.iter().position(|path| path == current);
+        let count = paths.len();
+        let next = (1..=count)
+            .map(|step| match (position, forward) {
+                (Some(position), true) => (position + step) % count,
+                (Some(position), false) => (position + count - step % count) % count,
+                (None, _) => step - 1,
+            })
+            .map(|index| &paths[index])
+            .find(|path| path.as_path() != current)
+            .cloned();
+        match next {
+            Some(path) => {
+                self.open_conflict(&path);
+            }
+            None => {
+                let text = "No other conflicted files".to_owned();
+                match &mut self.conflict {
+                    Some(conflict) => conflict.notice = Some(text),
+                    None => self.message = Some((text, Color::Cyan)),
+                }
+            }
+        }
     }
 
     pub fn finish(&mut self, result: io::Result<()>, success: &str) {
@@ -4396,6 +4660,11 @@ impl Repository {
         }
         let (windows, main) = self.hits.overview?;
         if contains(main, x, y) {
+            if click && self.focus == FILES {
+                // Clicking the diff focuses it, as Tab does.
+                self.diff_focus = true;
+                return None;
+            }
             let lines = wheel?;
             match self.slot() {
                 None if self.focus == STATUS => {
@@ -4417,6 +4686,9 @@ impl Repository {
         let window = windows.iter().position(|area| contains(*area, x, y))?;
         let was_focused = self.focus == window;
         self.focus = window;
+        if click {
+            self.diff_focus = false;
+        }
         if window == STATUS {
             // Clicking the focused status window lists recent repositories.
             return (click && was_focused).then(|| key(KeyCode::Enter));
@@ -4491,9 +4763,14 @@ impl Repository {
             .command_log
             .animated_loading_text()
             .map_or_else(String::new, |text| format!(" · {text}"));
+        let zoom = self
+            .screen
+            .tag()
+            .map_or_else(String::new, |tag| format!(" ·{tag}"));
+        let trail = self.breadcrumb();
         let heading = |path: &str| {
             format!(
-                " yaan / {}{status}{running}{operation}{filter}",
+                " yaan / {}{trail}{status}{running}{operation}{filter}{zoom}",
                 git::label(path)
             )
         };
@@ -4586,7 +4863,7 @@ impl Repository {
             let areas = Layout::vertical(constraints).split(sidebar);
             self.hits.overview = Some(([areas[0], areas[1], areas[2], areas[3], areas[4]], main));
             self.draw_status_window(frame, areas[STATUS], self.focus == STATUS);
-            self.draw_files(frame, areas[FILES], self.focus == FILES);
+            self.draw_files(frame, areas[FILES], self.focus == FILES && !self.diff_focus);
             for slot in 0..3 {
                 let window = slot + FIRST_SIDE;
                 let key = git_ui::WINDOWS[window].0;
@@ -4621,25 +4898,14 @@ impl Repository {
                 message,
             );
         }
+        let footer_text = self.footer_text(footer.width);
         frame.render_widget(
-            Line::styled(if let Some(loading_text) = self.command_log.animated_loading_text() {
-                format!(" {loading_text} · @ log · Ctrl+C cancel")
-            } else if self.active_panel().is_some_and(Panel::preview_focused) {
-                " j/k scroll · J/K faster · / search · n/N next/previous match · Esc back to the list · Tab next window".into()
-            } else if self.panel.is_none() && self.focus == STATUS {
-                " Enter recent repositories · a all-branches log · e edit config · o open config · J/K scroll · h/l windows · m actions · ? help".into()
-            } else if let (None, Some(slot)) = (&self.panel, self.slot()) {
-                let keys = self.overview[slot]
-                    .as_ref()
-                    .map_or("", |panel| panel_keys(panel.item_view()));
-                format!(" j/k move · {keys}{} Enter open · [/] tabs · h/l windows · + full screen · m actions · ? help", if keys.is_empty() { "" } else { " ·" })
-            } else if let Some(panel) = &self.panel {
-                let keys = panel_keys(panel.item_view());
-                format!(" j/k move · {keys}{} Enter open · / filter · Tab details · Esc back · m actions · ? help", if keys.is_empty() { "" } else { " ·" })
+            Line::styled(footer_text, crate::theme::get().options_text),
+            if self.config.show_bottom_line {
+                footer
             } else {
-                " j/k files (12j) · Enter stage lines · Space stage/unstage · a all · / search diff · h/l windows · ` tree · v range · Ctrl+B filter · c commit · D reset · m actions · ? help".into()
-            }, crate::theme::get().options_text),
-            if self.config.show_bottom_line { footer } else { Rect::default() },
+                Rect::default()
+            },
         );
         if let Some((paths, nav)) = &mut self.recent {
             draw_recent(frame, body, paths, nav, &mut self.hits);
@@ -4668,6 +4934,170 @@ impl Repository {
                 .map(|(text, color)| (text.as_str(), *color));
             form.draw(frame, body, notice);
         }
+    }
+
+    /// The views stacked over the overview, such as ` › Branches ›
+    /// Commits`, so it is clear where Esc leads.
+    fn breadcrumb(&self) -> String {
+        let mut parts: Vec<&str> = self
+            .parent_panels
+            .iter()
+            .chain(self.panel.as_ref())
+            .map(|panel| panel.view.title())
+            .collect();
+        if self.patch.is_some() {
+            parts.push("Line staging");
+        }
+        if self.conflict.is_some() {
+            parts.push("Resolve conflicts");
+        }
+        if self.blame.is_some() {
+            parts.push("Blame");
+        }
+        parts.iter().map(|part| format!(" › {part}")).collect()
+    }
+
+    /// Where Esc goes from here, for the footer.
+    fn esc_hint(&self) -> Option<String> {
+        if self.screen != self.start_screen {
+            return Some("Esc normal size".into());
+        }
+        if let Some(panel) = &self.panel {
+            if panel.preview_focused() {
+                return Some("Esc back to the list".into());
+            }
+            // A child list opened from an overview window (Enter) returns
+            // straight to the overview.
+            let straight_back = self.drilled && self.parent_panels.len() == 1;
+            return Some(match self.parent_panels.last() {
+                Some(parent) if !straight_back => format!("Esc ← {}", parent.view.title()),
+                _ => "Esc ← overview".into(),
+            });
+        }
+        if self.active_panel().is_some_and(Panel::preview_focused) || self.files_diff_focused() {
+            return Some("Esc back to the list".into());
+        }
+        self.slot().map(|_| "Esc files".into())
+    }
+
+    /// The footer: the most useful keys for the focused place, as many as
+    /// fit, ending with where Esc goes and `? help`.
+    fn footer_text(&self, width: u16) -> String {
+        if let Some(loading_text) = self.command_log.animated_loading_text() {
+            return format!(" {loading_text} · @ log · Ctrl+C cancel");
+        }
+        // These views draw their own key line.
+        if self.conflict.is_some() || self.blame.is_some() || self.help.is_some() {
+            return String::new();
+        }
+        let operation_keys: Vec<&str> = match self.active_operation {
+            Some(git::Operation::Merge) => vec!["X abort merge"],
+            Some(_) => vec!["m continue/abort"],
+            None => Vec::new(),
+        };
+        let mut keys: Vec<String> = Vec::new();
+        let mut push = |items: &[&str]| keys.extend(items.iter().map(|item| (*item).to_owned()));
+        if self.patch.is_some() {
+            push(&[
+                "j/k line",
+                "Space apply",
+                "v range",
+                "a hunk",
+                "h/l hunk",
+                "Tab staged/unstaged",
+                "/ search",
+                "Esc back",
+            ]);
+        } else if self.files_diff_focused() {
+            push(&[
+                "j/k scroll",
+                "]/[ next/prev file",
+                "Tab next window",
+                "/ search",
+                "Enter stage lines",
+                "J/K faster",
+                "+/_ size",
+                "W wrap",
+            ]);
+        } else if self.screen != ScreenMode::Normal
+            && !self.active_panel().is_some_and(Panel::preview_focused)
+        {
+            let next = if self.panel.is_none() && self.focus == FILES {
+                "]/[ next/prev file"
+            } else {
+                "]/[ next/prev item"
+            };
+            push(&[
+                "j/k scroll",
+                next,
+                "J/K faster",
+                "g/G top/bottom",
+                "+/_ size",
+                "W wrap",
+            ]);
+        } else if self.active_panel().is_some_and(Panel::preview_focused) {
+            push(&[
+                "j/k scroll",
+                "J/K faster",
+                "/ search",
+                "n/N match",
+                "+/_ size",
+                "W wrap",
+                "Tab next",
+            ]);
+        } else if self.panel.is_none() && self.focus == STATUS {
+            push(&[
+                "Enter recent repos",
+                "a branches log",
+                "J/K scroll",
+                "e/o config",
+            ]);
+            push(&operation_keys);
+            push(&["h/l windows", "m actions"]);
+        } else if self.panel.is_none() && self.focus == FILES {
+            let conflicts = self.conflicted_paths().len();
+            let resolve = format!("Enter resolve ({conflicts} conflicted)");
+            if conflicts > 0 {
+                push(&[resolve.as_str()]);
+            } else {
+                push(&["Enter stage lines"]);
+            }
+            push(&["Space stage", "c commit", "d discard"]);
+            push(&operation_keys);
+            push(&[
+                "a all",
+                "J/K diff",
+                "/ search",
+                "h/l windows",
+                "+/_ size",
+                "m actions",
+                "` tree",
+                "v range",
+            ]);
+        } else if let Some(panel) = self.active_panel() {
+            let mut specific: Vec<&str> = panel_keys(panel.item_view())
+                .split(" · ")
+                .filter(|key| !key.is_empty())
+                .collect();
+            specific.insert(0, "Enter open");
+            push(&specific);
+            push(&operation_keys);
+            if self.panel.is_none() {
+                push(&["[/] tabs", "h/l windows"]);
+            }
+            push(&["Tab details", "/ filter", "+/_ size", "m actions"]);
+        }
+        if let Some(esc) = self.esc_hint() {
+            // Esc goes right before help, so it survives narrow widths.
+            let esc_width = esc.len() + 3;
+            let mut fitted = crate::fit_keys(
+                &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+                width.saturating_sub(u16::try_from(esc_width).unwrap_or(u16::MAX)),
+            );
+            let help = fitted.split_off(fitted.len() - "? help".len());
+            return format!("{fitted}{esc} · {help}");
+        }
+        crate::fit_keys(&keys.iter().map(String::as_str).collect::<Vec<_>>(), width)
     }
 
     /// Run a network Git command without leaving the TUI. The footer and
@@ -4916,8 +5346,15 @@ impl Repository {
                 None => line,
             })
             .collect();
+        let theme = crate::theme::get();
+        let focused = self.files_diff_focused();
         frame.render_widget(
-            Paragraph::new(lines).block(crate::theme::get().block().title(title)),
+            Paragraph::new(lines).block(
+                theme
+                    .block()
+                    .border_style(theme.border_style(focused, false))
+                    .title(title),
+            ),
             area,
         );
     }

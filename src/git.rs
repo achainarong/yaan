@@ -503,11 +503,14 @@ impl Operation {
 
     pub fn continuation(self) -> Option<(&'static str, &'static str)> {
         Some(match self {
-            Self::Rebase => ("rebase", "Conflicts resolved. Continue rebase"),
-            Self::ApplyMail => ("am", "Conflicts resolved. Continue git am"),
-            Self::CherryPick => ("cherry-pick", "Conflicts resolved. Continue cherry-pick"),
-            Self::Revert => ("revert", "Conflicts resolved. Continue revert"),
-            Self::Merge => ("merge", "Conflicts resolved. Continue merge"),
+            Self::Rebase => ("rebase", "All conflicts resolved · continue rebase"),
+            Self::ApplyMail => ("am", "All conflicts resolved · continue git am"),
+            Self::CherryPick => (
+                "cherry-pick",
+                "All conflicts resolved · continue cherry-pick",
+            ),
+            Self::Revert => ("revert", "All conflicts resolved · continue revert"),
+            Self::Merge => ("merge", "All conflicts resolved · continue merge"),
             Self::Bisect => return None,
         })
     }
@@ -988,10 +991,33 @@ pub struct Summary {
     pub updated: String,
     pub subject: String,
     pub dirty: bool,
+    /// A merge, rebase, cherry-pick, revert, or `git am` stopped midway.
+    pub operation: Option<Operation>,
+    /// Files with unresolved conflicts.
+    pub conflicts: usize,
     timestamp: u64,
 }
 
 impl Summary {
+    /// The repository waits for the user: conflicts, or an operation that
+    /// stopped midway.
+    pub fn needs_attention(&self) -> bool {
+        self.conflicts > 0 || self.operation.is_some_and(|op| op != Operation::Bisect)
+    }
+
+    /// A short badge for an operation that stopped midway, such as
+    /// `MERGING`; the conflict count is already in the status (`!3`).
+    pub fn attention_badge(&self) -> Option<&'static str> {
+        match self.operation? {
+            Operation::Merge => Some("MERGING"),
+            Operation::Rebase => Some("REBASING"),
+            Operation::CherryPick => Some("PICKING"),
+            Operation::Revert => Some("REVERTING"),
+            Operation::ApplyMail => Some("AM"),
+            Operation::Bisect => None,
+        }
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
         let status = status(path, false)?;
         let mut parts = Vec::new();
@@ -1064,7 +1090,14 @@ impl Summary {
             (0, "never".into(), "No commits".into())
         };
         let dirty = !parts.is_empty();
+        let conflicts = status
+            .changes
+            .iter()
+            .filter(|file| file.conflicted())
+            .count();
         Ok(Self {
+            operation: operation(path),
+            conflicts,
             path: path.to_owned(),
             branch: status.branch,
             status: if dirty {
@@ -1203,10 +1236,13 @@ pub fn scan(path: &Path, scan: Scan) -> (Vec<Summary>, Vec<String>) {
             Err(error) => issues.push(format!("{}: {error}", path.display())),
         }
     }
+    // Repositories waiting on a merge or conflicts come first, then dirty
+    // ones, then the most recently changed.
     summaries.sort_by(|left, right| {
         right
-            .dirty
-            .cmp(&left.dirty)
+            .needs_attention()
+            .cmp(&left.needs_attention())
+            .then_with(|| right.dirty.cmp(&left.dirty))
             .then_with(|| right.timestamp.cmp(&left.timestamp))
             .then_with(|| left.path.cmp(&right.path))
     });
@@ -1485,7 +1521,7 @@ fn push_destination(path: &Path, branch: &str) -> Result<(String, String)> {
 
 /// Style diff text for the right pane: colored changes, dimmed metadata,
 /// bold file headers, and a padded rule across `width` between files.
-/// Whether diff panes wrap long lines (Alt+Z); off until toggled.
+/// Whether diff panes wrap long lines (`W`); off until toggled.
 static WRAP_DIFFS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn wrap_diffs() -> bool {

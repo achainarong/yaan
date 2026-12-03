@@ -719,6 +719,11 @@ impl Panel {
         self.typing() || self.preview_focus
     }
 
+    /// A search runs in the focused right pane, so Esc clears it first.
+    pub fn searching_preview(&self) -> bool {
+        self.preview_search.is_some()
+    }
+
     pub fn preview_focused(&self) -> bool {
         self.preview_focus
     }

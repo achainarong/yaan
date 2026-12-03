@@ -18,7 +18,7 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::{Navigation, config::Config, control, git};
+use crate::{Navigation, config::Config, control, git, repository::ScreenMode};
 
 pub enum Action {
     Open(PathBuf),
@@ -33,6 +33,9 @@ pub struct Dashboard {
     config: Rc<Config>,
     session_mode: bool,
     dirty: bool,
+    /// `c`: show only repositories with conflicts or a stopped merge or
+    /// rebase.
+    attention: bool,
     searching: bool,
     query: String,
     repos: Vec<git::Summary>,
@@ -69,7 +72,8 @@ pub struct Dashboard {
     /// changed files with the selected file's diff below.
     preview_focus: bool,
     /// The preview fills the screen (`+`).
-    preview_zoom: bool,
+    /// `+`/`_`: make the preview/changes bigger (half, full) or smaller.
+    screen: ScreenMode,
     /// The changes view stays on the right while the list has focus, and
     /// follows the selected repository.
     changes_shown: bool,
@@ -132,7 +136,8 @@ impl Dashboard {
             rows_area: Rect::default(),
             preview_area: Rect::default(),
             preview_focus: false,
-            preview_zoom: false,
+            screen: ScreenMode::Normal,
+            attention: false,
             changes_shown: false,
             changes_repo: None,
             window_prefix: false,
@@ -420,6 +425,9 @@ impl Dashboard {
                 if self.dirty && !repo.dirty {
                     return false;
                 }
+                if self.attention && !repo.needs_attention() {
+                    return false;
+                }
                 if query.is_empty() {
                     return true;
                 }
@@ -646,10 +654,15 @@ impl Dashboard {
             (KeyCode::Left | KeyCode::Tab | KeyCode::BackTab, _) | (_, Some('h')) => {
                 self.preview_focus = false
             }
-            // Esc unzooms the preview before it closes it.
-            (KeyCode::Esc, _) if self.preview_zoom => self.preview_zoom = false,
+            // Esc returns to the normal size before it closes the changes.
+            (KeyCode::Esc, _) if self.screen != ScreenMode::Normal => {
+                self.screen = ScreenMode::Normal;
+            }
             (KeyCode::Esc, _) | (_, Some('q')) => self.hide_changes(),
-            (_, Some('+')) => self.preview_zoom = !self.preview_zoom,
+            (_, Some(ch @ ('+' | '_'))) => self.screen = self.screen.step(ch == '+'),
+            (_, Some('W')) => {
+                git::toggle_wrap_diffs();
+            }
             (_, Some('J')) => self.diff_offset = self.diff_offset.saturating_add(step),
             (_, Some('K')) => self.diff_offset = self.diff_offset.saturating_sub(step),
             (KeyCode::PageDown, _) => self.diff_offset = self.diff_offset.saturating_add(page),
@@ -787,13 +800,23 @@ impl Dashboard {
             self.filter(selected);
             return Action::Stay;
         }
+        if !self.searching && crate::typed_character(key) == Some('c') {
+            let selected = self.selected().map(|repo| repo.path.clone());
+            self.attention = !self.attention;
+            self.filter(selected);
+            return Action::Stay;
+        }
         if key.code == KeyCode::Esc {
             if self.searching {
                 self.searching = false;
-            } else if self.preview_zoom {
-                self.preview_zoom = false;
+            } else if self.screen != ScreenMode::Normal {
+                self.screen = ScreenMode::Normal;
             } else if self.changes_shown {
                 self.hide_changes();
+            } else if self.query.is_empty() && self.attention {
+                let selected = self.selected().map(|repo| repo.path.clone());
+                self.attention = false;
+                self.filter(selected);
             } else if self.query.is_empty() {
                 return Action::Quit;
             } else {
@@ -827,8 +850,8 @@ impl Dashboard {
             || crate::typed_character(key) == Some('l')
         {
             self.focus_preview();
-        } else if crate::typed_character(key) == Some('+') {
-            self.preview_zoom = !self.preview_zoom;
+        } else if let Some(ch @ ('+' | '_')) = crate::typed_character(key) {
+            self.screen = self.screen.step(ch == '+');
         } else if !self.nav.handle(key, self.visible.len())
             && let Some(ch @ ('/' | 'i' | 'q')) = crate::typed_character(key)
         {
@@ -865,16 +888,33 @@ impl Dashboard {
             return;
         }
         let mode = if self.searching { "SEARCH" } else { "NORMAL" };
-        let filter = if self.dirty { "dirty" } else { "all" };
-        frame.render_widget(
-            Line::from(format!(
-                " {mode} /{}  [{filter}: {}/{}]",
-                self.query,
-                self.visible.len(),
-                self.repos.len()
-            )),
-            search,
-        );
+        let filter = match (self.attention, self.dirty) {
+            (true, _) => "conflicts",
+            (false, true) => "dirty",
+            (false, false) => "all",
+        };
+        let waiting = self
+            .repos
+            .iter()
+            .filter(|repo| repo.needs_attention())
+            .count();
+        let mut spans = vec![Span::raw(format!(
+            " {mode} /{}  [{filter}: {}/{}]",
+            self.query,
+            self.visible.len(),
+            self.repos.len()
+        ))];
+        if waiting > 0 {
+            spans.push(Span::styled(
+                format!(
+                    "  ⚠ {waiting} repo{} need{} you (merge/rebase/conflicts) · c to show only them",
+                    if waiting == 1 { "" } else { "s" },
+                    if waiting == 1 { "s" } else { "" },
+                ),
+                Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
+        }
+        frame.render_widget(Line::from(spans), search);
 
         if let Some(report) = &self.report {
             let list = List::new(report.iter().map(|line| git::label(line)))
@@ -899,10 +939,13 @@ impl Dashboard {
             );
             return;
         }
-        let [table, preview] = if self.preview_zoom {
-            Layout::horizontal([Constraint::Length(0), Constraint::Fill(1)]).areas(contents)
-        } else if self.config.preview == 0 {
+        let [table, preview] = if self.config.preview == 0 {
             Layout::horizontal([Constraint::Fill(1), Constraint::Length(0)]).areas(contents)
+        } else if self.screen != ScreenMode::Normal {
+            // `+` grows the preview/changes; the list keeps working.
+            self.screen
+                .layout(contents, Some(100 - self.config.preview))
+                .areas(contents)
         } else if contents.width >= 110 {
             Layout::horizontal([
                 Constraint::Percentage(100 - self.config.preview),
@@ -957,16 +1000,21 @@ impl Dashboard {
                 } else {
                     format!("{badge} {status}")
                 };
+                // A stopped merge or conflicts lead the column in red.
+                let status = match repo.attention_badge() {
+                    Some(alert) => format!("{alert} {status}"),
+                    None => status,
+                };
+                let status_style = if repo.needs_attention() {
+                    Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)
+                } else if repo.dirty {
+                    Style::new().fg(Color::Yellow)
+                } else {
+                    Style::new().fg(Color::Green)
+                };
                 let row = Line::from(vec![
                     format!("{} ", column(&git::label(&path), widths[0])).into(),
-                    Span::styled(
-                        column(&status, widths[1]),
-                        if repo.dirty {
-                            Color::Yellow
-                        } else {
-                            Color::Green
-                        },
-                    ),
+                    Span::styled(column(&status, widths[1]), status_style),
                     " ".into(),
                     Span::styled(column(&repo.branch, widths[2]), Color::Green),
                     " ".into(),
@@ -1005,15 +1053,43 @@ impl Dashboard {
                 preview,
             );
         }
-        let keys = if self.searching {
-            " type search · ↑/↓ or ^N/^P move · Enter/Esc normal mode · ^W clear · ^D dirty · ^R refresh"
+        let esc = if self.searching {
+            "Esc normal mode"
+        } else if self.screen != ScreenMode::Normal {
+            "Esc normal size"
+        } else if self.changes_shown {
+            "Esc close changes"
+        } else if self.attention {
+            "Esc show all"
+        } else if !self.query.is_empty() {
+            "Esc clear search"
         } else {
-            if self.changes_shown {
-                " j/k move · l focus changes · ^W w switch · Esc close changes · + zoom · Enter open · / search · q quit"
-            } else {
-                " j/k move · l preview changes · ^W l changes · + zoom preview · Enter open · / search · ^D dirty · q quit"
-            }
+            "q quit"
         };
+        let mut items: Vec<&str> = if self.searching {
+            vec!["type to search", "↑/↓ move", "Enter keep", "^W clear"]
+        } else if self.preview_focus {
+            vec![
+                "j/k file",
+                "J/K scroll",
+                "Enter open",
+                "+/_ size",
+                "W wrap",
+                "h list",
+            ]
+        } else {
+            vec![
+                "j/k move",
+                "Enter open",
+                "l changes",
+                "/ search",
+                "c conflicts",
+                "^D dirty",
+                "+/_ size",
+            ]
+        };
+        items.push(esc);
+        let keys = crate::fit_keys(&items, footer.width);
         let tools = [
             ("Enter open", 0),
             ("^T session", 1),
@@ -1069,7 +1145,7 @@ impl Dashboard {
         };
         // Zoomed (or wide enough), files sit on the left and the diff on the
         // right, like the repository view; otherwise files stack above.
-        let [files, diff] = if self.preview_zoom || area.width >= 140 {
+        let [files, diff] = if self.screen == ScreenMode::Full || area.width >= 140 {
             Layout::horizontal([Constraint::Percentage(30), Constraint::Fill(1)]).areas(area)
         } else {
             let list_height = u16::try_from(self.changes.len())
@@ -1101,7 +1177,7 @@ impl Dashboard {
             })
             .collect();
         let keys = if self.preview_focus {
-            "j/k file · h list · Esc close · + zoom · Enter open"
+            "j/k file · h list · Esc close · +/_ size · Enter open"
         } else {
             "l focus · Esc close"
         };

@@ -261,7 +261,10 @@ pub struct Conflict {
     follow: bool,
     /// Esc was pressed once with unsaved choices.
     confirm_close: bool,
-    notice: Option<String>,
+    pub notice: Option<String>,
+    /// What is being resolved and how far along, such as
+    /// `Merge branch 'feature' · file 2/7`; set by the repository view.
+    pub context: Option<String>,
 }
 
 pub enum Action {
@@ -272,6 +275,9 @@ pub enum Action {
     Edit,
     /// Run `git mergetool` on the file.
     MergeTool,
+    /// Save any choices, then open the next (`true`) or previous
+    /// conflicted file.
+    Step(bool),
 }
 
 /// What a save wrote.
@@ -317,6 +323,7 @@ impl Conflict {
             follow: true,
             confirm_close: false,
             notice: None,
+            context: None,
         };
         conflict.layout();
         conflict
@@ -531,6 +538,8 @@ impl Conflict {
                     None => self.notice = Some("Nothing to undo".into()),
                 },
                 Some('e') => return Action::Edit,
+                Some(']') => return Action::Step(true),
+                Some('[') => return Action::Step(false),
                 Some('M') if self.dirty() => {
                     self.notice = Some(
                         "Save (Enter) or clear (U) your choices before opening the merge tool"
@@ -632,11 +641,21 @@ impl Conflict {
                     format!(" Resolve {} ", git::label(&self.path.to_string_lossy())),
                     Style::new().add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(format!(
-                    "· conflict {}/{} · {state} · {left} undecided",
-                    index + 1,
-                    self.hunks.len(),
-                )),
+                Span::raw(if self.hunks.len() == 1 {
+                    format!("· {state}")
+                } else {
+                    format!(
+                        "· conflict {}/{} {state} · {left} open",
+                        index + 1,
+                        self.hunks.len(),
+                    )
+                }),
+                Span::styled(
+                    self.context
+                        .as_ref()
+                        .map_or_else(String::new, |context| format!(" · {context}")),
+                    Style::new().fg(Color::Cyan),
+                ),
                 Span::styled(
                     if self.dirty() { " · unsaved" } else { "" },
                     Style::new().fg(Color::Yellow),
@@ -665,9 +684,21 @@ impl Conflict {
             notice,
         );
         frame.render_widget(
-            Paragraph::new(
-                " j/k conflict · h/l side · Space pick · o/t/b current/incoming/both · O/T all · z undo · Tab split · e edit · Enter save · ? keys",
-            )
+            Paragraph::new(crate::fit_keys(
+                &[
+                    "j/k conflict",
+                    "h/l side",
+                    "Space pick",
+                    "o/t/b current/incoming/both",
+                    "]/[ next/prev file",
+                    "Enter save",
+                    "z undo",
+                    "O/T all",
+                    "Tab split",
+                    "e edit",
+                ],
+                guide.width,
+            ))
             .style(theme.options_text),
             guide,
         );

@@ -726,6 +726,23 @@ fn control(key: KeyEvent, character: char) -> bool {
     key.code == KeyCode::Char(character) && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
+/// A footer of key hints, most important first: as many as fit in `width`
+/// columns, always ending with `? help` so the rest stays one key away.
+fn fit_keys(keys: &[&str], width: u16) -> String {
+    use unicode_width::UnicodeWidthStr;
+    const HELP: &str = "? help";
+    let width = usize::from(width);
+    let mut line = String::new();
+    for key in keys {
+        let candidate = format!("{line} {key} ·");
+        if candidate.width() + HELP.len() + 1 > width {
+            break;
+        }
+        line = candidate;
+    }
+    format!("{line} {HELP}")
+}
+
 fn typed_character(key: KeyEvent) -> Option<char> {
     if let KeyCode::Char(ch) = key.code
         && !ch.is_control()
