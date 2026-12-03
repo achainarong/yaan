@@ -9,6 +9,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -94,9 +95,35 @@ enum Mode {
     },
 }
 
+/// The syntax colors of the buffer's first rows, kept between frames.
+#[derive(Default)]
+struct SyntaxCache {
+    language: Option<&'static crate::syntax::Language>,
+    rows: Vec<SyntaxRow>,
+}
+
+struct SyntaxRow {
+    /// The line and role the colors were made for.
+    hash: u64,
+    role: Role,
+    tokens: Vec<(std::ops::Range<usize>, crate::syntax::Token)>,
+    /// The highlighter's state after the row.
+    after: crate::syntax::State,
+    /// The state before the current conflict side, after the row.
+    side: crate::syntax::State,
+}
+
+fn line_hash(line: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    line.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[derive(Clone)]
 struct Snapshot {
-    lines: Vec<String>,
+    /// Lines are shared with the buffer, so a step costs a pointer per line.
+    lines: Vec<Rc<str>>,
     row: usize,
     col: usize,
 }
@@ -128,8 +155,9 @@ pub struct Saved {
 
 pub struct Conflict {
     pub path: PathBuf,
-    lines: Vec<String>,
-    /// Windows line endings, kept on save.
+    lines: Vec<Rc<str>>,
+    /// Every line ended with `\r\n`; kept on save. With mixed endings the
+    /// `\r`s stay in the lines (shown as `^M`, as Vim does) instead.
     crlf: bool,
     /// The file ended with a newline.
     final_newline: bool,
@@ -156,7 +184,8 @@ pub struct Conflict {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     /// Lines yanked or deleted by `yy`, `dd`, or `V`.
-    register: Vec<String>,
+    register: Vec<Rc<str>>,
+    syntax: SyntaxCache,
     search: Option<(String, bool)>,
     /// Show search matches (`:noh` hides them until the next search).
     highlight: bool,
@@ -193,22 +222,20 @@ impl Conflict {
     ) -> io::Result<Self> {
         let text = String::from_utf8(original.clone())
             .map_err(|_| io::Error::other("Not UTF-8 text; resolve it with :edit or :mergetool"))?;
-        let crlf = text.contains("\r\n");
+        let newlines = text.matches('\n').count();
+        let crlf = newlines > 0 && text.matches("\r\n").count() == newlines;
         let final_newline = text.ends_with('\n');
         let body = text.strip_suffix('\n').unwrap_or(&text);
-        let mut lines: Vec<String> = body
+        let lines: Vec<Rc<str>> = body
             .split('\n')
             .map(|line| {
                 if crlf {
-                    line.strip_suffix('\r').unwrap_or(line).to_owned()
+                    Rc::from(line.strip_suffix('\r').unwrap_or(line))
                 } else {
-                    line.to_owned()
+                    Rc::from(line)
                 }
             })
             .collect();
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
         let mut conflict = Self {
             path,
             lines,
@@ -232,6 +259,7 @@ impl Conflict {
             undo: Vec::new(),
             redo: Vec::new(),
             register: Vec::new(),
+            syntax: SyntaxCache::default(),
             search: None,
             highlight: true,
             notice: None,
@@ -256,7 +284,28 @@ impl Conflict {
 
     /// Whether the buffer differs from the file on disk.
     pub fn dirty(&self) -> bool {
-        self.contents() != self.saved
+        // Compare in place: this runs on every frame for the `[+]` mark.
+        let eol: &[u8] = if self.crlf { b"\r\n" } else { b"\n" };
+        let mut rest = self.saved.as_slice();
+        for (index, line) in self.lines.iter().enumerate() {
+            if index > 0 {
+                let Some(after) = rest.strip_prefix(eol) else {
+                    return true;
+                };
+                rest = after;
+            }
+            let Some(after) = rest.strip_prefix(line.as_bytes()) else {
+                return true;
+            };
+            rest = after;
+        }
+        if self.final_newline {
+            let Some(after) = rest.strip_prefix(eol) else {
+                return true;
+            };
+            rest = after;
+        }
+        !rest.is_empty()
     }
 
     /// Write the buffer, returning what the file held before so the save
@@ -308,6 +357,7 @@ impl Conflict {
         let mut roles = vec![Role::Text; self.lines.len()];
         let mut open: Option<(usize, String, Option<usize>, Option<usize>)> = None;
         for (index, line) in self.lines.iter().enumerate() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
             let Some(marker) = line.chars().next() else {
                 continue;
             };
@@ -437,7 +487,7 @@ impl Conflict {
         self.checkpoint();
         self.lines.splice(block.start..=block.end, replacement);
         if self.lines.is_empty() {
-            self.lines.push(String::new());
+            self.lines.push(Rc::from(""));
         }
         self.reindex();
         self.row = block.start.min(self.lines.len() - 1);
@@ -511,7 +561,7 @@ impl Conflict {
     fn insert_char(&mut self, ch: char) {
         let mut chars = self.chars(self.row);
         chars.insert(self.col.min(chars.len()), ch);
-        self.lines[self.row] = chars.into_iter().collect();
+        self.lines[self.row] = chars.into_iter().collect::<String>().into();
         self.col += 1;
     }
 
@@ -519,7 +569,7 @@ impl Conflict {
         let to = to.min(self.lines.len() - 1);
         self.register = self.lines.drain(from..=to).collect();
         if self.lines.is_empty() {
-            self.lines.push(String::new());
+            self.lines.push(Rc::from(""));
         }
         self.row = from.min(self.lines.len() - 1);
         self.reindex();
@@ -746,8 +796,8 @@ impl Conflict {
                 let chars = self.chars(self.row);
                 let at = self.col.min(chars.len());
                 let rest: String = chars[at..].iter().collect();
-                self.lines[self.row] = chars[..at].iter().collect();
-                self.lines.insert(self.row + 1, rest);
+                self.lines[self.row] = chars[..at].iter().collect::<String>().into();
+                self.lines.insert(self.row + 1, rest.into());
                 self.row += 1;
                 self.col = 0;
                 self.reindex();
@@ -756,13 +806,13 @@ impl Conflict {
                 if self.col > 0 {
                     let mut chars = self.chars(self.row);
                     chars.remove(self.col - 1);
-                    self.lines[self.row] = chars.into_iter().collect();
+                    self.lines[self.row] = chars.into_iter().collect::<String>().into();
                     self.col -= 1;
                 } else if self.row > 0 {
                     let line = self.lines.remove(self.row);
                     self.row -= 1;
                     self.col = self.line_len(self.row);
-                    self.lines[self.row].push_str(&line);
+                    self.lines[self.row] = format!("{}{line}", self.lines[self.row]).into();
                     self.reindex();
                 }
             }
@@ -770,10 +820,10 @@ impl Conflict {
                 let mut chars = self.chars(self.row);
                 if self.col < chars.len() {
                     chars.remove(self.col);
-                    self.lines[self.row] = chars.into_iter().collect();
+                    self.lines[self.row] = chars.into_iter().collect::<String>().into();
                 } else if self.row + 1 < self.lines.len() {
                     let next = self.lines.remove(self.row + 1);
-                    self.lines[self.row].push_str(&next);
+                    self.lines[self.row] = format!("{}{next}", self.lines[self.row]).into();
                     self.reindex();
                 }
             }
@@ -1009,14 +1059,14 @@ impl Conflict {
             }
             (_, Some('o')) => {
                 self.start_insert();
-                self.lines.insert(self.row + 1, String::new());
+                self.lines.insert(self.row + 1, Rc::from(""));
                 self.row += 1;
                 self.col = 0;
                 self.reindex();
             }
             (_, Some('O')) => {
                 self.start_insert();
-                self.lines.insert(self.row, String::new());
+                self.lines.insert(self.row, Rc::from(""));
                 self.col = 0;
                 self.reindex();
             }
@@ -1026,7 +1076,7 @@ impl Conflict {
                     self.checkpoint();
                     let end = (self.col + count).min(chars.len());
                     chars.drain(self.col.min(chars.len())..end);
-                    self.lines[self.row] = chars.into_iter().collect();
+                    self.lines[self.row] = chars.into_iter().collect::<String>().into();
                     self.reindex();
                     self.clamp_col();
                 }
@@ -1034,7 +1084,10 @@ impl Conflict {
             (_, Some('D')) => {
                 self.checkpoint();
                 let chars = self.chars(self.row);
-                self.lines[self.row] = chars[..self.col.min(chars.len())].iter().collect();
+                self.lines[self.row] = chars[..self.col.min(chars.len())]
+                    .iter()
+                    .collect::<String>()
+                    .into();
                 self.reindex();
                 self.clamp_col();
             }
@@ -1111,7 +1164,7 @@ impl Conflict {
                     .take_while(|ch| ch.is_whitespace())
                     .collect();
                 self.col = indent.chars().count();
-                self.lines[self.row] = indent;
+                self.lines[self.row] = indent.into();
                 self.mode = Mode::Insert;
                 self.reindex();
             }
@@ -1168,7 +1221,8 @@ impl Conflict {
             .filter(|_| self.highlight)
             .map(|(query, _)| query.to_lowercase())
             .filter(|query| !query.is_empty());
-        let syntax = self.syntax(self.top, self.height);
+        self.update_syntax(self.top + self.height);
+        let syntax = &self.syntax.rows;
         let lines: Vec<Line> = (self.top..self.lines.len())
             .take(self.height)
             .map(|row| {
@@ -1190,8 +1244,8 @@ impl Conflict {
                     number_style,
                 )];
                 let kinds = syntax
-                    .get(row - self.top)
-                    .map(|tokens| crate::syntax::char_tokens(&self.lines[row], tokens))
+                    .get(row)
+                    .map(|cached| crate::syntax::char_tokens(&self.lines[row], &cached.tokens))
                     .unwrap_or_default();
                 let text = visible(&self.lines[row], &kinds, self.left, self.text_width);
                 let cursor = (row == self.row).then(|| cursor_x.saturating_sub(self.left));
@@ -1229,26 +1283,56 @@ impl Conflict {
         self.draw_command(frame, command);
     }
 
-    /// Syntax colors for `count` rows from `from`, scanning from the top so
-    /// comments and strings opened earlier carry over. Each side of a
-    /// conflict starts from the state before it, so an unclosed string on
-    /// one side does not color the other. Empty without a known language.
-    fn syntax(
-        &self,
-        from: usize,
-        count: usize,
-    ) -> Vec<Vec<(std::ops::Range<usize>, crate::syntax::Token)>> {
+    /// Bring the syntax colors of the first `until` rows up to date,
+    /// scanning from the top so comments and strings opened earlier carry
+    /// over. Each side of a conflict starts from the state before it, so an
+    /// unclosed string on one side does not color the other. Rows are
+    /// reused while they and every row above them are unchanged, so a frame
+    /// re-colors only from the first edited row down to the screen's end.
+    fn update_syntax(&mut self, until: usize) {
         let Some(language) = crate::syntax::detect(
             &self.path.to_string_lossy(),
-            self.lines.first().map(String::as_str),
+            self.lines.first().map(|line| &**line),
         ) else {
-            return Vec::new();
+            self.syntax = SyntaxCache::default();
+            return;
         };
-        let mut highlighter = crate::syntax::Highlighter::new(language);
-        let mut before = highlighter.state().clone();
-        let mut result = Vec::with_capacity(count);
-        for (row, line) in self.lines.iter().enumerate().take(from + count) {
-            let tokens = match self.roles.get(row).copied().unwrap_or(Role::Text) {
+        let cache = &mut self.syntax;
+        if !cache
+            .language
+            .is_some_and(|known| std::ptr::eq(known, language))
+        {
+            *cache = SyntaxCache {
+                language: Some(language),
+                rows: Vec::new(),
+            };
+        }
+        let mut highlighter: Option<crate::syntax::Highlighter> = None;
+        let mut before = crate::syntax::State::default();
+        for (row, line) in self.lines.iter().enumerate().take(until) {
+            let role = self.roles.get(row).copied().unwrap_or(Role::Text);
+            let hash = line_hash(line);
+            let highlighter = match &mut highlighter {
+                Some(highlighter) => highlighter,
+                None => {
+                    if cache
+                        .rows
+                        .get(row)
+                        .is_some_and(|cached| cached.hash == hash && cached.role == role)
+                    {
+                        continue;
+                    }
+                    // The first changed row: re-color from here on.
+                    cache.rows.truncate(row);
+                    let mut fresh = crate::syntax::Highlighter::new(language);
+                    if let Some(previous) = cache.rows.last() {
+                        fresh.set_state(previous.after.clone());
+                        before.clone_from(&previous.side);
+                    }
+                    highlighter.insert(fresh)
+                }
+            };
+            let tokens = match role {
                 Role::StartMarker => {
                     before = highlighter.state().clone();
                     Vec::new()
@@ -1262,11 +1346,14 @@ impl Conflict {
                     highlighter.tokens(line)
                 }
             };
-            if row >= from {
-                result.push(tokens);
-            }
+            cache.rows.push(SyntaxRow {
+                hash,
+                role,
+                tokens,
+                after: highlighter.state().clone(),
+                side: before.clone(),
+            });
         }
-        result
     }
 
     /// Neovim-style virtual text after a marker line.
@@ -1401,8 +1488,20 @@ fn role_style(role: Role) -> Style {
 fn char_width(ch: char) -> usize {
     if ch == '\t' {
         TAB_WIDTH
+    } else if ch.is_control() {
+        // Shown in caret notation (`^M`), as Vim does.
+        caret(ch).map_or(0, |_| 2)
     } else {
         ch.width().unwrap_or(0)
+    }
+}
+
+/// The letter after `^` for an ASCII control character: `\r` is `M`.
+fn caret(ch: char) -> Option<char> {
+    match ch {
+        '\x7f' => Some('?'),
+        '\0'..='\x1f' => char::from_u32(ch as u32 + 0x40),
+        _ => None,
     }
 }
 
@@ -1427,6 +1526,11 @@ fn visible(
         if x + w > left && x < left + width {
             if ch == '\t' {
                 cells.extend(std::iter::repeat_n((" ".to_owned(), kind), w));
+            } else if let Some(letter) = caret(ch) {
+                cells.push(("^".to_owned(), kind));
+                cells.push((letter.to_string(), kind));
+            } else if ch.is_control() {
+                // No width and no caret form: never send it to the terminal.
             } else {
                 cells.push((ch.to_string(), kind));
             }
@@ -1609,6 +1713,7 @@ mod tests {
             let key = match ch {
                 '\u{1b}' => KeyEvent::from(KeyCode::Esc),
                 '\n' => KeyEvent::from(KeyCode::Enter),
+                '\u{12}' => KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
                 ch => KeyEvent::from(KeyCode::Char(ch)),
             };
             conflict.handle(key);
@@ -1675,6 +1780,57 @@ mod tests {
         assert_eq!(conflict.contents(), b"gamma\ntail\n");
         keys(&mut conflict, "3G");
         assert_eq!(conflict.row, 1);
+    }
+
+    #[test]
+    fn mixed_line_endings_are_kept_as_they_are() {
+        let text = "a\r\nb\n<<<<<<< HEAD\r\nx\n=======\r\ny\n>>>>>>> b\r\nz\n";
+        let mut conflict = conflict(text);
+        assert!(!conflict.dirty(), "opening must not change the file");
+        assert_eq!(conflict.contents(), text.as_bytes());
+        assert_eq!(conflict.blocks.len(), 1, "markers ending in \\r are found");
+        keys(&mut conflict, "ct");
+        assert_eq!(conflict.contents(), b"a\r\nb\ny\nz\n");
+        assert_eq!(display_width("a\r", 2), 3, "\\r takes two columns as ^M");
+    }
+
+    #[test]
+    fn dirty_matches_the_written_contents() {
+        for text in ["", "a", "a\n", "a\r\nb\r\n", "a\nb", "<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b\n"] {
+            let mut conflict = conflict(text);
+            assert!(!conflict.dirty(), "{text:?}");
+            for edit in ["x", "u", "ox\u{1b}", "u", "dd", "u\u{12}", "u"] {
+                keys(&mut conflict, edit);
+                assert_eq!(
+                    conflict.dirty(),
+                    conflict.contents() != conflict.saved,
+                    "{text:?} after {edit:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_syntax_matches_a_fresh_scan_after_edits() {
+        let text = "fn a() {}\n/* open\n<<<<<<< HEAD\nlet s = \"x\n=======\nlet t = 1;\n>>>>>>> b\nclose */ let u = 2;\n// end\n";
+        let mut conflict = Conflict::new(
+            PathBuf::from("file.rs"),
+            text.as_bytes().to_vec(),
+            Vec::new(),
+            7,
+        )
+        .unwrap();
+        let tokens = |conflict: &Conflict| -> Vec<_> {
+            conflict.syntax.rows.iter().map(|row| row.tokens.clone()).collect()
+        };
+        for edit in ["", "ggx", "jjjA\"\u{1b}", "u", "ggjdd", "G", "ggct", "u"] {
+            keys(&mut conflict, edit);
+            conflict.update_syntax(conflict.lines.len());
+            let cached = tokens(&conflict);
+            conflict.syntax = SyntaxCache::default();
+            conflict.update_syntax(conflict.lines.len());
+            assert_eq!(cached, tokens(&conflict), "after {edit:?}");
+        }
     }
 
     #[test]
