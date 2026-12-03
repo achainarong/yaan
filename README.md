@@ -190,7 +190,12 @@ use an SSH agent or a credential helper.
   and `O`/`T` apply current or incoming to every conflict. Decided conflicts
   show their result in place; `u` undecides one, `z` undoes the last choice,
   Tab switches to a side-by-side view, `e` saves and opens your editor, and
-  `M` runs `git mergetool`. Enter saves the choices made so far: conflicts
+  `M` runs `git mergetool`. Every line shows its line number in the file
+  on disk. `F` lets you move freely through the whole file (`j`/`k` line by
+  line, Ctrl+D/U pages, `g`/`G` top and bottom, `n`/`N` conflicts); the
+  pick keys act on the conflict under the cursor, and `F` again goes back
+  to jumping between conflicts. `/` searches the file: Enter jumps to the
+  first match, `n`/`N` move between matches, and Esc clears the search. Enter saves the choices made so far: conflicts
   left undecided keep their markers, so you can come back to them.
   Once no conflict is left, the file is staged by default. Fixing a file in
   your editor (`e`) or `git mergetool` (`M`) works too: when you return,

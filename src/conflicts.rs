@@ -261,6 +261,17 @@ pub struct Conflict {
     follow: bool,
     /// Esc was pressed once with unsaved choices.
     confirm_close: bool,
+    /// `F`: move freely through the whole file line by line; the conflict
+    /// under the cursor is the one the keys decide.
+    free: bool,
+    /// The row under the cursor in free mode.
+    cursor: usize,
+    /// Rows of the file view at the last draw, for paging.
+    height: usize,
+    /// `/`: the query, and whether it is still being typed.
+    search: Option<(String, bool)>,
+    /// Byte offset of each line start in `original`, for line numbers.
+    line_starts: Vec<usize>,
     pub notice: Option<String>,
     /// What is being resolved and how far along, such as
     /// `Merge branch 'feature' · file 2/7`; set by the repository view.
@@ -322,9 +333,24 @@ impl Conflict {
             offset: 0,
             follow: true,
             confirm_close: false,
+            free: false,
+            cursor: 0,
+            height: 20,
+            search: None,
+            line_starts: Vec::new(),
             notice: None,
             context: None,
         };
+        conflict.line_starts = std::iter::once(0)
+            .chain(
+                conflict
+                    .original
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, byte)| **byte == b'\n')
+                    .map(|(index, _)| index + 1),
+            )
+            .collect();
         conflict.layout();
         conflict
     }
@@ -438,12 +464,174 @@ impl Conflict {
     }
 
     fn select(&mut self, index: usize) {
+        self.select_hunk(index);
+        self.follow = true;
+        if self.free {
+            self.cursor = self.starts.get(index).copied().unwrap_or(self.cursor);
+        }
+    }
+
+    /// Make `index` the conflict the keys decide, without moving the view.
+    fn select_hunk(&mut self, index: usize) {
         self.nav.select(index, self.hunks.len());
         let sides = self.hunks[self.selected()].sides();
         if !sides.contains(&self.side) {
             self.side = Side::Current;
         }
+    }
+
+    /// The 1-based line of the file on disk (markers included, as your
+    /// editor shows it) where `line` starts.
+    fn line_number(&self, line: &Range<usize>) -> usize {
+        self.line_starts
+            .partition_point(|&start| start <= line.start)
+            .max(1)
+    }
+
+    /// Move the free-mode cursor by `rows`, selecting the conflict it lands
+    /// in.
+    fn move_cursor(&mut self, rows: isize) {
+        let last = self.rows.len().saturating_sub(1);
+        self.cursor = self.cursor.saturating_add_signed(rows).min(last);
+        if let Some(hunk) = self.rows.get(self.cursor).and_then(Row::hunk)
+            && hunk != self.selected()
+        {
+            self.select_hunk(hunk);
+        }
+    }
+
+    /// `F`: toggle between jumping conflict to conflict and moving freely
+    /// through the whole file.
+    fn toggle_free(&mut self) {
+        self.free = !self.free;
+        self.split = false;
+        if self.free {
+            self.cursor = self
+                .starts
+                .get(self.selected())
+                .copied()
+                .unwrap_or_default();
+        } else if let Some(hunk) = self.rows.get(self.cursor).and_then(Row::hunk) {
+            self.select(hunk);
+        }
         self.follow = true;
+    }
+
+    /// The text of a row, for searching.
+    fn row_text(&self, row: &Row) -> String {
+        match row {
+            Row::Text(line) | Row::Side { line, .. } | Row::Kept { line, .. } => self.text(line),
+            Row::Marker { text, .. } => text.clone(),
+        }
+    }
+
+    /// Move the cursor to the next (or previous) row matching the search,
+    /// wrapping around; matches can be anywhere, so this moves freely.
+    fn jump_to_match(&mut self, forward: bool, include_current: bool) {
+        let Some(query) = self
+            .search
+            .as_ref()
+            .map(|(query, _)| query.to_lowercase())
+            .filter(|query| !query.is_empty())
+        else {
+            return;
+        };
+        if !self.free {
+            self.toggle_free();
+        }
+        let len = self.rows.len();
+        let start = usize::from(!include_current);
+        let found = (start..len + start)
+            .map(|step| {
+                if forward {
+                    (self.cursor + step) % len
+                } else {
+                    (self.cursor + len - step % len) % len
+                }
+            })
+            .find(|&index| {
+                self.row_text(&self.rows[index])
+                    .to_lowercase()
+                    .contains(&query)
+            });
+        let matches = self
+            .rows
+            .iter()
+            .filter(|row| self.row_text(row).to_lowercase().contains(&query))
+            .count();
+        match found {
+            Some(index) => {
+                let delta = isize::try_from(index).unwrap_or(isize::MAX)
+                    - isize::try_from(self.cursor).unwrap_or(isize::MAX);
+                self.move_cursor(delta);
+                // Put the match a third down the view.
+                self.offset = self.cursor.saturating_sub(self.height / 3);
+                self.notice = Some(format!(
+                    "/{query} · {matches} matching lines · n/N next/previous · Esc clear"
+                ));
+            }
+            None => self.notice = Some(format!("/{query} · no matches")),
+        }
+    }
+
+    /// Keys while a search is typed; returns whether the key was used.
+    fn handle_search(&mut self, key: KeyEvent) -> bool {
+        let Some((query, typing)) = &mut self.search else {
+            return false;
+        };
+        if *typing {
+            match key.code {
+                KeyCode::Esc => self.search = None,
+                KeyCode::Enter => {
+                    *typing = false;
+                    self.jump_to_match(true, true);
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                }
+                _ => {
+                    if let Some(ch) = typed_character(key) {
+                        query.push(ch);
+                    }
+                }
+            }
+            return true;
+        }
+        match (key.code, typed_character(key)) {
+            (KeyCode::Esc, _) => self.search = None,
+            (_, Some(ch @ ('n' | 'N'))) => self.jump_to_match(ch == 'n', false),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Keys of free mode; `None` lets the usual conflict keys handle it.
+    fn handle_free(&mut self, key: KeyEvent) -> Option<Action> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let page = isize::try_from(self.height.max(1)).unwrap_or(20);
+        let typed = typed_character(key);
+        match (key.code, typed) {
+            (KeyCode::Down, _) | (_, Some('j')) => self.move_cursor(1),
+            (KeyCode::Up, _) | (_, Some('k')) => self.move_cursor(-1),
+            (_, Some('J')) => self.move_cursor(5),
+            (_, Some('K')) => self.move_cursor(-5),
+            (KeyCode::PageDown, _) => self.move_cursor(page),
+            (KeyCode::PageUp, _) => self.move_cursor(-page),
+            (KeyCode::Char('d'), _) if control => self.move_cursor(page / 2),
+            (KeyCode::Char('u'), _) if control => self.move_cursor(-page / 2),
+            (KeyCode::Home, _) | (_, Some('g')) => self.move_cursor(-isize::MAX),
+            (KeyCode::End, _) | (_, Some('G')) => self.move_cursor(isize::MAX),
+            // Deciding needs the cursor on a conflict.
+            (_, Some(' ' | 'o' | 't' | 'b' | 'r' | 'a' | 'x' | 'u' | 'h' | 'l'))
+            | (KeyCode::Left | KeyCode::Right, _)
+                if self.rows.get(self.cursor).and_then(Row::hunk).is_none() =>
+            {
+                self.notice =
+                    Some("Move onto a conflict first (n/N jump to the next/previous one)".into());
+            }
+            _ => return None,
+        }
+        Some(Action::Stay)
     }
 
     fn move_side(&mut self, forward: bool) {
@@ -463,6 +651,22 @@ impl Conflict {
     pub fn handle(&mut self, key: KeyEvent) -> Action {
         let confirm_close = std::mem::take(&mut self.confirm_close);
         self.notice = None;
+        if self.handle_search(key) {
+            return Action::Stay;
+        }
+        if typed_character(key) == Some('/') {
+            self.search = Some((String::new(), true));
+            return Action::Stay;
+        }
+        if typed_character(key) == Some('F') {
+            self.toggle_free();
+            return Action::Stay;
+        }
+        if self.free
+            && let Some(action) = self.handle_free(key)
+        {
+            return action;
+        }
         let index = self.selected();
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -477,6 +681,7 @@ impl Conflict {
             KeyCode::Enter => return Action::Save,
             KeyCode::Tab => {
                 self.split = !self.split;
+                self.free = false;
                 self.follow = true;
             }
             KeyCode::Left => self.move_side(false),
@@ -611,6 +816,14 @@ impl Conflict {
         rows.extend(lines(previous..self.original.len()).map(Row::Text));
         self.rows = rows;
         self.starts = starts;
+        if self.free {
+            self.cursor = self
+                .starts
+                .get(self.selected())
+                .copied()
+                .unwrap_or(self.cursor)
+                .min(self.rows.len().saturating_sub(1));
+        }
     }
 
     fn text(&self, line: &Range<usize>) -> String {
@@ -668,13 +881,20 @@ impl Conflict {
         } else {
             self.draw_file(frame, body);
         }
-        let notice_text = self.notice.clone().unwrap_or_else(|| {
+        let typing = self
+            .search
+            .as_ref()
+            .filter(|(_, typing)| *typing)
+            .map(|(query, _)| format!("/{}▏ Enter find · Esc cancel", git::label(query)));
+        let notice_text = typing.clone().or_else(|| self.notice.clone()).unwrap_or_else(|| {
             format!(
                 " Space keeps the highlighted side ({}) · + added, - removed vs the side it is compared with",
                 self.side.name()
             )
         });
-        let notice_style = if self.notice.is_some() {
+        let notice_style = if typing.is_some() {
+            Style::new().fg(Color::Cyan)
+        } else if self.notice.is_some() {
             Style::new().fg(Color::Yellow)
         } else {
             theme.options_text
@@ -685,18 +905,34 @@ impl Conflict {
         );
         frame.render_widget(
             Paragraph::new(crate::fit_keys(
-                &[
-                    "j/k conflict",
-                    "h/l side",
-                    "Space pick",
-                    "o/t/b current/incoming/both",
-                    "]/[ next/prev file",
-                    "Enter save",
-                    "z undo",
-                    "O/T all",
-                    "Tab split",
-                    "e edit",
-                ],
+                if self.free {
+                    &[
+                        "j/k line",
+                        "n/N conflict",
+                        "/ search",
+                        "Space/o/t/b pick here",
+                        "F back to jumping",
+                        "Ctrl+D/U page",
+                        "g/G top/bottom",
+                        "Enter save",
+                        "]/[ next/prev file",
+                    ]
+                } else {
+                    &[
+                        "j/k conflict",
+                        "h/l side",
+                        "Space pick",
+                        "o/t/b current/incoming/both",
+                        "F move freely",
+                        "/ search",
+                        "]/[ next/prev file",
+                        "Enter save",
+                        "z undo",
+                        "O/T all",
+                        "Tab split",
+                        "e edit",
+                    ]
+                },
                 guide.width,
             ))
             .style(theme.options_text),
@@ -709,88 +945,134 @@ impl Conflict {
         let block = theme
             .block()
             .border_style(theme.border_style(true, false))
-            .title(" Merged file ");
+            .title(if self.free {
+                " Merged file · moving freely (F to jump between conflicts) "
+            } else {
+                " Merged file "
+            });
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let height = usize::from(inner.height);
+        self.height = height.max(1);
         let index = self.selected();
         if self.follow {
             self.follow = false;
-            let start = self.starts.get(index).copied().unwrap_or_default();
+            let start = if self.free {
+                self.cursor
+            } else {
+                self.starts.get(index).copied().unwrap_or_default()
+            };
             self.offset = start.saturating_sub(height / 3);
         }
+        if self.free {
+            // Keep the cursor on screen.
+            if self.cursor < self.offset {
+                self.offset = self.cursor;
+            } else if self.cursor >= self.offset + height {
+                self.offset = self.cursor + 1 - height;
+            }
+        }
         self.offset = self.offset.min(self.rows.len().saturating_sub(height));
+        let number_width = self.line_starts.len().to_string().len();
+        let query = self
+            .search
+            .as_ref()
+            .map(|(query, _)| query.to_lowercase())
+            .filter(|query| !query.is_empty());
         let lines: Vec<Line> = self
             .rows
             .iter()
+            .enumerate()
             .skip(self.offset)
             .take(height)
-            .map(|row| {
-                let selected = row.hunk() == Some(index);
-                // Tag letter, bar (▶ on the side Space keeps), change mark.
-                let gutter = |side: Option<Side>, sign: Span<'static>| {
-                    let color = side.map_or(Color::DarkGray, Side::color);
-                    let bar = match (selected, side) {
-                        (true, Some(side)) if side == self.side => "▶",
-                        (true, _) => "┃",
-                        _ => "│",
-                    };
-                    vec![
-                        Span::styled(
-                            side.map_or(" ", Side::tag),
-                            Style::new().fg(color).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(bar, Style::new().fg(color)),
-                        sign,
-                        Span::raw(" "),
-                    ]
+            .map(|(row_index, row)| {
+                let number = match row {
+                    Row::Text(line) | Row::Side { line, .. } | Row::Kept { line, .. } => {
+                        format!("{:>number_width$} ", self.line_number(line))
+                    }
+                    Row::Marker { .. } => " ".repeat(number_width + 1),
                 };
-                match row {
-                    Row::Text(line) => {
-                        Line::from(vec![Span::raw("    "), Span::raw(self.text(line))])
-                    }
-                    Row::Marker { text, side, hunk } => {
-                        let decided = self.hunks[*hunk].choice.is_some();
-                        let mut style = Style::new().fg(side.map_or(Color::DarkGray, Side::color));
-                        if side.is_some() || selected {
-                            style = style.add_modifier(Modifier::BOLD);
-                        }
-                        if selected && *side == Some(self.side) {
-                            style = style.add_modifier(Modifier::REVERSED);
-                        }
-                        if decided {
-                            style = style.fg(Color::Green).add_modifier(Modifier::ITALIC);
-                        }
-                        let mut spans = gutter(*side, Span::raw(" "));
-                        spans.push(Span::styled(format!(" {} ", git::label(text)), style));
-                        Line::from(spans)
-                    }
-                    Row::Side {
-                        side, sign, line, ..
-                    } => {
-                        let mut style = sign.style();
-                        if selected && *side == self.side {
-                            style = style.add_modifier(Modifier::BOLD);
-                        }
-                        let mut spans = gutter(Some(*side), sign.mark());
-                        spans.push(Span::styled(self.text(line), style));
-                        Line::from(spans)
-                    }
-                    Row::Kept { side, line, .. } => Line::from(vec![
-                        Span::styled(
-                            side.tag(),
-                            Style::new().fg(side.color()).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            if selected { "┃✓ " } else { "│✓ " },
-                            Style::new().fg(side.color()),
-                        ),
-                        Span::raw(self.text(line)),
-                    ]),
+                (row_index, number, row)
+            })
+            .map(|(row_index, number, row)| {
+                let line = self.file_row(row, index);
+                let mut spans = vec![Span::styled(number, Style::new().fg(Color::DarkGray))];
+                spans.extend(line.spans);
+                let mut line = Line::from(spans);
+                if let Some(query) = &query {
+                    line = git::highlight(line, query);
                 }
+                if self.free && row_index == self.cursor {
+                    line = line.style(theme.selected_line);
+                }
+                line
             })
             .collect();
         frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    /// One row of the whole-file view, without its line number.
+    fn file_row(&self, row: &Row, index: usize) -> Line<'static> {
+        let selected = row.hunk() == Some(index);
+        // Tag letter, bar (▶ on the side Space keeps), change mark.
+        let gutter = |side: Option<Side>, sign: Span<'static>| {
+            let color = side.map_or(Color::DarkGray, Side::color);
+            let bar = match (selected, side) {
+                (true, Some(side)) if side == self.side => "▶",
+                (true, _) => "┃",
+                _ => "│",
+            };
+            vec![
+                Span::styled(
+                    side.map_or(" ", Side::tag),
+                    Style::new().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(bar, Style::new().fg(color)),
+                sign,
+                Span::raw(" "),
+            ]
+        };
+        match row {
+            Row::Text(line) => Line::from(vec![Span::raw("    "), Span::raw(self.text(line))]),
+            Row::Marker { text, side, hunk } => {
+                let decided = self.hunks[*hunk].choice.is_some();
+                let mut style = Style::new().fg(side.map_or(Color::DarkGray, Side::color));
+                if side.is_some() || selected {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                if selected && *side == Some(self.side) {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+                if decided {
+                    style = style.fg(Color::Green).add_modifier(Modifier::ITALIC);
+                }
+                let mut spans = gutter(*side, Span::raw(" "));
+                spans.push(Span::styled(format!(" {} ", git::label(text)), style));
+                Line::from(spans)
+            }
+            Row::Side {
+                side, sign, line, ..
+            } => {
+                let mut style = sign.style();
+                if selected && *side == self.side {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                let mut spans = gutter(Some(*side), sign.mark());
+                spans.push(Span::styled(self.text(line), style));
+                Line::from(spans)
+            }
+            Row::Kept { side, line, .. } => Line::from(vec![
+                Span::styled(
+                    side.tag(),
+                    Style::new().fg(side.color()).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    if selected { "┃✓ " } else { "│✓ " },
+                    Style::new().fg(side.color()),
+                ),
+                Span::raw(self.text(line)),
+            ]),
+        }
     }
 
     fn draw_split(&mut self, frame: &mut Frame, area: Rect) {
@@ -1173,6 +1455,36 @@ mod tests {
                 (Sign::Context, b"c\n"),
                 (Sign::Added, b"d\n"),
             ]
+        );
+    }
+
+    #[test]
+    fn free_mode_moves_by_line_and_picks_the_conflict_under_the_cursor() {
+        let original =
+            b"a\n<<<<<<< HEAD\none\n=======\nuno\n>>>>>>> es\nb\n<<<<<<< HEAD\ntwo\n=======\ndos\n>>>>>>> es\nc\n";
+        let mut conflict = conflict(original, 7);
+        let key = |ch| KeyEvent::from(KeyCode::Char(ch));
+        conflict.handle(key('F'));
+        assert!(conflict.free);
+        // Top of the file is plain text: picking is refused.
+        conflict.handle(key('g'));
+        conflict.handle(key('t'));
+        assert!(conflict.hunks.iter().all(|hunk| hunk.choice.is_none()));
+        // `/dos` lands in the second conflict, so `t` decides that one.
+        conflict.handle(key('/'));
+        for ch in "dos".chars() {
+            conflict.handle(key(ch));
+        }
+        conflict.handle(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(conflict.selected(), 1);
+        conflict.handle(KeyEvent::from(KeyCode::Esc));
+        conflict.handle(key('t'));
+        assert_eq!(conflict.hunks[1].choice, Some(Choice::Incoming));
+        assert_eq!(conflict.hunks[0].choice, None);
+        // Line numbers follow the file on disk, markers included.
+        assert_eq!(
+            conflict.line_number(&(original.len() - 2..original.len())),
+            13
         );
     }
 

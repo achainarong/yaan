@@ -105,6 +105,8 @@ Enter on a conflicted file: the whole file, each conflict inline.
 | Key | Action |
 |---|---|
 | `j / k, n / N` | Next / previous conflict |
+| `F` | Move freely through the whole file: j/k line by line (line numbers as on disk), Ctrl+D/U page, g/G top/bottom, n/N conflicts; pick keys act on the conflict under the cursor. F again jumps between conflicts |
+| `/` | Search the file: Enter jumps to the first match (moving freely), n / N next / previous match, Esc clears |
 | `h / l, ← / →` | Highlight the current, base, or incoming side |
 | `Space` | Keep the highlighted side and go to the next conflict |
 | `o / t / b` | Keep current (ours) / incoming (theirs) / both |
