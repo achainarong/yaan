@@ -283,6 +283,8 @@ pub struct Panel {
     /// Bumped whenever `preview` changes, for `preview_render`.
     preview_version: u64,
     preview_render: git::RenderedDiff,
+    /// Remotes whose branches show under them in the Remotes list (Space).
+    expanded: Vec<String>,
 }
 
 /// Everything a background thread needs to read a panel's items.
@@ -293,19 +295,54 @@ pub struct LoadRequest {
     pub limit: usize,
     pub config: Config,
     pub scope: Option<String>,
+    pub expanded: Vec<String>,
 }
 
 impl LoadRequest {
     pub fn run(&self) -> io::Result<Vec<Item>> {
-        load(
+        let items = load(
             &self.path,
             self.view,
             self.filter.as_ref(),
             self.limit,
             &self.config,
             self.scope.as_deref(),
-        )
+        )?;
+        remote_tree(&self.path, self.view, items, &self.expanded, &self.config)
     }
+}
+
+/// In the Remotes list, mark each remote ▸ or ▾ and put the branches of
+/// the expanded ones under it, indented. Other lists pass through.
+fn remote_tree(
+    path: &Path,
+    view: View,
+    items: Vec<Item>,
+    expanded: &[String],
+    config: &Config,
+) -> io::Result<Vec<Item>> {
+    if view != View::Remotes {
+        return Ok(items);
+    }
+    let mut tree = Vec::with_capacity(items.len());
+    for mut remote in items {
+        let open = expanded.contains(&remote.id);
+        remote.label = format!("{} {}", if open { "▾" } else { "▸" }, remote.label);
+        let id = remote.id.clone();
+        tree.push(remote);
+        if !open {
+            continue;
+        }
+        let branches = load(path, View::RemoteBranches, None, 0, config, Some(&id))?;
+        for mut branch in branches {
+            branch.label = format!("  {}", branch.label);
+            if !branch.spans.is_empty() {
+                branch.spans.insert(0, ratatui::text::Span::raw("  "));
+            }
+            tree.push(branch);
+        }
+    }
+    Ok(tree)
 }
 
 pub enum Action {
@@ -360,6 +397,7 @@ impl Panel {
             preview_width: 1,
             preview_version: 0,
             preview_render: git::RenderedDiff::default(),
+            expanded: Vec::new(),
         }
     }
 
@@ -431,6 +469,38 @@ impl Panel {
             .map(|&index| &self.items[index])
     }
 
+    /// What the selection is: a branch row under an expanded remote acts
+    /// as a remote branch, every other row as the list's own kind.
+    pub fn item_view(&self) -> View {
+        match self.selected() {
+            Some(item) if self.view == View::Remotes && item.id.starts_with("refs/remotes/") => {
+                View::RemoteBranches
+            }
+            _ => self.view,
+        }
+    }
+
+    /// Space on a remote in the Remotes list: show or hide its branches
+    /// under it. False when the selection is not a remote.
+    pub fn toggle_remote(&mut self, path: &Path) -> bool {
+        let Some(item) = self.selected() else {
+            return false;
+        };
+        if self.view != View::Remotes || item.id.starts_with("refs/") {
+            return false;
+        }
+        let id = item.id.clone();
+        match self.expanded.iter().position(|remote| *remote == id) {
+            Some(index) => {
+                self.expanded.remove(index);
+            }
+            None => self.expanded.push(id),
+        }
+        let filter = self.history_filter.clone();
+        self.refresh(path, filter.as_ref());
+        true
+    }
+
     /// Set the scope without reading the items, for a background load.
     pub fn set_pending_scope(&mut self, scope: Option<String>) {
         self.scope = scope;
@@ -454,6 +524,7 @@ impl Panel {
             limit: self.limit,
             config: (*self.config).clone(),
             scope: self.scope.clone(),
+            expanded: self.expanded.clone(),
         })
     }
 
@@ -834,7 +905,10 @@ impl Panel {
                     self.limit,
                     &self.config,
                     self.scope.as_deref(),
-                ),
+                )
+                .and_then(|items| {
+                    remote_tree(path, self.view, items, &self.expanded, &self.config)
+                }),
             },
         };
         if self.apply(items) {
@@ -982,7 +1056,7 @@ impl Panel {
         {
             self.range_preview(path, oldest, newest)
         } else {
-            match self.view {
+            match self.item_view() {
                 View::Branches | View::RemoteBranches => git::text(
                     path,
                     [
@@ -1368,6 +1442,7 @@ impl Panel {
             .as_ref()
             .map(|(query, _)| query.to_lowercase())
             .filter(|query| !query.is_empty());
+        let selected_row = self.nav.state.selected();
         let items: Vec<_> = self
             .visible
             .iter()
@@ -1376,7 +1451,11 @@ impl Panel {
                 let label = &self.items[index].label;
                 let spans = &self.items[index].spans;
                 let line = match label.strip_prefix("◆ ") {
-                    _ if !spans.is_empty() => Line::from(spans.clone()),
+                    // The selected row is drawn reversed, which would turn
+                    // colored text into colored blocks.
+                    _ if !spans.is_empty() && Some(row) != selected_row => {
+                        Line::from(spans.clone())
+                    }
                     Some(rest) if self.view.commit_list() => Line::from(vec![
                         ratatui::text::Span::styled("◆ ", Color::Cyan),
                         rest.to_owned().into(),
@@ -1591,11 +1670,9 @@ pub(crate) fn load(
                         .iter()
                         .find_map(|prefix| id.strip_prefix(prefix))
                         .unwrap_or(id);
-                    let shown = if id.starts_with("refs/remotes/") {
-                        format!("remote/{name}")
-                    } else {
-                        name.into()
-                    };
+                    // Remote branches already sit on their remote's tab, and
+                    // their name starts with the remote (`origin/main`).
+                    let shown = name.to_owned();
                     let subject = git::label(subject);
                     let tracking = tracking(upstream, track);
                     let mut label = format!("{head} {shown}");

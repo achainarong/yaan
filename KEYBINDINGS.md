@@ -112,12 +112,14 @@ Window 3 (Alt+3): Local, one tab per remote, Remotes, Tags.
 
 | Key | Action |
 |---|---|
-| `Space` | Check out the branch (a tag as detached HEAD) |
+| `[ / ]` | Switch tab: Local, each remote's branches (origin …), Remotes, Tags |
+| `Alt+3` | Again: next tab |
+| `/` | Filter the tab's list as you type; Enter keeps it, Esc clears it |
+| `Space` | Check out the branch (a remote branch you have locally switches to yours; a tag as detached HEAD); on a remote in Remotes, show or hide its branches under it |
 | `n` | New branch from the selected one, and switch to it |
 | `Enter` | The branch's commits, or a remote's branches |
 | `o` | The branch's commits (full screen) |
 | `R` | Rebase onto the base marked with B in the commits (full screen) |
-| `/` | Filter the list |
 
 ## Commits window
 
@@ -125,6 +127,7 @@ Window 4 (Alt+4): Commits and Reflog tabs.
 
 | Key | Action |
 |---|---|
+| `[ / ]` | Switch tab: Commits or Reflog (Alt+4 again does too) |
 | `Enter` | The commit's files |
 | `v` | Select a range of commits |
 | `s / f` | Squash / fix up into the commit below |

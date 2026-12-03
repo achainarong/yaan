@@ -915,7 +915,7 @@ impl Repository {
         let Some(panel) = self.slot().and_then(|slot| self.overview[slot].as_ref()) else {
             return;
         };
-        let view = panel.view;
+        let view = panel.item_view();
         let Some(item) = panel.selected().cloned() else {
             return;
         };
@@ -1065,7 +1065,7 @@ impl Repository {
     fn open_menu(&mut self) {
         self.actions = Some(match self.active_panel() {
             Some(panel) => Actions::new(
-                Some(panel.view),
+                Some(panel.item_view()),
                 panel.selected().cloned(),
                 Rc::clone(&self.config),
             )
@@ -1510,6 +1510,20 @@ impl Repository {
                 "Check out commit (detached HEAD)"
             }
             (View::Tags, ' ') => "Check out tag (detached HEAD)",
+            // A remote has nothing to check out: Space opens its branches
+            // like Enter.
+            // Space on a remote shows its branches under it, as a tree.
+            (View::Remotes, ' ') => {
+                let root = self.root.clone();
+                let panel = match self.panel.as_mut() {
+                    Some(panel) => Some(panel),
+                    None => self.slot().and_then(|slot| self.overview[slot].as_mut()),
+                };
+                if let Some(panel) = panel {
+                    panel.toggle_remote(&root);
+                }
+                return true;
+            }
             (View::Stash, ' ') => "Apply stash (keep stash)",
             (View::Stash, 'g') => "Pop stash",
             (View::Stash, 'd') => "Drop stash",
@@ -1545,10 +1559,37 @@ impl Repository {
         if item.head {
             return;
         }
-        let args = if item.id.starts_with("refs/remotes/") {
-            vec!["switch", "--track", "--", &item.name]
-        } else {
-            vec!["switch", "--", &item.name]
+        // A remote branch already checked out locally under its own name
+        // switches to that local branch, as in LazyGit; otherwise a new
+        // local branch tracks it.
+        let local = item
+            .id
+            .strip_prefix("refs/remotes/")
+            .and_then(|_| {
+                git::remotes(&self.root).into_iter().find_map(|remote| {
+                    item.name
+                        .strip_prefix(&format!("{remote}/"))
+                        .map(str::to_owned)
+                })
+            })
+            .filter(|local| {
+                git::text(
+                    &self.root,
+                    [
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/heads/{local}"),
+                    ],
+                )
+                .is_ok()
+            });
+        let args = match &local {
+            Some(local) => vec!["switch", "--", local.as_str()],
+            None if item.id.starts_with("refs/remotes/") => {
+                vec!["switch", "--track", "--", &item.name]
+            }
+            None => vec!["switch", "--", &item.name],
         };
         let result = self
             .command_log
@@ -3446,7 +3487,7 @@ impl Repository {
         if let Some(panel) = &self.panel
             && !panel.editing()
         {
-            let view = panel.view;
+            let view = panel.item_view();
             if self.panel_shortcut(view, key) {
                 return false;
             }
@@ -3554,7 +3595,7 @@ impl Repository {
                 git_ui::Action::Menu => self.open_menu(),
                 git_ui::Action::Activate => {
                     if let Some(item) = panel.selected().cloned() {
-                        let view = panel.view;
+                        let view = panel.item_view();
                         self.activate(view, item);
                     }
                 }
@@ -3566,7 +3607,7 @@ impl Repository {
             if !panel.editing() {
                 // Window keys first: in the commits window `r`, `t`, and
                 // `S` are LazyGit's commit keys, not panel letters.
-                let view = panel.view;
+                let view = panel.item_view();
                 if self.panel_shortcut(view, key) {
                     return false;
                 }
@@ -4193,12 +4234,13 @@ impl Repository {
             } else if self.panel.is_none() && self.focus == STATUS {
                 " Enter recent repositories · a all-branches log · e edit config · o open config · J/K scroll · h/l windows · m actions · ? help".into()
             } else if let (None, Some(slot)) = (&self.panel, self.slot()) {
-                let keys = match self.overview[slot].as_ref().map(|panel| panel.view) {
-                    Some(View::Stash) => "Space apply · g pop · d drop · s new stash",
-                    Some(View::Branches | View::RemoteBranches | View::Commits | View::Reflog | View::Tags) => "Space check out",
-                    _ => "",
-                };
+                let keys = self.overview[slot]
+                    .as_ref()
+                    .map_or("", |panel| panel_keys(panel.item_view()));
                 format!(" j/k move · {keys}{} Enter open · [/] tabs · h/l windows · + full screen · m actions · ? help", if keys.is_empty() { "" } else { " ·" })
+            } else if let Some(panel) = &self.panel {
+                let keys = panel_keys(panel.item_view());
+                format!(" j/k move · {keys}{} Enter open · / filter · Tab details · Esc back · m actions · ? help", if keys.is_empty() { "" } else { " ·" })
             } else {
                 " j/k files (12j) · Enter stage lines · Space stage/unstage · a all · / search diff · h/l windows · ` tree · v range · Ctrl+B filter · c commit · D reset · m actions · ? help".into()
             }, crate::theme::get().options_text),
@@ -4861,6 +4903,20 @@ fn key(code: KeyCode) -> KeyEvent {
 
 /// An overview window tab: a view and, for a remote's branches, its remote.
 type Tab = (View, Option<String>);
+
+/// The keys a list's footer names besides moving and opening.
+fn panel_keys(view: View) -> &'static str {
+    match view {
+        View::Stash => "Space apply · g pop · d drop · s new stash",
+        View::Branches | View::RemoteBranches => "Space check out · n new branch",
+        View::Commits | View::SubCommits | View::Reflog | View::Tags => {
+            "Space check out · n new branch"
+        }
+        View::Remotes => "Space show branches",
+        View::CommitFiles => "p patch · B blame",
+        _ => "",
+    }
+}
 
 struct StageJob {
     receiver: std::sync::mpsc::Receiver<(io::Result<std::process::Output>, Snapshot)>,
