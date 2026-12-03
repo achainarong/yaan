@@ -100,28 +100,29 @@ Enter on a changed file.
 
 ## Merge conflicts
 
-Enter on a conflicted file: the whole file, each conflict inline.
+Enter on a conflicted file: a small Vim-like editor (:help shows this).
 
 | Key | Action |
 |---|---|
-| `j / k, n / N` | Next / previous conflict |
-| `F` | Move freely through the whole file: j/k line by line (line numbers as on disk), Ctrl+D/U page, g/G top/bottom, n/N conflicts; pick keys act on the conflict under the cursor. F again jumps between conflicts |
-| `/` | Search the file: Enter jumps to the first match (moving freely), n / N next / previous match, Esc clears |
-| `h / l, ← / →` | Highlight the current, base, or incoming side |
-| `Space` | Keep the highlighted side and go to the next conflict |
-| `o / t / b` | Keep current (ours) / incoming (theirs) / both |
-| `r` | Keep both, incoming first |
-| `a / x` | Keep the base (diff3 markers) / drop both sides |
-| `O / T` | Keep current / incoming for every conflict |
-| `u / U` | Undecide this conflict / every conflict |
-| `z` | Undo the last choice |
-| `Tab` | Switch between the whole file and side by side |
-| `J / K, PgUp / PgDn` | Scroll |
-| `e` | Save the choices, then edit the file in your editor |
-| `M` | Open git mergetool on the file |
-| `Enter` | Save the choices; once no conflict is left the file is staged and the next conflicted file opens |
-| `] / [` | Save the choices and open the next / previous conflicted file |
-| `Esc` | Leave (twice when choices are unsaved) |
+| `]x / [x` | Next / previous conflict |
+| `co / ct` | Keep ours (current) / theirs (incoming) for the conflict under the cursor |
+| `cb / c0 / cB` | Keep both / neither / the base (zdiff3 markers) |
+| `h j k l, w b, 0 ^ $` | Move (counts work: 12j) |
+| `gg / G / 42G, :42` | Top / bottom / line 42 |
+| `Ctrl+D/U, Ctrl+F/B` | Half / full page down and up |
+| `H M L, zz zt zb` | Top / middle / bottom of the screen; scroll the cursor line |
+| `/ ? n N *` | Search forward / backward, next / previous match, word under the cursor |
+| `i a I A o O` | Insert mode (Esc back to normal mode) |
+| `x, D, dd, cc` | Delete a character / to the end of the line / the line; change the line |
+| `V then d / y` | Select lines, then delete or yank them |
+| `yy / p / P` | Yank lines / put them below / above |
+| `u / Ctrl+R` | Undo / redo |
+| `:w, Ctrl+S` | Write; with no conflict left it is staged and the next conflicted file opens |
+| `:wq, :x, ZZ` | Write and close |
+| `:q, :q!, Esc` | Close (:q! discards unwritten changes) |
+| `]q / [q` | Next / previous conflicted file (after :w) |
+| `:noh` | Hide search highlights |
+| `:edit / :mergetool` | Open the file in your editor / git mergetool |
 
 ## Branches window
 

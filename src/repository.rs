@@ -631,9 +631,20 @@ impl Repository {
             && self.conflict.is_none()
             && let Some(path) = &conflicted
         {
-            // Opened on a repository with conflicts: go straight to them.
+            // Opened on a repository with conflicts: show the overview with
+            // the first conflicted file selected; Enter opens the editor.
             self.focus = FILES;
-            self.open_conflict(path);
+            if let Some(status) = &self.status {
+                self.files.rebuild(&status.changes, Some(path));
+            }
+            let count = self.conflicted_paths().len();
+            self.message = Some((
+                format!(
+                    "{count} conflicted file{} · Enter to resolve",
+                    if count == 1 { "" } else { "s" }
+                ),
+                Color::Yellow,
+            ));
         } else if std::mem::take(&mut self.conflict_flow)
             && self.conflict.is_none()
             && self.actions.is_none()
@@ -3639,8 +3650,6 @@ impl Repository {
         if typed_character(key) == Some('?') {
             let context = if self.patch.as_ref().is_some_and(|patch| !patch.typing()) {
                 Some("Line staging")
-            } else if self.conflict.is_some() {
-                Some("Merge conflicts")
             } else if self.blame.as_ref().is_some_and(|blame| !blame.typing()) {
                 Some("Blame")
             } else {
@@ -3682,7 +3691,7 @@ impl Repository {
                 }
                 conflicts::Action::Edit => {
                     let path = self.root.join(&conflict.path);
-                    if conflict.dirty() && !self.save_conflict() {
+                    if conflict.dirty() && !self.save_conflict(true) {
                         return false;
                     }
                     self.conflict = None;
@@ -3690,14 +3699,15 @@ impl Repository {
                     command.arg(path);
                     self.foreground = Some((command, "Returned from editor".into()));
                 }
-                conflicts::Action::Save => {
-                    self.save_conflict();
+                conflicts::Action::Write { close } => {
+                    self.save_conflict(close);
+                }
+                conflicts::Action::Help => {
+                    self.help = Some(crate::keys::Help::new(Some("Merge conflicts")));
                 }
                 conflicts::Action::Step(forward) => {
+                    // The editor refuses `]q` with unwritten changes.
                     let current = conflict.path.clone();
-                    if conflict.dirty() && !self.save_conflict() {
-                        return false;
-                    }
                     self.conflict_flow = false;
                     self.step_conflict(&current, forward);
                 }
@@ -4360,33 +4370,44 @@ impl Repository {
         });
     }
 
-    /// Write the open conflict's choices. Once no conflict is left in the
-    /// file it is staged (unless `autoStageResolvedConflicts` is off) and
-    /// the editor closes; otherwise the editor closes with the markers that
-    /// are left still in the file. Returns whether the save worked.
-    fn save_conflict(&mut self) -> bool {
-        let Some(conflict) = &self.conflict else {
+    /// `:w` in the conflict editor (`close` for `:wq`). Once no conflict
+    /// is left the file is staged (unless `autoStageResolvedConflicts` is
+    /// off) and, after `:w`, the next conflicted file opens; with markers
+    /// left, `:w` keeps editing. Returns whether the write worked.
+    fn save_conflict(&mut self, close: bool) -> bool {
+        let Some(conflict) = &mut self.conflict else {
             return false;
         };
         let saved = match conflict.save(&self.root) {
             Ok(saved) => saved,
             Err(error) => {
-                self.message = Some((error.to_string(), Color::Yellow));
+                conflict.notice = Some(format!("E: {error}"));
                 return false;
             }
         };
         let path = conflict.path.clone();
-        self.conflict = None;
+        let remaining = saved.remaining;
         self.last_resolution = Some((path.clone(), saved.original, saved.written));
-        if saved.remaining > 0 {
+        if remaining > 0 {
+            if close {
+                self.conflict = None;
+            } else {
+                conflict.notice = Some(format!(
+                    "\"{}\" written · {remaining} conflict{} left",
+                    git::label(&path.to_string_lossy()),
+                    if remaining == 1 { "" } else { "s" }
+                ));
+            }
             self.finish(
                 Ok(()),
                 &format!(
-                    "Choices saved; {} conflict(s) left · Enter to keep resolving · d to undo",
-                    saved.remaining
+                    "Written; {remaining} conflict(s) left · Enter to keep resolving · d to undo"
                 ),
             );
-        } else if self.config.auto_stage_conflicts {
+            return true;
+        }
+        self.conflict = None;
+        if self.config.auto_stage_conflicts {
             let result = git::literal_command(&self.root)
                 .args(["add", "--"])
                 .arg(path)
@@ -4396,7 +4417,7 @@ impl Repository {
                 .map_err(|error| {
                     io::Error::other(format!("Resolution saved; staging failed: {error}"))
                 });
-            self.conflict_flow = result.is_ok();
+            self.conflict_flow = result.is_ok() && !close;
             self.finish(result, "✓ Resolved and staged · d to undo");
         } else {
             self.finish(
@@ -4746,7 +4767,12 @@ impl Repository {
     }
 
     pub fn draw(&mut self, frame: &mut Frame) {
-        let message_height = if self.commit_form.is_some() || self.shell_input.is_some() {
+        // The commit form, shell prompt, and conflict editor show their own
+        // messages.
+        let message_height = if self.commit_form.is_some()
+            || self.shell_input.is_some()
+            || self.conflict.is_some()
+        {
             0
         } else {
             self.message

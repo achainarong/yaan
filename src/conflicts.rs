@@ -1,12 +1,13 @@
-//! The merge conflict editor: Enter on a conflicted file shows the whole
-//! file with each conflict inline, lets you keep the current side, the
-//! incoming side, both, the base, or neither for every conflict, and saves
-//! the choices made so far (conflicts left undecided keep their markers).
+//! The merge conflict editor: a small Vim-like editor built into yaan, in
+//! the spirit of git-conflict.nvim. The file is shown as it is on disk,
+//! markers included, with the current, base, and incoming sections tinted.
+//! Move with Vim motions, search with `/` and `?`, jump between conflicts
+//! with `]x`/`[x`, resolve the one under the cursor with `co`/`ct`/`cb`/
+//! `c0`/`cB`, edit freely in insert mode, and write with `:w`.
 
 use std::{
     fs,
     io::{self, Write},
-    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -18,277 +19,103 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
+use unicode_width::UnicodeWidthChar;
 
-use crate::{Navigation, git, typed_character};
+use crate::{git, typed_character};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Choice {
-    /// Our side (HEAD).
-    Current,
-    /// Their side (the branch or commit being merged, picked, or rebased).
-    Incoming,
-    /// Current, then incoming.
-    Both,
-    /// Incoming, then current.
-    BothReversed,
-    /// The common ancestor (only with diff3/zdiff3 markers).
-    Base,
-    /// Drop the whole conflict.
-    Neither,
-}
+/// Columns a tab takes on screen.
+const TAB_WIDTH: usize = 4;
 
-impl Choice {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Current => "kept current",
-            Self::Incoming => "kept incoming",
-            Self::Both => "kept both (current first)",
-            Self::BothReversed => "kept both (incoming first)",
-            Self::Base => "kept base",
-            Self::Neither => "dropped both sides",
-        }
-    }
+const CURRENT_BG: Color = Color::Rgb(0x1d, 0x3b, 0x2a);
+const CURRENT_MARKER_BG: Color = Color::Rgb(0x2b, 0x5a, 0x3e);
+const BASE_BG: Color = Color::Rgb(0x3a, 0x33, 0x1c);
+const BASE_MARKER_BG: Color = Color::Rgb(0x55, 0x4a, 0x25);
+const INCOMING_BG: Color = Color::Rgb(0x1c, 0x2f, 0x4d);
+const INCOMING_MARKER_BG: Color = Color::Rgb(0x2a, 0x45, 0x70);
+const CURSOR_LINE_BG: Color = Color::Rgb(0x2c, 0x2c, 0x34);
+const VISUAL_BG: Color = Color::Rgb(0x4a, 0x2d, 0x5c);
 
-    /// The parts of the hunk the choice keeps, in order.
-    fn sides(self) -> &'static [Side] {
-        match self {
-            Self::Current => &[Side::Current],
-            Self::Incoming => &[Side::Incoming],
-            Self::Both => &[Side::Current, Side::Incoming],
-            Self::BothReversed => &[Side::Incoming, Side::Current],
-            Self::Base => &[Side::Base],
-            Self::Neither => &[],
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Side {
-    Current,
-    Base,
-    Incoming,
-}
-
-impl Side {
-    /// Section colors stay clear of the red and green of the change marks.
-    /// Incoming is a medium blue (256-color 69) so it differs from cyan.
-    fn color(self) -> Color {
-        match self {
-            Self::Current => Color::Cyan,
-            Self::Base => Color::Yellow,
-            Self::Incoming => Color::Indexed(69),
-        }
-    }
-
-    /// The letter in the gutter, so a side is known without its color.
-    fn tag(self) -> &'static str {
-        match self {
-            Self::Current => "C",
-            Self::Base => "B",
-            Self::Incoming => "I",
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Current => "current",
-            Self::Base => "base",
-            Self::Incoming => "incoming",
-        }
-    }
-
-    fn choice(self) -> Choice {
-        match self {
-            Self::Current => Choice::Current,
-            Self::Base => Choice::Base,
-            Self::Incoming => Choice::Incoming,
-        }
-    }
-}
-
-struct Hunk {
-    /// From the `<<<<<<<` line through the `>>>>>>>` line.
-    marked: Range<usize>,
-    current: Range<usize>,
-    /// The `|||||||` section of diff3/zdiff3 markers.
-    base: Option<Range<usize>>,
-    incoming: Range<usize>,
-    /// What follows `<<<<<<<` and `>>>>>>>`, such as `HEAD` and a branch.
+/// One conflict in the buffer, by line index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Block {
+    /// The `<<<<<<<` line.
+    start: usize,
+    /// The `|||||||` line of diff3/zdiff3 markers.
+    base: Option<usize>,
+    /// The `=======` line.
+    divider: usize,
+    /// The `>>>>>>>` line.
+    end: usize,
     current_label: String,
     incoming_label: String,
-    choice: Option<Choice>,
 }
 
-impl Hunk {
-    fn range(&self, side: Side) -> Option<Range<usize>> {
-        match side {
-            Side::Current => Some(self.current.clone()),
-            Side::Base => self.base.clone(),
-            Side::Incoming => Some(self.incoming.clone()),
-        }
+impl Block {
+    fn current(&self) -> std::ops::Range<usize> {
+        self.start + 1..self.base.unwrap_or(self.divider)
     }
 
-    /// What the side is compared with: the base, or for incoming without
-    /// a base, the current side.
-    fn reference(&self, side: Side) -> Option<(Range<usize>, &'static str)> {
-        match (side, &self.base) {
-            (Side::Base, _) => None,
-            (_, Some(base)) => Some((base.clone(), "base")),
-            (Side::Incoming, None) => Some((self.current.clone(), "current")),
-            (Side::Current, None) => None,
-        }
+    fn base_lines(&self) -> Option<std::ops::Range<usize>> {
+        self.base.map(|base| base + 1..self.divider)
     }
 
-    /// The side's lines as a diff against its reference.
-    fn diff(&self, bytes: &[u8], side: Side) -> Vec<(Sign, Range<usize>)> {
-        let Some(range) = self.range(side) else {
-            return Vec::new();
-        };
-        match self.reference(side) {
-            Some((reference, _)) => diff_lines(bytes, reference, range),
-            None => line_ranges(bytes, range)
-                .into_iter()
-                .map(|line| (Sign::Context, line))
-                .collect(),
-        }
-    }
-
-    fn header(&self, side: Side) -> String {
-        let name = match side {
-            Side::Current => format!("CURRENT · {} (yours)", self.current_label),
-            Side::Base if self.base.as_ref().is_some_and(Range::is_empty) => {
-                "BASE · common ancestor · empty: both sides added lines here".to_owned()
-            }
-            Side::Base => "BASE · common ancestor".to_owned(),
-            Side::Incoming => format!("INCOMING · {} (theirs)", self.incoming_label),
-        };
-        match self.reference(side) {
-            Some((_, reference)) => format!("{name} · changes vs {reference}"),
-            None => name,
-        }
-    }
-
-    fn sides(&self) -> Vec<Side> {
-        let mut sides = vec![Side::Current];
-        if self.base.is_some() {
-            sides.push(Side::Base);
-        }
-        sides.push(Side::Incoming);
-        sides
+    fn incoming(&self) -> std::ops::Range<usize> {
+        self.divider + 1..self.end
     }
 }
 
-/// How a line of a side differs from what the side is compared with.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Sign {
-    Context,
-    Added,
-    Removed,
+/// What a line is, for its colors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Text,
+    StartMarker,
+    BaseMarker,
+    Divider,
+    EndMarker,
+    Current,
+    Base,
+    Incoming,
 }
 
-impl Sign {
-    fn mark(self) -> Span<'static> {
-        match self {
-            Self::Context => Span::raw(" "),
-            Self::Added => Span::styled("+", Style::new().fg(Color::Green)),
-            Self::Removed => Span::styled("-", Style::new().fg(Color::Red)),
-        }
-    }
-
-    fn style(self) -> Style {
-        match self {
-            Self::Context => Style::new(),
-            Self::Added => Style::new().fg(Color::Green),
-            Self::Removed => Style::new().fg(Color::Red),
-        }
-    }
-}
-
-/// One row of the whole-file view.
-enum Row {
-    /// A line outside every conflict.
-    Text(Range<usize>),
-    /// A section header, the end of a conflict, or the note shown above a
-    /// decided conflict.
-    Marker {
-        hunk: usize,
-        side: Option<Side>,
-        text: String,
+#[derive(Clone, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    Insert,
+    /// `V`: whole lines from `anchor` to the cursor.
+    Visual {
+        anchor: usize,
     },
-    /// A line of one side of an undecided conflict, as a diff line.
-    Side {
-        hunk: usize,
-        side: Side,
-        sign: Sign,
-        line: Range<usize>,
-    },
-    /// A line a decision keeps.
-    Kept {
-        hunk: usize,
-        side: Side,
-        line: Range<usize>,
+    /// `:` command line.
+    Command(String),
+    /// `/` (forward) or `?` (backward) search being typed.
+    Search {
+        query: String,
+        forward: bool,
     },
 }
 
-impl Row {
-    fn hunk(&self) -> Option<usize> {
-        match self {
-            Self::Text(_) => None,
-            Self::Marker { hunk, .. } | Self::Side { hunk, .. } | Self::Kept { hunk, .. } => {
-                Some(*hunk)
-            }
-        }
-    }
-}
-
-pub struct Conflict {
-    pub path: PathBuf,
-    original: Vec<u8>,
-    index_entries: Vec<u8>,
-    hunks: Vec<Hunk>,
-    nav: Navigation,
-    /// The side of the selected conflict that Space keeps.
-    side: Side,
-    /// Earlier choices, newest last, for `z`; one entry per key press.
-    history: Vec<Vec<(usize, Option<Choice>)>>,
-    /// Side by side (Tab) instead of the whole file.
-    split: bool,
-    rows: Vec<Row>,
-    /// First row of each conflict in `rows`.
-    starts: Vec<usize>,
-    offset: usize,
-    /// Scroll the selected conflict into view at the next draw.
-    follow: bool,
-    /// Esc was pressed once with unsaved choices.
-    confirm_close: bool,
-    /// `F`: move freely through the whole file line by line; the conflict
-    /// under the cursor is the one the keys decide.
-    free: bool,
-    /// The row under the cursor in free mode.
-    cursor: usize,
-    /// Rows of the file view at the last draw, for paging.
-    height: usize,
-    /// `/`: the query, and whether it is still being typed.
-    search: Option<(String, bool)>,
-    /// Byte offset of each line start in `original`, for line numbers.
-    line_starts: Vec<usize>,
-    pub notice: Option<String>,
-    /// What is being resolved and how far along, such as
-    /// `Merge branch 'feature' · file 2/7`; set by the repository view.
-    pub context: Option<String>,
+#[derive(Clone)]
+struct Snapshot {
+    lines: Vec<String>,
+    row: usize,
+    col: usize,
 }
 
 pub enum Action {
     Stay,
     Close,
-    Save,
-    /// Save any choices, then open the file in the editor.
+    /// `:w` (`close: false`) or `:wq`/`:x`/`ZZ` (`close: true`).
+    Write {
+        close: bool,
+    },
+    /// `:edit`: open the file in the configured editor.
     Edit,
-    /// Run `git mergetool` on the file.
+    /// `:mergetool`: run `git mergetool` on the file.
     MergeTool,
-    /// Save any choices, then open the next (`true`) or previous
-    /// conflicted file.
+    /// `]q`/`[q`: the next (`true`) or previous conflicted file.
     Step(bool),
+    /// `:help`: the editor's keys.
+    Help,
 }
 
 /// What a save wrote.
@@ -299,6 +126,47 @@ pub struct Saved {
     pub remaining: usize,
 }
 
+pub struct Conflict {
+    pub path: PathBuf,
+    lines: Vec<String>,
+    /// Windows line endings, kept on save.
+    crlf: bool,
+    /// The file ended with a newline.
+    final_newline: bool,
+    /// What the file holds on disk (as loaded or last written).
+    saved: Vec<u8>,
+    index_entries: Vec<u8>,
+    width: usize,
+    blocks: Vec<Block>,
+    roles: Vec<Role>,
+    row: usize,
+    /// Character index in the row.
+    col: usize,
+    /// Column the cursor wants on vertical moves (Vim's curswant).
+    want: usize,
+    top: usize,
+    left: usize,
+    height: usize,
+    text_width: usize,
+    mode: Mode,
+    count: Option<usize>,
+    /// The first key of a two-key command (`g`, `d`, `y`, `c`, `]`, `[`,
+    /// `Z`, `z`).
+    pending: Option<char>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    /// Lines yanked or deleted by `yy`, `dd`, or `V`.
+    register: Vec<String>,
+    search: Option<(String, bool)>,
+    /// Show search matches (`:noh` hides them until the next search).
+    highlight: bool,
+    pub notice: Option<String>,
+    /// What is being resolved and how far along, such as
+    /// `Merge branch 'feature' · 3 conflicted files left`; set by the
+    /// repository view.
+    pub context: Option<String>,
+}
+
 impl Conflict {
     pub fn load(root: &Path, path: &Path) -> io::Result<Self> {
         let target = worktree_file(root, path)?;
@@ -307,891 +175,1246 @@ impl Conflict {
             return Err(io::Error::other("The file is no longer unmerged"));
         }
         let original = fs::read(target)?;
-        let hunks = parse_hunks(&original, marker_width(root, path)?)?;
-        if hunks.is_empty() {
+        let width = marker_width(root, path)?;
+        let conflict = Self::new(path.to_owned(), original, index_entries, width)?;
+        if conflict.blocks.is_empty() {
             return Err(io::Error::other(
                 "No conflict markers remain; stage the file after reviewing it",
             ));
         }
-        Ok(Self::new(path.to_owned(), original, index_entries, hunks))
+        Ok(conflict)
     }
 
-    fn new(path: PathBuf, original: Vec<u8>, index_entries: Vec<u8>, hunks: Vec<Hunk>) -> Self {
-        let mut nav = Navigation::default();
-        nav.select(0, hunks.len());
+    fn new(
+        path: PathBuf,
+        original: Vec<u8>,
+        index_entries: Vec<u8>,
+        width: usize,
+    ) -> io::Result<Self> {
+        let text = String::from_utf8(original.clone())
+            .map_err(|_| io::Error::other("Not UTF-8 text; resolve it with :edit or :mergetool"))?;
+        let crlf = text.contains("\r\n");
+        let final_newline = text.ends_with('\n');
+        let body = text.strip_suffix('\n').unwrap_or(&text);
+        let mut lines: Vec<String> = body
+            .split('\n')
+            .map(|line| {
+                if crlf {
+                    line.strip_suffix('\r').unwrap_or(line).to_owned()
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect();
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
         let mut conflict = Self {
             path,
-            original,
+            lines,
+            crlf,
+            final_newline,
+            saved: original,
             index_entries,
-            hunks,
-            nav,
-            side: Side::Current,
-            history: Vec::new(),
-            split: false,
-            rows: Vec::new(),
-            starts: Vec::new(),
-            offset: 0,
-            follow: true,
-            confirm_close: false,
-            free: false,
-            cursor: 0,
+            width,
+            blocks: Vec::new(),
+            roles: Vec::new(),
+            row: 0,
+            col: 0,
+            want: 0,
+            top: 0,
+            left: 0,
             height: 20,
+            text_width: 80,
+            mode: Mode::Normal,
+            count: None,
+            pending: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            register: Vec::new(),
             search: None,
-            line_starts: Vec::new(),
+            highlight: true,
             notice: None,
             context: None,
         };
-        conflict.line_starts = std::iter::once(0)
-            .chain(
-                conflict
-                    .original
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, byte)| **byte == b'\n')
-                    .map(|(index, _)| index + 1),
-            )
-            .collect();
-        conflict.layout();
-        conflict
+        conflict.reindex();
+        if let Some(first) = conflict.blocks.first() {
+            conflict.row = first.start;
+            conflict.center();
+        }
+        Ok(conflict)
     }
 
-    fn selected(&self) -> usize {
-        self.nav.state.selected().unwrap_or_default()
+    fn contents(&self) -> Vec<u8> {
+        let eol = if self.crlf { "\r\n" } else { "\n" };
+        let mut text = self.lines.join(eol);
+        if self.final_newline {
+            text.push_str(eol);
+        }
+        text.into_bytes()
     }
 
-    fn decided(&self) -> usize {
-        self.hunks
-            .iter()
-            .filter(|hunk| hunk.choice.is_some())
-            .count()
-    }
-
-    /// Whether any conflict has a choice that is not saved yet.
+    /// Whether the buffer differs from the file on disk.
     pub fn dirty(&self) -> bool {
-        self.decided() > 0
+        self.contents() != self.saved
     }
 
-    /// The file with every decided conflict replaced by its choice and the
-    /// undecided ones left as they are, markers included.
-    fn resolved_contents(&self) -> Vec<u8> {
-        let mut output = Vec::with_capacity(self.original.len());
-        let mut previous = 0;
-        for hunk in &self.hunks {
-            output.extend_from_slice(&self.original[previous..hunk.marked.start]);
-            match hunk.choice {
-                None => output.extend_from_slice(&self.original[hunk.marked.clone()]),
-                Some(choice) => {
-                    for &side in choice.sides() {
-                        if let Some(range) = hunk.range(side) {
-                            output.extend_from_slice(&self.original[range]);
-                        }
-                    }
-                }
-            }
-            previous = hunk.marked.end;
-        }
-        output.extend_from_slice(&self.original[previous..]);
-        output
-    }
-
-    /// Write the choices made so far, returning what the file held before
-    /// so the save can be undone.
-    pub fn save(&self, root: &Path) -> io::Result<Saved> {
-        if !self.dirty() {
-            return Err(io::Error::other("Choose a side for a conflict first"));
-        }
-        let resolution = self.resolved_contents();
+    /// Write the buffer, returning what the file held before so the save
+    /// can be undone.
+    pub fn save(&mut self, root: &Path) -> io::Result<Saved> {
+        let written = self.contents();
         let target = worktree_file(root, &self.path)?;
         let directory = target
             .parent()
             .ok_or_else(|| io::Error::other("No parent directory"))?;
-        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-        temp.write_all(&resolution)?;
         let metadata = fs::symlink_metadata(&target)?;
         if !metadata.is_file()
-            || fs::read(&target)? != self.original
+            || fs::read(&target)? != self.saved
             || index_entries(root, &self.path)? != self.index_entries
         {
             return Err(io::Error::other(
                 "The file or its Git conflict changed on disk; reopen it",
             ));
         }
+        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+        temp.write_all(&written)?;
         temp.as_file().set_permissions(metadata.permissions())?;
         temp.persist(target).map_err(|error| error.error)?;
+        let original = std::mem::replace(&mut self.saved, written.clone());
         Ok(Saved {
-            original: self.original.clone(),
-            written: resolution,
-            remaining: self.hunks.len() - self.decided(),
+            original,
+            written,
+            remaining: self.blocks.len(),
         })
     }
 
-    /// The wheel scrolls the view.
+    /// The wheel scrolls the view, keeping the cursor on screen.
     pub fn scroll(&mut self, lines: i16) {
-        self.follow = false;
-        self.offset = self.offset.saturating_add_signed(isize::from(lines));
+        let last = self.lines.len().saturating_sub(1);
+        self.top = self.top.saturating_add_signed(isize::from(lines)).min(last);
+        if self.row < self.top {
+            self.row = self.top;
+        } else if self.row >= self.top + self.height {
+            self.row = self.top + self.height - 1;
+        }
+        self.clamp_col();
     }
 
-    /// Record and apply choices for several conflicts as one undo step.
-    fn choose(&mut self, changes: Vec<(usize, Option<Choice>)>) {
-        let previous: Vec<_> = changes
-            .iter()
-            .map(|&(index, _)| (index, self.hunks[index].choice))
-            .collect();
-        if changes
-            .iter()
-            .zip(&previous)
-            .all(|(change, before)| change.1 == before.1)
-        {
-            return;
-        }
-        for (index, choice) in changes {
-            self.hunks[index].choice = choice;
-        }
-        self.history.push(previous);
-        self.layout();
-    }
+    // ---- Conflicts --------------------------------------------------
 
-    /// After deciding the selected conflict, move to the next undecided one.
-    fn advance(&mut self) {
-        let len = self.hunks.len();
-        let current = self.selected();
-        if let Some(next) = (1..len)
-            .map(|step| (current + step) % len)
-            .find(|&index| self.hunks[index].choice.is_none())
-        {
-            self.select(next);
-        }
-    }
-
-    fn select(&mut self, index: usize) {
-        self.select_hunk(index);
-        self.follow = true;
-        if self.free {
-            self.cursor = self.starts.get(index).copied().unwrap_or(self.cursor);
-        }
-    }
-
-    /// Make `index` the conflict the keys decide, without moving the view.
-    fn select_hunk(&mut self, index: usize) {
-        self.nav.select(index, self.hunks.len());
-        let sides = self.hunks[self.selected()].sides();
-        if !sides.contains(&self.side) {
-            self.side = Side::Current;
-        }
-    }
-
-    /// The 1-based line of the file on disk (markers included, as your
-    /// editor shows it) where `line` starts.
-    fn line_number(&self, line: &Range<usize>) -> usize {
-        self.line_starts
-            .partition_point(|&start| start <= line.start)
-            .max(1)
-    }
-
-    /// Move the free-mode cursor by `rows`, selecting the conflict it lands
-    /// in.
-    fn move_cursor(&mut self, rows: isize) {
-        let last = self.rows.len().saturating_sub(1);
-        self.cursor = self.cursor.saturating_add_signed(rows).min(last);
-        if let Some(hunk) = self.rows.get(self.cursor).and_then(Row::hunk)
-            && hunk != self.selected()
-        {
-            self.select_hunk(hunk);
-        }
-    }
-
-    /// `F`: toggle between jumping conflict to conflict and moving freely
-    /// through the whole file.
-    fn toggle_free(&mut self) {
-        self.free = !self.free;
-        self.split = false;
-        if self.free {
-            self.cursor = self
-                .starts
-                .get(self.selected())
-                .copied()
-                .unwrap_or_default();
-        } else if let Some(hunk) = self.rows.get(self.cursor).and_then(Row::hunk) {
-            self.select(hunk);
-        }
-        self.follow = true;
-    }
-
-    /// The text of a row, for searching.
-    fn row_text(&self, row: &Row) -> String {
-        match row {
-            Row::Text(line) | Row::Side { line, .. } | Row::Kept { line, .. } => self.text(line),
-            Row::Marker { text, .. } => text.clone(),
-        }
-    }
-
-    /// Move the cursor to the next (or previous) row matching the search,
-    /// wrapping around; matches can be anywhere, so this moves freely.
-    fn jump_to_match(&mut self, forward: bool, include_current: bool) {
-        let Some(query) = self
-            .search
-            .as_ref()
-            .map(|(query, _)| query.to_lowercase())
-            .filter(|query| !query.is_empty())
-        else {
-            return;
-        };
-        if !self.free {
-            self.toggle_free();
-        }
-        let len = self.rows.len();
-        let start = usize::from(!include_current);
-        let found = (start..len + start)
-            .map(|step| {
-                if forward {
-                    (self.cursor + step) % len
-                } else {
-                    (self.cursor + len - step % len) % len
-                }
-            })
-            .find(|&index| {
-                self.row_text(&self.rows[index])
-                    .to_lowercase()
-                    .contains(&query)
-            });
-        let matches = self
-            .rows
-            .iter()
-            .filter(|row| self.row_text(row).to_lowercase().contains(&query))
-            .count();
-        match found {
-            Some(index) => {
-                let delta = isize::try_from(index).unwrap_or(isize::MAX)
-                    - isize::try_from(self.cursor).unwrap_or(isize::MAX);
-                self.move_cursor(delta);
-                // Put the match a third down the view.
-                self.offset = self.cursor.saturating_sub(self.height / 3);
-                self.notice = Some(format!(
-                    "/{query} · {matches} matching lines · n/N next/previous · Esc clear"
-                ));
+    /// Find the conflict blocks and each line's role again after a change.
+    fn reindex(&mut self) {
+        let mut blocks = Vec::new();
+        let mut roles = vec![Role::Text; self.lines.len()];
+        let mut open: Option<(usize, String, Option<usize>, Option<usize>)> = None;
+        for (index, line) in self.lines.iter().enumerate() {
+            let Some(marker) = line.chars().next() else {
+                continue;
+            };
+            if !matches!(marker, '<' | '|' | '=' | '>') {
+                continue;
             }
-            None => self.notice = Some(format!("/{query} · no matches")),
-        }
-    }
-
-    /// Keys while a search is typed; returns whether the key was used.
-    fn handle_search(&mut self, key: KeyEvent) -> bool {
-        let Some((query, typing)) = &mut self.search else {
-            return false;
-        };
-        if *typing {
-            match key.code {
-                KeyCode::Esc => self.search = None,
-                KeyCode::Enter => {
-                    *typing = false;
-                    self.jump_to_match(true, true);
-                }
-                KeyCode::Backspace => {
-                    query.pop();
-                }
-                _ => {
-                    if let Some(ch) = typed_character(key) {
-                        query.push(ch);
-                    }
-                }
-            }
-            return true;
-        }
-        match (key.code, typed_character(key)) {
-            (KeyCode::Esc, _) => self.search = None,
-            (_, Some(ch @ ('n' | 'N'))) => self.jump_to_match(ch == 'n', false),
-            _ => return false,
-        }
-        true
-    }
-
-    /// Keys of free mode; `None` lets the usual conflict keys handle it.
-    fn handle_free(&mut self, key: KeyEvent) -> Option<Action> {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let page = isize::try_from(self.height.max(1)).unwrap_or(20);
-        let typed = typed_character(key);
-        match (key.code, typed) {
-            (KeyCode::Down, _) | (_, Some('j')) => self.move_cursor(1),
-            (KeyCode::Up, _) | (_, Some('k')) => self.move_cursor(-1),
-            (_, Some('J')) => self.move_cursor(5),
-            (_, Some('K')) => self.move_cursor(-5),
-            (KeyCode::PageDown, _) => self.move_cursor(page),
-            (KeyCode::PageUp, _) => self.move_cursor(-page),
-            (KeyCode::Char('d'), _) if control => self.move_cursor(page / 2),
-            (KeyCode::Char('u'), _) if control => self.move_cursor(-page / 2),
-            (KeyCode::Home, _) | (_, Some('g')) => self.move_cursor(-isize::MAX),
-            (KeyCode::End, _) | (_, Some('G')) => self.move_cursor(isize::MAX),
-            // Deciding needs the cursor on a conflict.
-            (_, Some(' ' | 'o' | 't' | 'b' | 'r' | 'a' | 'x' | 'u' | 'h' | 'l'))
-            | (KeyCode::Left | KeyCode::Right, _)
-                if self.rows.get(self.cursor).and_then(Row::hunk).is_none() =>
+            let repeat = line.chars().take_while(|&ch| ch == marker).count();
+            let rest = &line[repeat..];
+            if repeat != self.width
+                || (!rest.is_empty() && (marker == '=' || !rest.starts_with(' ')))
             {
-                self.notice =
-                    Some("Move onto a conflict first (n/N jump to the next/previous one)".into());
+                continue;
             }
-            _ => return None,
+            let label = rest.trim().to_owned();
+            match (marker, &mut open) {
+                ('<', None) => open = Some((index, label, None, None)),
+                ('<', Some(_)) => open = Some((index, label, None, None)),
+                ('|', Some((_, _, base @ None, None))) => *base = Some(index),
+                ('=', Some((_, _, _, divider @ None))) => *divider = Some(index),
+                ('>', Some((start, current_label, base, Some(divider)))) => {
+                    blocks.push(Block {
+                        start: *start,
+                        base: *base,
+                        divider: *divider,
+                        end: index,
+                        current_label: std::mem::take(current_label),
+                        incoming_label: label,
+                    });
+                    open = None;
+                }
+                _ => {}
+            }
         }
-        Some(Action::Stay)
+        for block in &blocks {
+            roles[block.start] = Role::StartMarker;
+            for row in block.current() {
+                roles[row] = Role::Current;
+            }
+            if let (Some(base), Some(lines)) = (block.base, block.base_lines()) {
+                roles[base] = Role::BaseMarker;
+                for row in lines {
+                    roles[row] = Role::Base;
+                }
+            }
+            roles[block.divider] = Role::Divider;
+            for row in block.incoming() {
+                roles[row] = Role::Incoming;
+            }
+            roles[block.end] = Role::EndMarker;
+        }
+        self.blocks = blocks;
+        self.roles = roles;
     }
 
-    fn move_side(&mut self, forward: bool) {
-        let sides = self.hunks[self.selected()].sides();
-        let position = sides
+    /// The conflict around `row`.
+    fn block_at(&self, row: usize) -> Option<usize> {
+        self.blocks
             .iter()
-            .position(|&side| side == self.side)
-            .unwrap_or_default();
-        let next = if forward {
-            (position + 1).min(sides.len() - 1)
-        } else {
-            position.saturating_sub(1)
-        };
-        self.side = sides[next];
+            .position(|block| (block.start..=block.end).contains(&row))
     }
 
-    pub fn handle(&mut self, key: KeyEvent) -> Action {
-        let confirm_close = std::mem::take(&mut self.confirm_close);
-        self.notice = None;
-        if self.handle_search(key) {
-            return Action::Stay;
+    /// `]x`/`[x`: the next or previous conflict, wrapping around.
+    fn jump_conflict(&mut self, forward: bool) {
+        if self.blocks.is_empty() {
+            self.notice = Some("No conflicts left · :w to write".into());
+            return;
         }
-        if typed_character(key) == Some('/') {
-            self.search = Some((String::new(), true));
-            return Action::Stay;
-        }
-        if typed_character(key) == Some('F') {
-            self.toggle_free();
-            return Action::Stay;
-        }
-        if self.free
-            && let Some(action) = self.handle_free(key)
-        {
-            return action;
-        }
-        let index = self.selected();
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Esc if self.dirty() && !confirm_close => {
-                self.confirm_close = true;
-                self.notice = Some(format!(
-                    "{} unsaved choice(s): Esc again to discard them, Enter to save",
-                    self.decided()
-                ));
+        let row = self.row;
+        let next = if forward {
+            self.blocks
+                .iter()
+                .find(|block| block.start > row)
+                .or(self.blocks.first())
+        } else {
+            self.blocks
+                .iter()
+                .rev()
+                .find(|block| block.start < row)
+                .or(self.blocks.last())
+        };
+        if let Some(block) = next {
+            let wrapped = if forward {
+                block.start <= row
+            } else {
+                block.start >= row
+            };
+            self.row = block.start;
+            self.col = 0;
+            self.want = 0;
+            self.center();
+            if wrapped {
+                self.notice = Some(if forward {
+                    "Last conflict passed, continuing at the top".into()
+                } else {
+                    "First conflict passed, continuing at the bottom".into()
+                });
             }
-            KeyCode::Esc => return Action::Close,
-            KeyCode::Enter => return Action::Save,
-            KeyCode::Tab => {
-                self.split = !self.split;
-                self.free = false;
-                self.follow = true;
-            }
-            KeyCode::Left => self.move_side(false),
-            KeyCode::Right => self.move_side(true),
-            KeyCode::PageUp => self.scroll(-12),
-            KeyCode::PageDown => self.scroll(12),
-            KeyCode::Char('u') if control => self.scroll(-12),
-            KeyCode::Char('d') if control => self.scroll(12),
-            _ => match typed_character(key) {
-                Some('h') => self.move_side(false),
-                Some('l') => self.move_side(true),
-                Some('J') => self.scroll(1),
-                Some('K') => self.scroll(-1),
-                Some('n') => self.select((index + 1) % self.hunks.len()),
-                Some('N' | 'p') => {
-                    self.select((index + self.hunks.len() - 1) % self.hunks.len());
-                }
-                Some(character @ (' ' | 'o' | 't' | 'b' | 'r' | 'a' | 'x')) => {
-                    let choice = match character {
-                        ' ' => self.side.choice(),
-                        'o' => Choice::Current,
-                        't' => Choice::Incoming,
-                        'b' => Choice::Both,
-                        'r' => Choice::BothReversed,
-                        'a' => Choice::Base,
-                        _ => Choice::Neither,
-                    };
-                    if choice == Choice::Base && self.hunks[index].base.is_none() {
-                        self.notice = Some(
-                            "No base in these markers; set merge.conflictStyle to zdiff3 to see it"
-                                .into(),
-                        );
-                    } else {
-                        self.choose(vec![(index, Some(choice))]);
-                        self.advance();
-                    }
-                }
-                Some(character @ ('O' | 'T')) => {
-                    let choice = if character == 'O' {
-                        Choice::Current
-                    } else {
-                        Choice::Incoming
-                    };
-                    self.choose((0..self.hunks.len()).map(|i| (i, Some(choice))).collect());
-                }
-                Some('u') => self.choose(vec![(index, None)]),
-                Some('U') => self.choose((0..self.hunks.len()).map(|i| (i, None)).collect()),
-                Some('z') => match self.history.pop() {
-                    Some(previous) => {
-                        let first = previous.first().map(|&(i, _)| i);
-                        for (i, choice) in previous {
-                            self.hunks[i].choice = choice;
-                        }
-                        self.layout();
-                        if let Some(first) = first.filter(|_| self.hunks.len() > 1) {
-                            self.select(first);
-                        }
-                    }
-                    None => self.notice = Some("Nothing to undo".into()),
-                },
-                Some('e') => return Action::Edit,
-                Some(']') => return Action::Step(true),
-                Some('[') => return Action::Step(false),
-                Some('M') if self.dirty() => {
+        }
+    }
+
+    /// `co`, `ct`, `cb`, `c0`, `cB`: replace the conflict under the cursor
+    /// with the chosen sections.
+    fn resolve(&mut self, choice: char) {
+        let Some(index) = self.block_at(self.row) else {
+            self.notice = Some("No conflict under the cursor · ]x jumps to the next one".into());
+            return;
+        };
+        let block = self.blocks[index].clone();
+        let take = |range: std::ops::Range<usize>| self.lines[range].to_vec();
+        let replacement = match choice {
+            'o' => take(block.current()),
+            't' => take(block.incoming()),
+            'b' => [take(block.current()), take(block.incoming())].concat(),
+            '0' => Vec::new(),
+            'B' => match block.base_lines() {
+                Some(range) => take(range),
+                None => {
                     self.notice = Some(
-                        "Save (Enter) or clear (U) your choices before opening the merge tool"
+                        "No base in these markers; set merge.conflictStyle to zdiff3 to see it"
                             .into(),
                     );
+                    return;
                 }
-                Some('M') => return Action::MergeTool,
-                _ => {
-                    if self.nav.handle(key, self.hunks.len()) {
-                        self.select(self.selected());
-                    }
+            },
+            _ => return,
+        };
+        self.checkpoint();
+        self.lines.splice(block.start..=block.end, replacement);
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.reindex();
+        self.row = block.start.min(self.lines.len() - 1);
+        self.col = 0;
+        self.want = 0;
+        let left = self.blocks.len();
+        self.notice = Some(match left {
+            0 => "No conflicts left · :w writes and stages the file".into(),
+            1 => "1 conflict left · ]x next".into(),
+            _ => format!("{left} conflicts left · ]x next"),
+        });
+    }
+
+    // ---- Editing ----------------------------------------------------
+
+    fn checkpoint(&mut self) {
+        self.undo.push(Snapshot {
+            lines: self.lines.clone(),
+            row: self.row,
+            col: self.col,
+        });
+        if self.undo.len() > 500 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    fn restore(&mut self, from_undo: bool) {
+        let (from, to) = if from_undo {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        let Some(snapshot) = from.pop() else {
+            self.notice = Some(if from_undo {
+                "Already at oldest change".into()
+            } else {
+                "Already at newest change".into()
+            });
+            return;
+        };
+        to.push(Snapshot {
+            lines: std::mem::replace(&mut self.lines, snapshot.lines),
+            row: self.row,
+            col: self.col,
+        });
+        self.row = snapshot.row.min(self.lines.len() - 1);
+        self.col = snapshot.col;
+        self.reindex();
+        self.clamp_col();
+    }
+
+    fn chars(&self, row: usize) -> Vec<char> {
+        self.lines[row].chars().collect()
+    }
+
+    fn line_len(&self, row: usize) -> usize {
+        self.lines[row].chars().count()
+    }
+
+    fn clamp_col(&mut self) {
+        let len = self.line_len(self.row);
+        let max = if self.mode == Mode::Insert {
+            len
+        } else {
+            len.saturating_sub(1)
+        };
+        self.col = self.col.min(max);
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        let mut chars = self.chars(self.row);
+        chars.insert(self.col.min(chars.len()), ch);
+        self.lines[self.row] = chars.into_iter().collect();
+        self.col += 1;
+    }
+
+    fn delete_lines(&mut self, from: usize, to: usize) {
+        let to = to.min(self.lines.len() - 1);
+        self.register = self.lines.drain(from..=to).collect();
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.row = from.min(self.lines.len() - 1);
+        self.reindex();
+        self.first_non_blank();
+    }
+
+    fn first_non_blank(&mut self) {
+        self.col = self.lines[self.row]
+            .chars()
+            .position(|ch| !ch.is_whitespace())
+            .unwrap_or(0);
+        self.want = self.col;
+    }
+
+    // ---- Motions ----------------------------------------------------
+
+    fn move_rows(&mut self, rows: isize) {
+        let last = self.lines.len() - 1;
+        self.row = self.row.saturating_add_signed(rows).min(last);
+        self.col = self.want;
+        self.clamp_col();
+    }
+
+    fn goto_row(&mut self, row: usize) {
+        self.row = row.min(self.lines.len() - 1);
+        self.first_non_blank();
+    }
+
+    fn center(&mut self) {
+        self.top = self.row.saturating_sub(self.height / 2);
+    }
+
+    fn class(ch: char) -> u8 {
+        if ch.is_whitespace() {
+            0
+        } else if ch.is_alphanumeric() || ch == '_' {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// `w`: the start of the next word, across lines.
+    fn word_forward(&mut self) {
+        let chars = self.chars(self.row);
+        let mut col = self.col;
+        if col < chars.len() {
+            let class = Self::class(chars[col]);
+            while col < chars.len() && Self::class(chars[col]) == class {
+                col += 1;
+            }
+        }
+        while col < chars.len() && chars[col].is_whitespace() {
+            col += 1;
+        }
+        if col >= chars.len() && self.row + 1 < self.lines.len() {
+            self.row += 1;
+            self.first_non_blank();
+            return;
+        }
+        self.col = col;
+        self.clamp_col();
+        self.want = self.col;
+    }
+
+    /// `b`: the start of the previous word, across lines.
+    fn word_backward(&mut self) {
+        if self.col == 0 {
+            if self.row > 0 {
+                self.row -= 1;
+                self.col = self.line_len(self.row).saturating_sub(1);
+                self.want = self.col;
+            }
+            return;
+        }
+        let chars = self.chars(self.row);
+        let mut col = self.col.min(chars.len());
+        while col > 0 && chars[col - 1].is_whitespace() {
+            col -= 1;
+        }
+        if col > 0 {
+            let class = Self::class(chars[col - 1]);
+            while col > 0 && Self::class(chars[col - 1]) == class {
+                col -= 1;
+            }
+        }
+        self.col = col;
+        self.want = col;
+    }
+
+    // ---- Search -----------------------------------------------------
+
+    /// Jump to the next match of the last search in `forward` (relative
+    /// to the search's own direction for `N`), wrapping around.
+    fn search_next(&mut self, same_direction: bool) {
+        let Some((query, forward)) = self.search.clone() else {
+            self.notice = Some("No previous search".into());
+            return;
+        };
+        self.highlight = true;
+        let forward = forward == same_direction;
+        let needle = query.to_lowercase();
+        let smart = query.chars().any(char::is_uppercase);
+        let matches = |line: &str| -> Vec<usize> {
+            let hay = if smart {
+                line.to_owned()
+            } else {
+                line.to_lowercase()
+            };
+            let needle = if smart { query.clone() } else { needle.clone() };
+            hay.match_indices(&needle)
+                .map(|(byte, _)| hay[..byte].chars().count())
+                .collect()
+        };
+        let total = self.lines.len();
+        let mut found = None;
+        let mut wrapped = false;
+        for step in 0..=total {
+            let row = if forward {
+                (self.row + step) % total
+            } else {
+                (self.row + total - step % total) % total
+            };
+            let columns = matches(&self.lines[row]);
+            let column = if step == 0 {
+                if forward {
+                    columns.into_iter().find(|&col| col > self.col)
+                } else {
+                    columns.into_iter().rev().find(|&col| col < self.col)
                 }
+            } else if forward {
+                columns.into_iter().next()
+            } else {
+                columns.into_iter().next_back()
+            };
+            if let Some(column) = column {
+                wrapped = if forward {
+                    row < self.row
+                } else {
+                    row > self.row
+                };
+                found = Some((row, column));
+                break;
+            }
+        }
+        match found {
+            Some((row, col)) => {
+                self.row = row;
+                self.col = col;
+                self.want = col;
+                if row < self.top || row >= self.top + self.height {
+                    self.center();
+                }
+                let count = self
+                    .lines
+                    .iter()
+                    .map(|line| matches(line).len())
+                    .sum::<usize>();
+                let prefix = if forward { '/' } else { '?' };
+                self.notice = Some(if wrapped {
+                    format!("{prefix}{query} · search wrapped · {count} matches")
+                } else {
+                    format!("{prefix}{query} · {count} matches")
+                });
+            }
+            None => self.notice = Some(format!("Pattern not found: {query}")),
+        }
+    }
+
+    /// `*`: search the word under the cursor.
+    fn search_word(&mut self) {
+        let chars = self.chars(self.row);
+        if chars.is_empty() {
+            return;
+        }
+        let col = self.col.min(chars.len() - 1);
+        if Self::class(chars[col]) != 1 {
+            return;
+        }
+        let start = (0..=col)
+            .rev()
+            .take_while(|&i| Self::class(chars[i]) == 1)
+            .last()
+            .unwrap_or(col);
+        let end = (col..chars.len())
+            .take_while(|&i| Self::class(chars[i]) == 1)
+            .last()
+            .unwrap_or(col);
+        self.search = Some((chars[start..=end].iter().collect(), true));
+        self.col = start;
+        self.search_next(true);
+    }
+
+    // ---- Keys -------------------------------------------------------
+
+    pub fn handle(&mut self, key: KeyEvent) -> Action {
+        match self.mode.clone() {
+            Mode::Insert => {
+                self.handle_insert(key);
+                Action::Stay
+            }
+            Mode::Command(input) => self.handle_command_line(key, input),
+            Mode::Search { query, forward } => {
+                self.handle_search_line(key, query, forward);
+                Action::Stay
+            }
+            Mode::Normal | Mode::Visual { .. } => {
+                self.notice = None;
+                self.handle_normal(key)
+            }
+        }
+    }
+
+    fn handle_insert(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.col = self.col.saturating_sub(1);
+                self.reindex();
+                self.clamp_col();
+                self.want = self.col;
+            }
+            KeyCode::Enter => {
+                let chars = self.chars(self.row);
+                let at = self.col.min(chars.len());
+                let rest: String = chars[at..].iter().collect();
+                self.lines[self.row] = chars[..at].iter().collect();
+                self.lines.insert(self.row + 1, rest);
+                self.row += 1;
+                self.col = 0;
+                self.reindex();
+            }
+            KeyCode::Backspace => {
+                if self.col > 0 {
+                    let mut chars = self.chars(self.row);
+                    chars.remove(self.col - 1);
+                    self.lines[self.row] = chars.into_iter().collect();
+                    self.col -= 1;
+                } else if self.row > 0 {
+                    let line = self.lines.remove(self.row);
+                    self.row -= 1;
+                    self.col = self.line_len(self.row);
+                    self.lines[self.row].push_str(&line);
+                    self.reindex();
+                }
+            }
+            KeyCode::Delete => {
+                let mut chars = self.chars(self.row);
+                if self.col < chars.len() {
+                    chars.remove(self.col);
+                    self.lines[self.row] = chars.into_iter().collect();
+                } else if self.row + 1 < self.lines.len() {
+                    let next = self.lines.remove(self.row + 1);
+                    self.lines[self.row].push_str(&next);
+                    self.reindex();
+                }
+            }
+            KeyCode::Left => self.col = self.col.saturating_sub(1),
+            KeyCode::Right => self.col = (self.col + 1).min(self.line_len(self.row)),
+            KeyCode::Up => self.move_rows(-1),
+            KeyCode::Down => self.move_rows(1),
+            KeyCode::Home => self.col = 0,
+            KeyCode::End => self.col = self.line_len(self.row),
+            KeyCode::Tab => self.insert_char('\t'),
+            _ => {
+                if let Some(ch) = typed_character(key) {
+                    self.insert_char(ch);
+                }
+            }
+        }
+        self.want = self.col;
+    }
+
+    fn handle_search_line(&mut self, key: KeyEvent, mut query: String, forward: bool) {
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Enter => {
+                self.mode = Mode::Normal;
+                if !query.is_empty() {
+                    self.search = Some((query, forward));
+                }
+                self.search_next(true);
+            }
+            KeyCode::Backspace => {
+                if query.pop().is_none() {
+                    self.mode = Mode::Normal;
+                } else {
+                    self.mode = Mode::Search { query, forward };
+                }
+            }
+            _ => {
+                if let Some(ch) = typed_character(key) {
+                    query.push(ch);
+                }
+                self.mode = Mode::Search { query, forward };
+            }
+        }
+    }
+
+    fn handle_command_line(&mut self, key: KeyEvent, mut input: String) -> Action {
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Enter => {
+                self.mode = Mode::Normal;
+                return self.run_command(input.trim());
+            }
+            KeyCode::Backspace => {
+                if input.pop().is_none() {
+                    self.mode = Mode::Normal;
+                } else {
+                    self.mode = Mode::Command(input);
+                }
+            }
+            _ => {
+                if let Some(ch) = typed_character(key) {
+                    input.push(ch);
+                }
+                self.mode = Mode::Command(input);
+            }
+        }
+        Action::Stay
+    }
+
+    fn run_command(&mut self, command: &str) -> Action {
+        let unsaved = || "E37: No write since last change (:w writes, :q! discards)".to_owned();
+        match command {
+            "" => {}
+            "w" | "write" => return Action::Write { close: false },
+            "wq" | "x" | "xit" | "exit" => return Action::Write { close: true },
+            "q" | "quit" | "close" if self.dirty() => self.notice = Some(unsaved()),
+            "q" | "quit" | "close" | "q!" | "quit!" => return Action::Close,
+            "noh" | "nohlsearch" => self.highlight = false,
+            "e" | "edit" => return Action::Edit,
+            "mergetool" => return Action::MergeTool,
+            "h" | "help" => return Action::Help,
+            "next" | "cnext" | "prev" | "previous" | "cprev" | "N" if self.dirty() => {
+                self.notice = Some(unsaved());
+            }
+            "next" | "cnext" => return Action::Step(true),
+            "prev" | "previous" | "cprev" | "N" => return Action::Step(false),
+            _ => match command.parse::<usize>() {
+                Ok(line) => self.goto_row(line.saturating_sub(1)),
+                Err(_) => self.notice = Some(format!("E492: Not an editor command: {command}")),
             },
         }
         Action::Stay
     }
 
-    /// Rebuild the rows of the whole-file view after a choice changed.
-    fn layout(&mut self) {
-        let mut rows = Vec::new();
-        let mut starts = Vec::with_capacity(self.hunks.len());
-        let mut previous = 0;
-        let lines = |range: Range<usize>| line_ranges(&self.original, range).into_iter();
-        for (number, hunk) in self.hunks.iter().enumerate() {
-            rows.extend(lines(previous..hunk.marked.start).map(Row::Text));
-            starts.push(rows.len());
-            match hunk.choice {
-                Some(choice) => {
-                    rows.push(Row::Marker {
-                        hunk: number,
-                        side: None,
-                        text: format!("✓ {} · u to undecide", choice.label()),
-                    });
-                    for &side in choice.sides() {
-                        if let Some(range) = hunk.range(side) {
-                            rows.extend(lines(range).map(|line| Row::Kept {
-                                hunk: number,
-                                side,
-                                line,
-                            }));
-                        }
-                    }
-                }
-                None => {
-                    for side in hunk.sides() {
-                        rows.push(Row::Marker {
-                            hunk: number,
-                            side: Some(side),
-                            text: hunk.header(side),
-                        });
-                        rows.extend(hunk.diff(&self.original, side).into_iter().map(
-                            |(sign, line)| Row::Side {
-                                hunk: number,
-                                side,
-                                sign,
-                                line,
-                            },
-                        ));
-                    }
-                    rows.push(Row::Marker {
-                        hunk: number,
-                        side: None,
-                        text: format!("end of conflict {}", number + 1),
-                    });
+    fn handle_normal(&mut self, key: KeyEvent) -> Action {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let typed = typed_character(key);
+        let visual = match self.mode {
+            Mode::Visual { anchor } => Some(anchor),
+            _ => None,
+        };
+        // Counts: `12j`, `3dd`, `40G`.
+        if let Some(digit) = typed.and_then(|ch| ch.to_digit(10))
+            && self.pending.is_none()
+            && (digit > 0 || self.count.is_some())
+        {
+            self.count = Some(
+                self.count
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(digit as usize),
+            );
+            return Action::Stay;
+        }
+        let counted = self.count.take();
+        let count = counted.unwrap_or(1).max(1);
+        let count_isize = isize::try_from(count).unwrap_or(isize::MAX);
+        let page = isize::try_from(self.height.max(1)).unwrap_or(20);
+        if let Some(first) = self.pending.take() {
+            return self.handle_pending(first, typed, count, counted, visual);
+        }
+        match (key.code, typed) {
+            (KeyCode::Esc, _) if visual.is_some() => self.mode = Mode::Normal,
+            (KeyCode::Esc, _) | (_, Some('q')) => {
+                if self.dirty() {
+                    self.notice = Some(
+                        "Unsaved changes · :w write · :wq write and close · :q! discard".into(),
+                    );
+                } else {
+                    return Action::Close;
                 }
             }
-            previous = hunk.marked.end;
+            (KeyCode::Char('d'), _) if control => self.move_rows(page / 2 * count_isize),
+            (KeyCode::Char('u'), _) if control => self.move_rows(-(page / 2) * count_isize),
+            (KeyCode::Char('f'), _) if control => self.move_rows(page * count_isize),
+            (KeyCode::Char('b'), _) if control => self.move_rows(-page * count_isize),
+            (KeyCode::Char('e'), _) if control => {
+                self.top = (self.top + count).min(self.lines.len() - 1)
+            }
+            (KeyCode::Char('y'), _) if control => self.top = self.top.saturating_sub(count),
+            (KeyCode::Char('r'), _) if control => {
+                for _ in 0..count {
+                    self.restore(false);
+                }
+            }
+            (KeyCode::Char('s'), _) if control => return Action::Write { close: false },
+            (KeyCode::PageDown, _) => self.move_rows(page * count_isize),
+            (KeyCode::PageUp, _) => self.move_rows(-page * count_isize),
+            (KeyCode::Down, _) | (_, Some('j')) => self.move_rows(count_isize),
+            (KeyCode::Up, _) | (_, Some('k')) => self.move_rows(-count_isize),
+            (KeyCode::Left, _) | (_, Some('h')) | (KeyCode::Backspace, _) => {
+                self.col = self.col.saturating_sub(count);
+                self.want = self.col;
+            }
+            (KeyCode::Right, _) | (_, Some('l' | ' ')) => {
+                self.col = self.col.saturating_add(count);
+                self.clamp_col();
+                self.want = self.col;
+            }
+            (KeyCode::Enter, _) | (_, Some('+')) => {
+                self.move_rows(count_isize);
+                self.first_non_blank();
+            }
+            (_, Some('-')) => {
+                self.move_rows(-count_isize);
+                self.first_non_blank();
+            }
+            (_, Some('w')) => (0..count).for_each(|_| self.word_forward()),
+            (_, Some('b')) => (0..count).for_each(|_| self.word_backward()),
+            (KeyCode::Home, _) | (_, Some('0')) => {
+                self.col = 0;
+                self.want = 0;
+            }
+            (_, Some('^')) => self.first_non_blank(),
+            (KeyCode::End, _) | (_, Some('$')) => {
+                self.col = self.line_len(self.row).saturating_sub(1);
+                self.want = usize::MAX;
+            }
+            (_, Some('G')) => match counted {
+                Some(line) => self.goto_row(line - 1),
+                None => self.goto_row(self.lines.len() - 1),
+            },
+            (_, Some('H')) => self.goto_row(self.top),
+            (_, Some('M')) => {
+                self.goto_row(self.top + self.height.min(self.lines.len() - self.top) / 2)
+            }
+            (_, Some('L')) => self.goto_row((self.top + self.height).saturating_sub(1)),
+            (_, Some('/')) => {
+                self.mode = Mode::Search {
+                    query: String::new(),
+                    forward: true,
+                }
+            }
+            (_, Some('?')) => {
+                self.mode = Mode::Search {
+                    query: String::new(),
+                    forward: false,
+                }
+            }
+            (_, Some('n')) => (0..count).for_each(|_| self.search_next(true)),
+            (_, Some('N')) => (0..count).for_each(|_| self.search_next(false)),
+            (_, Some('*')) => self.search_word(),
+            (_, Some(':')) => self.mode = Mode::Command(String::new()),
+            (_, Some('V')) => {
+                self.mode = match visual {
+                    Some(_) => Mode::Normal,
+                    None => Mode::Visual { anchor: self.row },
+                }
+            }
+            (_, Some('d' | 'x')) if visual.is_some() => {
+                let anchor = visual.unwrap_or(self.row);
+                self.checkpoint();
+                self.delete_lines(anchor.min(self.row), anchor.max(self.row));
+                self.mode = Mode::Normal;
+            }
+            (_, Some('y')) if visual.is_some() => {
+                let anchor = visual.unwrap_or(self.row);
+                let (from, to) = (anchor.min(self.row), anchor.max(self.row));
+                self.register = self.lines[from..=to].to_vec();
+                self.row = from;
+                self.mode = Mode::Normal;
+                self.notice = Some(format!("{} lines yanked", to - from + 1));
+            }
+            (_, Some('i')) => self.start_insert(),
+            (_, Some('a')) => {
+                self.start_insert();
+                self.col = (self.col + 1).min(self.line_len(self.row));
+            }
+            (_, Some('I')) => {
+                self.start_insert();
+                self.first_non_blank();
+            }
+            (_, Some('A')) => {
+                self.start_insert();
+                self.col = self.line_len(self.row);
+            }
+            (_, Some('o')) => {
+                self.start_insert();
+                self.lines.insert(self.row + 1, String::new());
+                self.row += 1;
+                self.col = 0;
+                self.reindex();
+            }
+            (_, Some('O')) => {
+                self.start_insert();
+                self.lines.insert(self.row, String::new());
+                self.col = 0;
+                self.reindex();
+            }
+            (_, Some('x')) => {
+                let mut chars = self.chars(self.row);
+                if !chars.is_empty() {
+                    self.checkpoint();
+                    let end = (self.col + count).min(chars.len());
+                    chars.drain(self.col.min(chars.len())..end);
+                    self.lines[self.row] = chars.into_iter().collect();
+                    self.reindex();
+                    self.clamp_col();
+                }
+            }
+            (_, Some('D')) => {
+                self.checkpoint();
+                let chars = self.chars(self.row);
+                self.lines[self.row] = chars[..self.col.min(chars.len())].iter().collect();
+                self.reindex();
+                self.clamp_col();
+            }
+            (_, Some('p')) if !self.register.is_empty() => {
+                self.checkpoint();
+                let at = self.row + 1;
+                for _ in 0..count {
+                    self.lines.splice(at..at, self.register.clone());
+                }
+                self.row = at;
+                self.reindex();
+                self.first_non_blank();
+            }
+            (_, Some('P')) if !self.register.is_empty() => {
+                self.checkpoint();
+                let at = self.row;
+                for _ in 0..count {
+                    self.lines.splice(at..at, self.register.clone());
+                }
+                self.reindex();
+                self.first_non_blank();
+            }
+            (_, Some('u')) => {
+                for _ in 0..count {
+                    self.restore(true);
+                }
+            }
+            (_, Some(first @ ('g' | 'd' | 'y' | 'c' | ']' | '[' | 'Z' | 'z'))) => {
+                self.pending = Some(first);
+                self.count = counted;
+            }
+            _ => {}
         }
-        rows.extend(lines(previous..self.original.len()).map(Row::Text));
-        self.rows = rows;
-        self.starts = starts;
-        if self.free {
-            self.cursor = self
-                .starts
-                .get(self.selected())
-                .copied()
-                .unwrap_or(self.cursor)
-                .min(self.rows.len().saturating_sub(1));
-        }
+        Action::Stay
     }
 
-    fn text(&self, line: &Range<usize>) -> String {
-        let text = String::from_utf8_lossy(&self.original[line.clone()]);
-        let text = text.trim_end_matches(['\n', '\r']).replace('\t', "    ");
-        git::label(&text)
+    fn handle_pending(
+        &mut self,
+        first: char,
+        second: Option<char>,
+        count: usize,
+        counted: Option<usize>,
+        visual: Option<usize>,
+    ) -> Action {
+        let _ = visual;
+        match (first, second) {
+            ('g', Some('g')) => self.goto_row(counted.unwrap_or(1) - 1),
+            ('d', Some('d')) => {
+                self.checkpoint();
+                self.delete_lines(self.row, self.row + count - 1);
+            }
+            ('y', Some('y')) => {
+                let to = (self.row + count).min(self.lines.len());
+                self.register = self.lines[self.row..to].to_vec();
+                self.notice = Some(format!(
+                    "{} line{} yanked",
+                    to - self.row,
+                    if to - self.row == 1 { "" } else { "s" }
+                ));
+            }
+            ('c', Some('c')) => {
+                self.checkpoint();
+                let indent: String = self.lines[self.row]
+                    .chars()
+                    .take_while(|ch| ch.is_whitespace())
+                    .collect();
+                self.col = indent.chars().count();
+                self.lines[self.row] = indent;
+                self.mode = Mode::Insert;
+                self.reindex();
+            }
+            ('c', Some(choice @ ('o' | 't' | 'b' | '0' | 'B'))) => self.resolve(choice),
+            (']', Some('x')) => (0..count).for_each(|_| self.jump_conflict(true)),
+            ('[', Some('x')) => (0..count).for_each(|_| self.jump_conflict(false)),
+            (']' | '[', Some('q')) if self.dirty() => {
+                self.notice = Some("E37: No write since last change (:w first)".into());
+            }
+            (']', Some('q')) => return Action::Step(true),
+            ('[', Some('q')) => return Action::Step(false),
+            ('Z', Some('Z')) => return Action::Write { close: true },
+            ('Z', Some('Q')) => return Action::Close,
+            ('z', Some('z')) => self.center(),
+            ('z', Some('t')) => self.top = self.row,
+            ('z', Some('b')) => self.top = (self.row + 1).saturating_sub(self.height),
+            _ => {}
+        }
+        Action::Stay
     }
+
+    fn start_insert(&mut self) {
+        self.checkpoint();
+        self.mode = Mode::Insert;
+    }
+
+    // ---- Drawing ----------------------------------------------------
 
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
-        let theme = crate::theme::get();
-        let index = self.selected();
-        let [title, body, notice, guide] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(0),
+        let [body, status, command] = Layout::vertical([
+            Constraint::Min(1),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
         .areas(area);
-        let hunk = &self.hunks[index];
-        let state = match hunk.choice {
-            None => "undecided".to_owned(),
-            Some(choice) => choice.label().to_owned(),
+        self.height = usize::from(body.height).max(1);
+        let number_width = self.lines.len().to_string().len().max(3);
+        let gutter = number_width + 2;
+        self.text_width = usize::from(body.width).saturating_sub(gutter).max(1);
+        // Keep the cursor on screen, with a little room like `scrolloff`.
+        let margin = 3.min(self.height / 4);
+        if self.row < self.top + margin {
+            self.top = self.row.saturating_sub(margin);
+        } else if self.row + margin >= self.top + self.height {
+            self.top = (self.row + margin + 1).saturating_sub(self.height);
+        }
+        self.top = self.top.min(self.lines.len().saturating_sub(1));
+        let cursor_x = display_width(&self.lines[self.row], self.col);
+        if cursor_x < self.left {
+            self.left = cursor_x;
+        } else if cursor_x >= self.left + self.text_width {
+            self.left = cursor_x + 1 - self.text_width;
+        }
+        let selection = match self.mode {
+            Mode::Visual { anchor } => Some((anchor.min(self.row), anchor.max(self.row))),
+            _ => None,
         };
-        let left = self.hunks.len() - self.decided();
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    format!(" Resolve {} ", git::label(&self.path.to_string_lossy())),
-                    Style::new().add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(if self.hunks.len() == 1 {
-                    format!("· {state}")
-                } else {
-                    format!(
-                        "· conflict {}/{} {state} · {left} open",
-                        index + 1,
-                        self.hunks.len(),
-                    )
-                }),
-                Span::styled(
-                    self.context
-                        .as_ref()
-                        .map_or_else(String::new, |context| format!(" · {context}")),
-                    Style::new().fg(Color::Cyan),
-                ),
-                Span::styled(
-                    if self.dirty() { " · unsaved" } else { "" },
-                    Style::new().fg(Color::Yellow),
-                ),
-            ])),
-            title,
-        );
-        if self.split {
-            self.draw_split(frame, body);
-        } else {
-            self.draw_file(frame, body);
-        }
-        let typing = self
-            .search
-            .as_ref()
-            .filter(|(_, typing)| *typing)
-            .map(|(query, _)| format!("/{}▏ Enter find · Esc cancel", git::label(query)));
-        let notice_text = typing.clone().or_else(|| self.notice.clone()).unwrap_or_else(|| {
-            format!(
-                " Space keeps the highlighted side ({}) · + added, - removed vs the side it is compared with",
-                self.side.name()
-            )
-        });
-        let notice_style = if typing.is_some() {
-            Style::new().fg(Color::Cyan)
-        } else if self.notice.is_some() {
-            Style::new().fg(Color::Yellow)
-        } else {
-            theme.options_text
-        };
-        frame.render_widget(
-            Paragraph::new(format!(" {}", notice_text.trim_start())).style(notice_style),
-            notice,
-        );
-        frame.render_widget(
-            Paragraph::new(crate::fit_keys(
-                if self.free {
-                    &[
-                        "j/k line",
-                        "n/N conflict",
-                        "/ search",
-                        "Space/o/t/b pick here",
-                        "F back to jumping",
-                        "Ctrl+D/U page",
-                        "g/G top/bottom",
-                        "Enter save",
-                        "]/[ next/prev file",
-                    ]
-                } else {
-                    &[
-                        "j/k conflict",
-                        "h/l side",
-                        "Space pick",
-                        "o/t/b current/incoming/both",
-                        "F move freely",
-                        "/ search",
-                        "]/[ next/prev file",
-                        "Enter save",
-                        "z undo",
-                        "O/T all",
-                        "Tab split",
-                        "e edit",
-                    ]
-                },
-                guide.width,
-            ))
-            .style(theme.options_text),
-            guide,
-        );
-    }
-
-    fn draw_file(&mut self, frame: &mut Frame, area: Rect) {
-        let theme = crate::theme::get();
-        let block = theme
-            .block()
-            .border_style(theme.border_style(true, false))
-            .title(if self.free {
-                " Merged file · moving freely (F to jump between conflicts) "
-            } else {
-                " Merged file "
-            });
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        let height = usize::from(inner.height);
-        self.height = height.max(1);
-        let index = self.selected();
-        if self.follow {
-            self.follow = false;
-            let start = if self.free {
-                self.cursor
-            } else {
-                self.starts.get(index).copied().unwrap_or_default()
-            };
-            self.offset = start.saturating_sub(height / 3);
-        }
-        if self.free {
-            // Keep the cursor on screen.
-            if self.cursor < self.offset {
-                self.offset = self.cursor;
-            } else if self.cursor >= self.offset + height {
-                self.offset = self.cursor + 1 - height;
-            }
-        }
-        self.offset = self.offset.min(self.rows.len().saturating_sub(height));
-        let number_width = self.line_starts.len().to_string().len();
         let query = self
             .search
             .as_ref()
+            .filter(|_| self.highlight)
             .map(|(query, _)| query.to_lowercase())
             .filter(|query| !query.is_empty());
-        let lines: Vec<Line> = self
-            .rows
-            .iter()
-            .enumerate()
-            .skip(self.offset)
-            .take(height)
-            .map(|(row_index, row)| {
-                let number = match row {
-                    Row::Text(line) | Row::Side { line, .. } | Row::Kept { line, .. } => {
-                        format!("{:>number_width$} ", self.line_number(line))
-                    }
-                    Row::Marker { .. } => " ".repeat(number_width + 1),
+        let lines: Vec<Line> = (self.top..self.lines.len())
+            .take(self.height)
+            .map(|row| {
+                let role = self.roles.get(row).copied().unwrap_or(Role::Text);
+                let mut style = role_style(role);
+                if row == self.row && role == Role::Text {
+                    style = style.bg(CURSOR_LINE_BG);
+                }
+                if selection.is_some_and(|(from, to)| (from..=to).contains(&row)) {
+                    style = style.bg(VISUAL_BG);
+                }
+                let number_style = if row == self.row {
+                    Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(Color::DarkGray)
                 };
-                (row_index, number, row)
-            })
-            .map(|(row_index, number, row)| {
-                let line = self.file_row(row, index);
-                let mut spans = vec![Span::styled(number, Style::new().fg(Color::DarkGray))];
-                spans.extend(line.spans);
+                let mut spans = vec![Span::styled(
+                    format!("{:>number_width$}  ", row + 1),
+                    number_style,
+                )];
+                let text = visible(&self.lines[row], self.left, self.text_width);
+                let cursor = (row == self.row).then(|| cursor_x.saturating_sub(self.left));
+                spans.extend(cursor_spans(
+                    &text,
+                    cursor,
+                    style,
+                    self.mode == Mode::Insert,
+                ));
+                if let Some(label) = self.virtual_text(row, role) {
+                    spans.push(Span::styled(
+                        label,
+                        Style::new().fg(Color::Gray).add_modifier(Modifier::ITALIC),
+                    ));
+                }
+                // Fill the rest of a tinted line, as Neovim's line highlights do.
+                let used: usize = spans.iter().map(Span::width).sum();
+                let fill = usize::from(body.width).saturating_sub(used);
+                if style.bg.is_some() && fill > 0 {
+                    spans.push(Span::styled(" ".repeat(fill), style));
+                }
                 let mut line = Line::from(spans);
                 if let Some(query) = &query {
                     line = git::highlight(line, query);
                 }
-                if self.free && row_index == self.cursor {
-                    line = line.style(theme.selected_line);
-                }
                 line
             })
             .collect();
-        frame.render_widget(Paragraph::new(lines), inner);
+        let mut lines = lines;
+        while lines.len() < self.height {
+            lines.push(Line::styled("~", Style::new().fg(Color::Blue)));
+        }
+        frame.render_widget(Paragraph::new(lines), body);
+        self.draw_status(frame, status);
+        self.draw_command(frame, command);
     }
 
-    /// One row of the whole-file view, without its line number.
-    fn file_row(&self, row: &Row, index: usize) -> Line<'static> {
-        let selected = row.hunk() == Some(index);
-        // Tag letter, bar (▶ on the side Space keeps), change mark.
-        let gutter = |side: Option<Side>, sign: Span<'static>| {
-            let color = side.map_or(Color::DarkGray, Side::color);
-            let bar = match (selected, side) {
-                (true, Some(side)) if side == self.side => "▶",
-                (true, _) => "┃",
-                _ => "│",
-            };
-            vec![
-                Span::styled(
-                    side.map_or(" ", Side::tag),
-                    Style::new().fg(color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(bar, Style::new().fg(color)),
-                sign,
-                Span::raw(" "),
-            ]
+    /// Neovim-style virtual text after a marker line.
+    fn virtual_text(&self, row: usize, role: Role) -> Option<String> {
+        let block = self
+            .block_at(row)
+            .map(|index| (index, &self.blocks[index]))?;
+        let (index, block) = block;
+        let of = format!("{}/{}", index + 1, self.blocks.len());
+        match role {
+            Role::StartMarker => Some(format!(
+                "  (Current change · {} · {of})",
+                block.current_label
+            )),
+            Role::BaseMarker => Some("  (Base · common ancestor)".into()),
+            Role::EndMarker => Some(format!("  (Incoming change · {})", block.incoming_label)),
+            _ => None,
+        }
+    }
+
+    fn draw_status(&self, frame: &mut Frame, area: Rect) {
+        let (mode, color) = match self.mode {
+            Mode::Normal | Mode::Command(_) | Mode::Search { .. } => (" NORMAL ", Color::Blue),
+            Mode::Insert => (" INSERT ", Color::Green),
+            Mode::Visual { .. } => (" V-LINE ", Color::Magenta),
         };
-        match row {
-            Row::Text(line) => Line::from(vec![Span::raw("    "), Span::raw(self.text(line))]),
-            Row::Marker { text, side, hunk } => {
-                let decided = self.hunks[*hunk].choice.is_some();
-                let mut style = Style::new().fg(side.map_or(Color::DarkGray, Side::color));
-                if side.is_some() || selected {
-                    style = style.add_modifier(Modifier::BOLD);
-                }
-                if selected && *side == Some(self.side) {
-                    style = style.add_modifier(Modifier::REVERSED);
-                }
-                if decided {
-                    style = style.fg(Color::Green).add_modifier(Modifier::ITALIC);
-                }
-                let mut spans = gutter(*side, Span::raw(" "));
-                spans.push(Span::styled(format!(" {} ", git::label(text)), style));
-                Line::from(spans)
-            }
-            Row::Side {
-                side, sign, line, ..
-            } => {
-                let mut style = sign.style();
-                if selected && *side == self.side {
-                    style = style.add_modifier(Modifier::BOLD);
-                }
-                let mut spans = gutter(Some(*side), sign.mark());
-                spans.push(Span::styled(self.text(line), style));
-                Line::from(spans)
-            }
-            Row::Kept { side, line, .. } => Line::from(vec![
+        let name = git::label(&self.path.to_string_lossy());
+        let modified = if self.dirty() { " [+]" } else { "" };
+        let conflict = match self.block_at(self.row) {
+            Some(index) => format!("conflict {}/{}", index + 1, self.blocks.len()),
+            None if self.blocks.is_empty() => "no conflicts left".to_owned(),
+            None => format!("{} conflicts", self.blocks.len()),
+        };
+        let percent = (self.row + 1) * 100 / self.lines.len().max(1);
+        let right = format!(
+            " {conflict} │ {}:{} │ {percent}% ",
+            self.row + 1,
+            self.col + 1
+        );
+        let context = self
+            .context
+            .as_ref()
+            .map_or_else(String::new, |context| format!(" · {context}"));
+        let left = format!(" {name}{modified}{context}");
+        let room = usize::from(area.width).saturating_sub(mode.len() + right.chars().count());
+        let left: String = left.chars().take(room).collect();
+        let fill = room.saturating_sub(left.chars().count());
+        let bar = Style::new()
+            .bg(Color::Rgb(0x30, 0x30, 0x3a))
+            .fg(Color::White);
+        frame.render_widget(
+            Line::from(vec![
                 Span::styled(
-                    side.tag(),
-                    Style::new().fg(side.color()).add_modifier(Modifier::BOLD),
+                    mode,
+                    Style::new()
+                        .bg(color)
+                        .fg(Color::Black)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    if selected { "┃✓ " } else { "│✓ " },
-                    Style::new().fg(side.color()),
-                ),
-                Span::raw(self.text(line)),
+                Span::styled(left, bar.add_modifier(Modifier::BOLD)),
+                Span::styled(" ".repeat(fill), bar),
+                Span::styled(right, bar),
             ]),
-        }
+            area,
+        );
     }
 
-    fn draw_split(&mut self, frame: &mut Frame, area: Rect) {
-        let theme = crate::theme::get();
-        let hunk = &self.hunks[self.selected()];
-        let sides = if area.width >= 120 {
-            hunk.sides()
-        } else {
-            vec![Side::Current, Side::Incoming]
-        };
-        let areas = Layout::horizontal(vec![Constraint::Fill(1); sides.len()]).split(area);
-        let height = usize::from(area.height.saturating_sub(2));
-        let max_lines = sides
-            .iter()
-            .map(|&side| hunk.diff(&self.original, side).len())
-            .max()
-            .unwrap_or_default();
-        if self.follow {
-            self.follow = false;
-            self.offset = 0;
-        }
-        self.offset = self.offset.min(max_lines.saturating_sub(height));
-        for (&side, &area) in sides.iter().zip(areas.iter()) {
-            let name = format!(" {} ", hunk.header(side));
-            let highlighted = side == self.side;
-            let mut border = Style::new().fg(side.color());
-            if highlighted {
-                border = border.add_modifier(Modifier::BOLD);
+    fn draw_command(&self, frame: &mut Frame, area: Rect) {
+        let line = match &self.mode {
+            Mode::Command(input) => Line::raw(format!(":{input}▏")),
+            Mode::Search { query, forward } => {
+                Line::raw(format!("{}{query}▏", if *forward { '/' } else { '?' }))
             }
-            let title = if highlighted {
-                border.add_modifier(Modifier::REVERSED)
-            } else {
-                border
-            };
-            let text: Vec<Line> = hunk
-                .diff(&self.original, side)
-                .iter()
-                .skip(self.offset)
-                .map(|(sign, line)| {
-                    Line::from(vec![
-                        sign.mark(),
-                        Span::raw(" "),
-                        Span::styled(self.text(line), sign.style()),
-                    ])
-                })
-                .collect();
-            frame.render_widget(
-                Paragraph::new(text).block(
-                    theme
-                        .block()
-                        .border_style(border)
-                        .title(Span::styled(name, title)),
+            Mode::Insert => Line::styled(
+                "-- INSERT -- · Esc normal mode",
+                Style::new().fg(Color::Green),
+            ),
+            Mode::Visual { .. } => Line::styled(
+                "-- VISUAL LINE -- · d delete · y yank · Esc cancel",
+                Style::new().fg(Color::Magenta),
+            ),
+            Mode::Normal => match (&self.notice, self.pending, self.count) {
+                (Some(notice), _, _) => {
+                    Line::styled(notice.clone(), Style::new().fg(Color::Yellow))
+                }
+                (None, Some(first), _) => Line::raw(first.to_string()),
+                (None, None, Some(count)) => Line::raw(count.to_string()),
+                (None, None, None) => Line::styled(
+                    crate::fit_keys_ending(
+                        &[
+                            "]x/[x conflict",
+                            "co/ct/cb/c0 ours/theirs/both/none",
+                            ":w write",
+                            "/ search",
+                            "i insert",
+                            "u undo",
+                            "]q next file",
+                            "Esc close",
+                        ],
+                        area.width,
+                        ":help",
+                    ),
+                    crate::theme::get().options_text,
                 ),
-                area,
-            );
-        }
+            },
+        };
+        frame.render_widget(line, area);
     }
 }
 
-/// Lines of `new` as a diff against `old`: kept lines, lines of `old` that
-/// `new` removed (byte ranges into `old`), and lines it added. A longest
-/// common subsequence of whole lines, as conflict sections are short; huge
-/// ones fall back to removing every old line and adding every new one.
-fn diff_lines(bytes: &[u8], old: Range<usize>, new: Range<usize>) -> Vec<(Sign, Range<usize>)> {
-    let old = line_ranges(bytes, old);
-    let new = line_ranges(bytes, new);
-    let text = |line: &Range<usize>| {
-        let line = &bytes[line.clone()];
-        let line = line.strip_suffix(b"\n").unwrap_or(line);
-        line.strip_suffix(b"\r").unwrap_or(line)
-    };
-    let (n, m) = (old.len(), new.len());
-    if n.saturating_mul(m) > 4_000_000 {
-        return old
-            .into_iter()
-            .map(|line| (Sign::Removed, line))
-            .chain(new.into_iter().map(|line| (Sign::Added, line)))
-            .collect();
+fn role_style(role: Role) -> Style {
+    match role {
+        Role::Text => Style::new(),
+        Role::Current => Style::new().bg(CURRENT_BG),
+        Role::Base => Style::new().bg(BASE_BG),
+        Role::Incoming => Style::new().bg(INCOMING_BG),
+        Role::StartMarker => Style::new()
+            .bg(CURRENT_MARKER_BG)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+        Role::BaseMarker => Style::new()
+            .bg(BASE_MARKER_BG)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+        Role::Divider => Style::new().fg(Color::Gray).add_modifier(Modifier::BOLD),
+        Role::EndMarker => Style::new()
+            .bg(INCOMING_MARKER_BG)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
     }
-    // lengths[i][j]: common lines of old[i..] and new[j..].
-    let mut lengths = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lengths[i][j] = if text(&old[i]) == text(&new[j]) {
-                lengths[i + 1][j + 1] + 1
+}
+
+fn char_width(ch: char) -> usize {
+    if ch == '\t' {
+        TAB_WIDTH
+    } else {
+        ch.width().unwrap_or(0)
+    }
+}
+
+/// Screen columns of the first `col` characters of `line`.
+fn display_width(line: &str, col: usize) -> usize {
+    line.chars().take(col).map(char_width).sum()
+}
+
+/// The part of `line` on screen, tabs expanded, as (column, text) cells.
+fn visible(line: &str, left: usize, width: usize) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut x = 0;
+    for ch in line.chars() {
+        let w = char_width(ch);
+        if x + w > left && x < left + width {
+            if ch == '\t' {
+                cells.extend(std::iter::repeat_n(" ".to_owned(), w));
             } else {
-                lengths[i + 1][j].max(lengths[i][j + 1])
-            };
+                cells.push(ch.to_string());
+            }
+        }
+        x += w;
+        if x >= left + width {
+            break;
         }
     }
-    let (mut i, mut j) = (0, 0);
-    let mut rows = Vec::with_capacity(n + m);
-    while i < n || j < m {
-        if i < n && j < m && text(&old[i]) == text(&new[j]) {
-            rows.push((Sign::Context, new[j].clone()));
-            i += 1;
-            j += 1;
-        } else if i < n && (j == m || lengths[i + 1][j] >= lengths[i][j + 1]) {
-            rows.push((Sign::Removed, old[i].clone()));
-            i += 1;
-        } else {
-            rows.push((Sign::Added, new[j].clone()));
-            j += 1;
-        }
-    }
-    rows
+    cells
 }
 
-/// The byte ranges of the lines in `range`, newlines included.
-fn line_ranges(bytes: &[u8], range: Range<usize>) -> Vec<Range<usize>> {
-    let mut end = range.start;
-    bytes[range]
-        .split_inclusive(|&byte| byte == b'\n')
-        .map(|line| {
-            let start = end;
-            end += line.len();
-            start..end
-        })
-        .collect()
+/// The line's cells with the cursor cell reversed (or a bar in insert mode
+/// past the end).
+fn cursor_spans(
+    cells: &[String],
+    cursor: Option<usize>,
+    style: Style,
+    insert: bool,
+) -> Vec<Span<'static>> {
+    let Some(cursor) = cursor else {
+        return vec![Span::styled(cells.concat(), style)];
+    };
+    let cursor_style = if insert {
+        style.add_modifier(Modifier::UNDERLINED | Modifier::REVERSED)
+    } else {
+        style.add_modifier(Modifier::REVERSED)
+    };
+    let mut spans = Vec::new();
+    let before: String = cells.iter().take(cursor).map(String::as_str).collect();
+    spans.push(Span::styled(before, style));
+    match cells.get(cursor) {
+        Some(cell) => spans.push(Span::styled(cell.clone(), cursor_style)),
+        None => spans.push(Span::styled(" ", cursor_style)),
+    }
+    let after: String = cells.iter().skip(cursor + 1).map(String::as_str).collect();
+    spans.push(Span::styled(after, style));
+    spans
 }
 
 /// Put a saved resolution back into conflict: restore the unmerged index
@@ -1260,7 +1483,11 @@ pub fn resolved_outside(root: &Path, path: &Path) -> bool {
     let (Ok(bytes), Ok(width)) = (fs::read(target), marker_width(root, path)) else {
         return false;
     };
-    parse_hunks(&bytes, width).is_ok_and(|hunks| hunks.is_empty())
+    let Ok(text) = String::from_utf8(bytes) else {
+        return false;
+    };
+    // Any marker line left, complete or not, means it is not resolved.
+    !text.lines().any(|line| is_marker(line, width))
 }
 
 fn index_entries(root: &Path, path: &Path) -> io::Result<Vec<u8>> {
@@ -1288,236 +1515,146 @@ fn worktree_file(root: &Path, path: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn parse_hunks(bytes: &[u8], width: usize) -> io::Result<Vec<Hunk>> {
-    struct Open {
-        start: usize,
-        current_label: String,
-        current_start: usize,
-        current_end: Option<usize>,
-        base_start: Option<usize>,
-        divider: Option<usize>,
-        incoming_start: Option<usize>,
-    }
-    let invalid =
-        || io::Error::other("Incomplete or nested conflict markers; use an external merge tool");
-    let label = |rest: &[u8]| String::from_utf8_lossy(rest).trim().to_owned();
-    let mut hunks = Vec::new();
-    let mut open: Option<Open> = None;
-    let mut end = 0;
-    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
-        let start = end;
-        end += line.len();
-        let content = line.strip_suffix(b"\n").unwrap_or(line);
-        let content = content.strip_suffix(b"\r").unwrap_or(content);
-        let Some((&marker, _)) = content.split_first() else {
-            continue;
-        };
-        if !matches!(marker, b'<' | b'|' | b'=' | b'>') {
-            continue;
-        }
-        let repeat = content.iter().take_while(|&&byte| byte == marker).count();
-        let rest = &content[repeat..];
-        if repeat != width || (!rest.is_empty() && (marker == b'=' || !rest.starts_with(b" "))) {
-            continue;
-        }
-        match (marker, &mut open) {
-            (b'<', None) => {
-                open = Some(Open {
-                    start,
-                    current_label: label(rest),
-                    current_start: end,
-                    current_end: None,
-                    base_start: None,
-                    divider: None,
-                    incoming_start: None,
-                })
-            }
-            (b'|', Some(hunk)) if hunk.current_end.is_none() => {
-                hunk.current_end = Some(start);
-                hunk.base_start = Some(end);
-            }
-            (b'=', Some(hunk)) if hunk.incoming_start.is_none() => {
-                hunk.current_end.get_or_insert(start);
-                hunk.divider = Some(start);
-                hunk.incoming_start = Some(end);
-            }
-            (b'>', Some(hunk)) if hunk.incoming_start.is_some() => {
-                let current_end = hunk.current_end.ok_or_else(invalid)?;
-                let incoming_start = hunk.incoming_start.ok_or_else(invalid)?;
-                // diff3/zdiff3: the base runs from after `|||||||` to `=======`.
-                let base = hunk
-                    .base_start
-                    .zip(hunk.divider)
-                    .map(|(base_start, divider)| base_start..divider);
-                hunks.push(Hunk {
-                    marked: hunk.start..end,
-                    current: hunk.current_start..current_end,
-                    base,
-                    incoming: incoming_start..start,
-                    current_label: std::mem::take(&mut hunk.current_label),
-                    incoming_label: label(rest),
-                    choice: None,
-                });
-                open = None;
-            }
-            (_, Some(_)) => return Err(invalid()),
-            (_, None) => {}
-        }
-    }
-    if open.is_some() {
-        return Err(invalid());
-    }
-    Ok(hunks)
+/// Whether `line` is a conflict marker of `width` characters.
+fn is_marker(line: &str, width: usize) -> bool {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let Some(marker) = line
+        .chars()
+        .next()
+        .filter(|ch| matches!(ch, '<' | '|' | '=' | '>'))
+    else {
+        return false;
+    };
+    let repeat = line.chars().take_while(|&ch| ch == marker).count();
+    let rest = &line[repeat..];
+    repeat == width && (rest.is_empty() || (marker != '=' && rest.starts_with(' ')))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn conflict(original: &[u8], width: usize) -> Conflict {
-        let hunks = parse_hunks(original, width).unwrap();
-        Conflict::new(PathBuf::from("file"), original.to_vec(), Vec::new(), hunks)
+    fn conflict(text: &str) -> Conflict {
+        Conflict::new(
+            PathBuf::from("file"),
+            text.as_bytes().to_vec(),
+            Vec::new(),
+            7,
+        )
+        .unwrap()
     }
 
-    #[test]
-    fn resolves_diff3_without_rewriting_unrelated_bytes() {
-        let original = b"start\r\n<<<<<<<<< HEAD\r\ncurrent\r\n||||||||| base\r\nancestor\r\n=========\r\nincoming\r\n>>>>>>>>> other\r\nend";
-        let mut conflict = conflict(original, 9);
-        assert_eq!(conflict.hunks.len(), 1);
-        let hunk = &conflict.hunks[0];
-        assert_eq!(&original[hunk.current.clone()], b"current\r\n");
-        assert_eq!(&original[hunk.base.clone().unwrap()], b"ancestor\r\n");
-        assert_eq!(&original[hunk.incoming.clone()], b"incoming\r\n");
-        assert_eq!(hunk.current_label, "HEAD");
-        assert_eq!(hunk.incoming_label, "other");
-        for (choice, expected) in [
-            (Choice::Both, &b"start\r\ncurrent\r\nincoming\r\nend"[..]),
-            (Choice::BothReversed, b"start\r\nincoming\r\ncurrent\r\nend"),
-            (Choice::Base, b"start\r\nancestor\r\nend"),
-            (Choice::Neither, b"start\r\nend"),
-        ] {
-            conflict.hunks[0].choice = Some(choice);
-            assert_eq!(conflict.resolved_contents(), expected);
+    fn keys(conflict: &mut Conflict, keys: &str) {
+        for ch in keys.chars() {
+            let key = match ch {
+                '\u{1b}' => KeyEvent::from(KeyCode::Esc),
+                '\n' => KeyEvent::from(KeyCode::Enter),
+                ch => KeyEvent::from(KeyCode::Char(ch)),
+            };
+            conflict.handle(key);
         }
-        assert!(parse_hunks(b"<<<<<<< HEAD\ncurrent\n=======\nincoming\n", 7).is_err());
+    }
+
+    const TWO: &str = "a\n<<<<<<< HEAD\none\n||||||| base\nzero\n=======\nuno\n>>>>>>> es\nb\n<<<<<<< HEAD\ntwo\n=======\ndos\n>>>>>>> es\nc\n";
+
+    #[test]
+    fn finds_blocks_with_and_without_base() {
+        let conflict = conflict(TWO);
+        assert_eq!(conflict.blocks.len(), 2);
+        assert_eq!(conflict.blocks[0].base, Some(3));
+        assert_eq!(conflict.blocks[1].base, None);
+        assert_eq!(conflict.blocks[0].current_label, "HEAD");
+        assert_eq!(conflict.blocks[1].incoming_label, "es");
+        // The cursor starts on the first conflict.
+        assert_eq!(conflict.row, 1);
     }
 
     #[test]
-    fn saves_partial_choices_and_keeps_undecided_markers() {
-        let original = b"a\n<<<<<<< HEAD\none\n=======\nuno\n>>>>>>> es\nb\n<<<<<<< HEAD\ntwo\n=======\ndos\n>>>>>>> es\nc\n";
-        let mut conflict = conflict(original, 7);
-        assert_eq!(conflict.hunks.len(), 2);
-        assert!(conflict.hunks[0].base.is_none());
-        assert!(!conflict.dirty());
-        // Space keeps the highlighted side and moves to the next conflict.
-        conflict.handle(KeyEvent::from(KeyCode::Char('l')));
-        conflict.handle(KeyEvent::from(KeyCode::Char(' ')));
-        assert_eq!(conflict.hunks[0].choice, Some(Choice::Incoming));
-        assert_eq!(conflict.selected(), 1);
+    fn resolves_the_conflict_under_the_cursor_and_undoes() {
+        let mut conflict = conflict(TWO);
+        keys(&mut conflict, "]xct");
         assert_eq!(
-            conflict.resolved_contents(),
-            b"a\nuno\nb\n<<<<<<< HEAD\ntwo\n=======\ndos\n>>>>>>> es\nc\n"
+            conflict.contents(),
+            b"a\n<<<<<<< HEAD\none\n||||||| base\nzero\n=======\nuno\n>>>>>>> es\nb\ndos\nc\n"
         );
-        // All current, then undo back to the single choice.
-        conflict.handle(KeyEvent::from(KeyCode::Char('O')));
-        assert_eq!(conflict.resolved_contents(), b"a\none\nb\ntwo\nc\n");
-        conflict.handle(KeyEvent::from(KeyCode::Char('z')));
-        assert_eq!(conflict.hunks[0].choice, Some(Choice::Incoming));
-        assert_eq!(conflict.hunks[1].choice, None);
-        // The base is refused without diff3 markers.
-        conflict.handle(KeyEvent::from(KeyCode::Char('a')));
-        assert_eq!(conflict.hunks[1].choice, None);
-        // Esc with unsaved choices asks first.
+        keys(&mut conflict, "ggjcb");
+        assert_eq!(conflict.contents(), b"a\none\nuno\nb\ndos\nc\n");
+        assert!(conflict.blocks.is_empty());
+        keys(&mut conflict, "u");
+        assert_eq!(conflict.blocks.len(), 1);
+        keys(&mut conflict, "\u{12}");
+        assert!(conflict.dirty());
+    }
+
+    #[test]
+    fn base_and_none_choices() {
+        let mut conflict = conflict(TWO);
+        keys(&mut conflict, "cB");
+        assert!(conflict.contents().starts_with(b"a\nzero\nb\n"));
+        keys(&mut conflict, "]xc0");
+        assert_eq!(conflict.contents(), b"a\nzero\nb\nc\n");
+        // Outside a conflict nothing changes.
+        keys(&mut conflict, "ggco");
+        assert_eq!(conflict.contents(), b"a\nzero\nb\nc\n");
+    }
+
+    #[test]
+    fn vim_editing_and_search() {
+        let mut conflict = conflict("alpha\nbeta\ngamma\n");
+        keys(&mut conflict, "ggdd");
+        assert_eq!(conflict.contents(), b"beta\ngamma\n");
+        keys(&mut conflict, "p");
+        assert_eq!(conflict.contents(), b"beta\nalpha\ngamma\n");
+        keys(&mut conflict, "ggA!\u{1b}");
+        assert_eq!(conflict.contents(), b"beta!\nalpha\ngamma\n");
+        keys(&mut conflict, "/gam\n");
+        assert_eq!((conflict.row, conflict.col), (2, 0));
+        keys(&mut conflict, "otail\u{1b}");
+        assert_eq!(conflict.contents(), b"beta!\nalpha\ngamma\ntail\n");
+        keys(&mut conflict, "ggVjd");
+        assert_eq!(conflict.contents(), b"gamma\ntail\n");
+        keys(&mut conflict, "3G");
+        assert_eq!(conflict.row, 1);
+    }
+
+    #[test]
+    fn keeps_line_endings_and_missing_final_newline() {
+        let mut conflict = conflict("a\r\n<<<<<<< HEAD\r\nx\r\n=======\r\ny\r\n>>>>>>> b\r\nz");
+        keys(&mut conflict, "ct");
+        assert_eq!(conflict.contents(), b"a\r\ny\r\nz");
+    }
+
+    #[test]
+    fn quitting_with_changes_needs_a_bang() {
+        let mut conflict = conflict(TWO);
+        keys(&mut conflict, "co");
         assert!(matches!(
             conflict.handle(KeyEvent::from(KeyCode::Esc)),
             Action::Stay
         ));
+        keys(&mut conflict, ":q");
         assert!(matches!(
-            conflict.handle(KeyEvent::from(KeyCode::Esc)),
+            conflict.handle(KeyEvent::from(KeyCode::Enter)),
+            Action::Stay
+        ));
+        keys(&mut conflict, ":q!");
+        assert!(matches!(
+            conflict.handle(KeyEvent::from(KeyCode::Enter)),
             Action::Close
         ));
+        keys(&mut conflict, ":w");
+        assert!(matches!(
+            conflict.handle(KeyEvent::from(KeyCode::Enter)),
+            Action::Write { close: false }
+        ));
     }
 
     #[test]
-    fn diffs_lines_against_the_reference() {
-        let bytes = b"a\nb\nc\na\nB\nc\nd\n";
-        let diff = diff_lines(bytes, 0..6, 6..bytes.len());
-        let signs: Vec<_> = diff
-            .iter()
-            .map(|(sign, line)| (*sign, &bytes[line.clone()]))
-            .collect();
-        assert_eq!(
-            signs,
-            [
-                (Sign::Context, &b"a\n"[..]),
-                (Sign::Removed, b"b\n"),
-                (Sign::Added, b"B\n"),
-                (Sign::Context, b"c\n"),
-                (Sign::Added, b"d\n"),
-            ]
-        );
-    }
-
-    #[test]
-    fn free_mode_moves_by_line_and_picks_the_conflict_under_the_cursor() {
-        let original =
-            b"a\n<<<<<<< HEAD\none\n=======\nuno\n>>>>>>> es\nb\n<<<<<<< HEAD\ntwo\n=======\ndos\n>>>>>>> es\nc\n";
-        let mut conflict = conflict(original, 7);
-        let key = |ch| KeyEvent::from(KeyCode::Char(ch));
-        conflict.handle(key('F'));
-        assert!(conflict.free);
-        // Top of the file is plain text: picking is refused.
-        conflict.handle(key('g'));
-        conflict.handle(key('t'));
-        assert!(conflict.hunks.iter().all(|hunk| hunk.choice.is_none()));
-        // `/dos` lands in the second conflict, so `t` decides that one.
-        conflict.handle(key('/'));
-        for ch in "dos".chars() {
-            conflict.handle(key(ch));
-        }
-        conflict.handle(KeyEvent::from(KeyCode::Enter));
-        assert_eq!(conflict.selected(), 1);
-        conflict.handle(KeyEvent::from(KeyCode::Esc));
-        conflict.handle(key('t'));
-        assert_eq!(conflict.hunks[1].choice, Some(Choice::Incoming));
-        assert_eq!(conflict.hunks[0].choice, None);
-        // Line numbers follow the file on disk, markers included.
-        assert_eq!(
-            conflict.line_number(&(original.len() - 2..original.len())),
-            13
-        );
-    }
-
-    #[test]
-    fn whole_file_rows_show_decisions_inline() {
-        let original = b"a\n<<<<<<< HEAD\none\n||||||| base\nzero\n=======\nuno\n>>>>>>> es\nb\n";
-        let mut conflict = conflict(original, 7);
-        // a, CURRENT, -zero, +one, BASE, zero, INCOMING, -zero, +uno, end, b
-        assert_eq!(conflict.rows.len(), 11);
-        assert!(matches!(
-            conflict.rows[2],
-            Row::Side {
-                side: Side::Current,
-                sign: Sign::Removed,
-                ..
-            }
-        ));
-        conflict.handle(KeyEvent::from(KeyCode::Char('b')));
-        // a, note, one, uno, b
-        assert_eq!(conflict.rows.len(), 5);
-        assert!(matches!(
-            conflict.rows[2],
-            Row::Kept {
-                side: Side::Current,
-                ..
-            }
-        ));
-        assert!(matches!(
-            conflict.rows[3],
-            Row::Kept {
-                side: Side::Incoming,
-                ..
-            }
-        ));
+    fn marker_lines_need_the_exact_width() {
+        assert!(is_marker("<<<<<<< HEAD", 7));
+        assert!(is_marker("=======", 7));
+        assert!(!is_marker("======= x", 7));
+        assert!(!is_marker("<<<<<<<< HEAD", 7));
+        assert!(!is_marker("<<<<<<<HEAD", 7));
     }
 }

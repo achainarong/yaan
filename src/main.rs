@@ -729,18 +729,22 @@ fn control(key: KeyEvent, character: char) -> bool {
 /// A footer of key hints, most important first: as many as fit in `width`
 /// columns, always ending with `? help` so the rest stays one key away.
 fn fit_keys(keys: &[&str], width: u16) -> String {
+    fit_keys_ending(keys, width, "? help")
+}
+
+/// `fit_keys` with another last hint, such as `:help` where `?` searches.
+fn fit_keys_ending(keys: &[&str], width: u16, last: &str) -> String {
     use unicode_width::UnicodeWidthStr;
-    const HELP: &str = "? help";
     let width = usize::from(width);
     let mut line = String::new();
     for key in keys {
         let candidate = format!("{line} {key} ·");
-        if candidate.width() + HELP.len() + 1 > width {
+        if candidate.width() + last.width() + 1 > width {
             break;
         }
         line = candidate;
     }
-    format!("{line} {HELP}")
+    format!("{line} {last}")
 }
 
 fn typed_character(key: KeyEvent) -> Option<char> {

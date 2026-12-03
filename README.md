@@ -69,7 +69,7 @@ still clears the query.
 
 Repositories with a merge, rebase, cherry-pick, or revert stopped midway, or
 with conflicted files, sort first and show in red (`MERGING !3`); the header
-counts them. Opening one goes straight to its first conflicted file.
+counts them. Opening one selects its first conflicted file.
 
 Batch operations include repos hidden by the search or dirty filter. Sync
 fast-forwards clean behind-only branches, pushes ahead-only branches to their
@@ -180,37 +180,29 @@ use an SSH agent or a credential helper.
   Tab switches between staging and unstaging. `/` searches the patch: Enter
   moves to the first matching line, `n`/`N` (with counts) to the next or
   previous one, and Esc clears the search.
-- **Merge conflicts:** Press Enter on a conflicted file to open the conflict
-  editor: the whole file with each conflict inline, split into CURRENT (cyan,
-  tagged `C`), BASE (yellow, `B`), and INCOMING (blue, `I`) sections. Each
-  side is shown as a diff against the base (or incoming against current
-  without diff3 markers): `-` red lines were removed, `+` green lines added. `j`/`k` move between conflicts, `h`/`l` highlight
-  a side and Space keeps it; `o`/`t`/`b` keep current, incoming, or both, `r`
-  both with incoming first, `a` the base (diff3/zdiff3 markers), `x` neither,
-  and `O`/`T` apply current or incoming to every conflict. Decided conflicts
-  show their result in place; `u` undecides one, `z` undoes the last choice,
-  Tab switches to a side-by-side view, `e` saves and opens your editor, and
-  `M` runs `git mergetool`. Every line shows its line number in the file
-  on disk. `F` lets you move freely through the whole file (`j`/`k` line by
-  line, Ctrl+D/U pages, `g`/`G` top and bottom, `n`/`N` conflicts); the
-  pick keys act on the conflict under the cursor, and `F` again goes back
-  to jumping between conflicts. `/` searches the file: Enter jumps to the
-  first match, `n`/`N` move between matches, and Esc clears the search. Enter saves the choices made so far: conflicts
-  left undecided keep their markers, so you can come back to them.
-  Once no conflict is left, the file is staged by default. Fixing a file in
-  your editor (`e`) or `git mergetool` (`M`) works too: when you return,
-  conflicted files (both modified or both added) without markers are staged.
-  Set `autoStageResolvedConflicts: false` under `git:` in imported YAML to
-  leave staging for later.
-  When a file has no conflict left, Enter stages it and opens the next
-  conflicted file, and `]`/`[` save and move to the next or previous one;
-  the title shows the merge (`Merge branch 'feature'`) and how many
-  conflicted files are left. Opening a repository that has conflicts goes
-  straight to the first one. Once the last conflict is staged, confirm (or
-  press Esc to review first) to continue the Git operation. Changed your mind? `d` in the files window offers
-  **Undo the last saved conflict resolution**, which puts the conflict
-  markers and the unmerged index entries back (refused if the file changed
-  since).
+- **Merge conflicts:** Enter on a conflicted file opens a small Vim-like
+  editor built into yaan (in the spirit of git-conflict.nvim). It shows the
+  file as it is on disk, markers included, with line numbers: the current
+  section tinted green, the base yellow, the incoming section blue, and
+  each marker labelled (`(Current change · HEAD · 1/5)`). A status line
+  shows the mode, the file (`[+]` when changed), the merge, and the cursor
+  position. Move with Vim motions (`hjkl`, `w`/`b`, `gg`/`G`, `42G`,
+  Ctrl+D/U, counts), search with `/`, `?`, `n`/`N`, and `*`, and jump
+  between conflicts with `]x`/`[x`. `co`, `ct`, `cb`, `c0`, and `cB` keep
+  ours, theirs, both, neither, or the base for the conflict under the
+  cursor. Edit freely: `i a I A o O` insert, `x`, `D`, `dd`, `cc`, `V` with
+  `d`/`y`, `yy`, `p`/`P`, and `u`/Ctrl+R undo and redo. `:w` (or Ctrl+S)
+  writes; once no conflict is left the file is staged by default and the
+  next conflicted file opens. `:wq`/`ZZ` write and close, `:q!` discards,
+  `]q`/`[q` move between conflicted files, and `:help` lists the keys.
+  `:edit` opens your editor and `:mergetool` runs `git mergetool`; when
+  you return, conflicted files (both modified or both added) without
+  markers are staged. Set `autoStageResolvedConflicts: false` under `git:`
+  in imported YAML to leave staging for later. Once the last conflict is
+  staged, confirm (or press Esc to review first) to continue the Git
+  operation. Changed your mind? `d` in the files window offers **Undo the
+  last saved conflict resolution**, which puts the conflict markers and the
+  unmerged index entries back (refused if the file changed since).
 - **Deleting branches:** In the branches window, `d` deletes the local
   branch (merged only, or forced). `D` deletes the branch on its remote: a
   local branch's upstream, or the selected branch in a remote's tab, with or
