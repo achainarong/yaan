@@ -121,9 +121,13 @@ staged patches. `/` searches
 the diff on the right: type a keyword and press Enter to jump to the first
 match (matches are highlighted), `n`/`N` go to the next or previous match and
 wrap around, and Esc clears the search. `d` discards the selected file, every
-file under a selected directory, or a `v` range: choose **Discard all changes**
-(unstages, restores tracked files from HEAD, deletes new and untracked files)
-or **Discard unstaged changes** (keeps what is staged), then confirm. `D`
+file under a selected directory, or a `v` range, then asks to confirm. The menu
+offers only the choices that differ for the selection: untracked files can
+only be deleted (**Delete untracked file**), changes on one side only have one
+**Discard changes**, and a selection with both staged and unstaged changes
+offers **Discard staged and unstaged changes** (unstages, restores tracked
+files from HEAD, deletes new and untracked files) or **Discard unstaged changes
+only** (keeps what is staged). `D`
 offers LazyGit's reset options: nuke the working tree, discard unstaged
 changes or untracked files, or a mixed or hard reset. `a` stages every file,
 or unstages everything when it is all staged. Ctrl+B shows only staged,

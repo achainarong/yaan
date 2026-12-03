@@ -139,6 +139,37 @@ impl Operation {
     }
 }
 
+/// What the files selected for a discard hold, which decides the choices
+/// the discard menu offers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DiscardKind {
+    /// Only untracked files: discarding deletes them.
+    Untracked { several: bool },
+    /// Changes in one area only (staged or unstaged): one way to discard.
+    Single,
+    /// Staged and unstaged changes: discard both, or the unstaged only.
+    Both,
+}
+
+impl DiscardKind {
+    pub fn of(changes: &[&crate::git::Change]) -> Self {
+        if !changes.is_empty() && changes.iter().all(|change| change.untracked()) {
+            return Self::Untracked {
+                several: changes.len() > 1,
+            };
+        }
+        let staged = changes.iter().any(|change| change.has_staged());
+        let unstaged = changes
+            .iter()
+            .any(|change| !change.conflicted() && (change.untracked() || change.working != '.'));
+        if staged && unstaged {
+            Self::Both
+        } else {
+            Self::Single
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Spec {
     label: &'static str,
@@ -1083,28 +1114,44 @@ const COMMIT_FILE: &[Spec] = &[git_op(
 
 impl Actions {
     /// LazyGit's `d` in the files window: discard the selected files'
-    /// changes, all of them or only the unstaged part.
-    pub fn discard(config: Rc<Config>, target: Option<Item>) -> Self {
+    /// changes. Offers only the choices that differ for what is selected:
+    /// untracked files can only be deleted, and "unstaged only" is offered
+    /// only when the selection has both staged and unstaged changes.
+    pub fn discard(
+        config: Rc<Config>,
+        target: Option<Item>,
+        kind: DiscardKind,
+        subject: Option<String>,
+    ) -> Self {
         let confirm = !config.skip_discard_warning;
-        let mut menu = Self::new(None, target, config);
-        menu.menu.specs = vec![
+        let all = |label| {
             special(
-                "Discard all changes (staged and unstaged)",
+                label,
                 Operation::Discard {
                     unstaged_only: false,
                 },
                 None,
                 confirm,
-            ),
-            special(
-                "Discard unstaged changes",
-                Operation::Discard {
-                    unstaged_only: true,
-                },
-                None,
-                confirm,
-            ),
-        ];
+            )
+        };
+        let mut menu = Self::new(None, target, config);
+        menu.subject = subject;
+        menu.menu.specs = match kind {
+            DiscardKind::Untracked { several: false } => vec![all("Delete untracked file")],
+            DiscardKind::Untracked { several: true } => vec![all("Delete untracked files")],
+            DiscardKind::Single => vec![all("Discard changes")],
+            DiscardKind::Both => vec![
+                all("Discard staged and unstaged changes"),
+                special(
+                    "Discard unstaged changes only",
+                    Operation::Discard {
+                        unstaged_only: true,
+                    },
+                    None,
+                    confirm,
+                ),
+            ],
+        };
         menu.reset_selection();
         menu
     }

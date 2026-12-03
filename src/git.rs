@@ -1689,6 +1689,37 @@ mod tests {
         checked(command(path).args(args).output().unwrap()).unwrap();
     }
 
+    /// The discard menu offers only the choices that differ for the files
+    /// selected: an untracked file can only be deleted, and "unstaged only"
+    /// needs both staged and unstaged changes.
+    #[test]
+    fn discard_kind_follows_the_selected_changes() {
+        use crate::actions::DiscardKind;
+        let status = Status::parse(
+            b"? new.txt\0? other.txt\0\
+              1 .M N... 100644 100644 100644 0000 0000 edited.txt\0\
+              1 M. N... 100644 100644 100644 0000 0000 staged.txt\0\
+              1 MM N... 100644 100644 100644 0000 0000 both.txt\0",
+        )
+        .unwrap();
+        let [new, other, edited, staged, both] = &status.changes[..] else {
+            panic!("five changes");
+        };
+        let kind = |changes: &[&Change]| DiscardKind::of(changes);
+        assert_eq!(kind(&[new]), DiscardKind::Untracked { several: false });
+        assert_eq!(
+            kind(&[new, other]),
+            DiscardKind::Untracked { several: true }
+        );
+        assert_eq!(kind(&[edited]), DiscardKind::Single);
+        assert_eq!(kind(&[staged]), DiscardKind::Single);
+        assert_eq!(kind(&[both]), DiscardKind::Both);
+        assert_eq!(kind(&[staged, edited]), DiscardKind::Both);
+        assert_eq!(kind(&[staged, new]), DiscardKind::Both);
+        assert_eq!(kind(&[edited, new]), DiscardKind::Single);
+        assert_eq!(kind(&[]), DiscardKind::Single);
+    }
+
     fn init(path: &Path) {
         fs::create_dir_all(path).unwrap();
         git(path, &["init", "--initial-branch=main"]);

@@ -18,7 +18,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    actions::{self, Actions, Operation, Request},
+    actions::{self, Actions, DiscardKind, Operation, Request},
     command_log::Log,
     config::Config,
     conflicts::{self, Conflict},
@@ -4067,7 +4067,19 @@ impl Repository {
                 } else {
                     self.files.selected().and_then(|row| Item::file(&row.path))
                 };
-                let mut menu = Actions::discard(Rc::clone(&self.config), target);
+                let changes = self
+                    .status
+                    .as_ref()
+                    .map_or(&[][..], |status| &status.changes);
+                let targets = self.files.targets(changes);
+                let kind = DiscardKind::of(&targets);
+                let subject = discard_subject(
+                    self.files.range().is_some(),
+                    self.files.selected(),
+                    targets.len(),
+                    kind,
+                );
+                let mut menu = Actions::discard(Rc::clone(&self.config), target, kind, subject);
                 if self.last_resolution.is_some() {
                     menu.add_undo_resolution();
                 }
@@ -5360,4 +5372,29 @@ type SlotJob = (Tab, std::sync::mpsc::Receiver<io::Result<Vec<Item>>>);
 
 fn tab_of(panel: &Panel) -> Tab {
     (panel.view, panel.scope().map(str::to_owned))
+}
+
+/// What a discard's confirmation names: the file itself, or for a directory
+/// or a `v` range how many files it holds, so "test?" reads as
+/// "2 untracked files in test/?".
+fn discard_subject(
+    range: bool,
+    row: Option<&crate::files::Row>,
+    count: usize,
+    kind: DiscardKind,
+) -> Option<String> {
+    let noun = match kind {
+        DiscardKind::Untracked { .. } => "untracked file",
+        _ => "changed file",
+    };
+    let files = format!("{count} {noun}{}", if count == 1 { "" } else { "s" });
+    if range {
+        return Some(format!("{files} in the selection"));
+    }
+    let row = row.filter(|row| row.change.is_none())?;
+    Some(if row.path.as_os_str().is_empty() {
+        format!("{files} in the repository")
+    } else {
+        format!("{files} in {}/", row.path.display())
+    })
 }
