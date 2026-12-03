@@ -38,11 +38,19 @@ struct Row {
     text: String,
 }
 
+/// A row's text as shown, with its syntax colors.
+struct Shown {
+    text: String,
+    tokens: Vec<(std::ops::Range<usize>, crate::syntax::Token)>,
+}
+
 struct Version {
     /// `None` blames the working tree, including uncommitted lines.
     revision: Option<String>,
     path: String,
     rows: Vec<Row>,
+    /// One per row.
+    shown: Vec<Shown>,
     commits: HashMap<String, Commit>,
     nav: Navigation,
 }
@@ -328,11 +336,17 @@ impl Blame {
                 } else {
                     color_for(&row.commit)
                 };
-                let line = Line::from(vec![
+                let shown = &version.shown[index];
+                let mut spans = vec![
                     Span::styled(gutter, Style::new().fg(color)),
                     Span::styled(" │ ", Color::DarkGray),
-                    Span::raw(git::label(&row.text.replace('\t', "    "))),
-                ]);
+                ];
+                spans.extend(crate::syntax::spans(
+                    &shown.text,
+                    &shown.tokens,
+                    Style::new(),
+                ));
+                let line = Line::from(spans);
                 ListItem::new(match &query {
                     Some(query) => git::highlight(line, query),
                     None => line,
@@ -423,10 +437,25 @@ impl Version {
         }
         let mut nav = Navigation::default();
         nav.select(line.unwrap_or(1).saturating_sub(1), rows.len());
+        let mut highlighter =
+            crate::syntax::detect(path, rows.first().map(|row| row.text.as_str()))
+                .map(crate::syntax::Highlighter::new);
+        let shown = rows
+            .iter()
+            .map(|row| {
+                let text = git::label(&row.text.replace('\t', "    "));
+                let tokens = highlighter
+                    .as_mut()
+                    .map(|highlighter| highlighter.tokens(&text))
+                    .unwrap_or_default();
+                Shown { text, tokens }
+            })
+            .collect();
         Ok(Self {
             revision: revision.map(str::to_owned),
             path: path.to_owned(),
             rows,
+            shown,
             commits,
             nav,
         })

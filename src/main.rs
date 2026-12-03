@@ -19,6 +19,7 @@ mod profiling;
 mod rebase;
 mod repository;
 mod state;
+mod syntax;
 mod theme;
 mod undo;
 

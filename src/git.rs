@@ -1674,6 +1674,87 @@ impl RenderedDiff {
     }
 }
 
+/// The background of an added line in a highlighted diff.
+const ADDED_BG: ratatui::style::Color = ratatui::style::Color::Rgb(0x1d, 0x36, 0x27);
+/// The background of a removed line in a highlighted diff.
+pub(crate) const REMOVED_BG: ratatui::style::Color = ratatui::style::Color::Rgb(0x3d, 0x1e, 0x24);
+
+/// The file a `diff --git a/… b/…` or `diff --cc …` header is about.
+fn diff_header_path(line: &str) -> Option<&str> {
+    if let Some(rest) = line
+        .strip_prefix("diff --cc ")
+        .or(line.strip_prefix("diff --combined "))
+    {
+        return Some(rest.trim_matches('"'));
+    }
+    let rest = line.strip_prefix("diff --git ")?;
+    let (_, new) = rest
+        .rsplit_once(" b/")
+        .or_else(|| rest.rsplit_once(" \"b/"))?;
+    Some(new.trim_end_matches('"'))
+}
+
+/// Syntax colors for the hunks of one file: the old side (context and
+/// removed lines) and the new side (context and added lines) each carry
+/// their own state, so a comment opened on one side stays on that side.
+struct DiffSyntax {
+    language: &'static crate::syntax::Language,
+    old: crate::syntax::Highlighter,
+    new: crate::syntax::Highlighter,
+    /// Change columns before the text: 1, or one per parent in a merge.
+    prefix: usize,
+}
+
+impl DiffSyntax {
+    fn hunk(&mut self, header: &str) {
+        self.old = crate::syntax::Highlighter::new(self.language);
+        self.new = crate::syntax::Highlighter::new(self.language);
+        self.prefix = header
+            .bytes()
+            .take_while(|b| *b == b'@')
+            .count()
+            .saturating_sub(1)
+            .max(1);
+    }
+
+    /// A hunk line as spans, or `None` for a line that is not one.
+    fn line(&mut self, text: &str, width: u16) -> Option<ratatui::text::Line<'static>> {
+        use ratatui::{
+            style::{Color, Style},
+            text::{Line, Span},
+        };
+        let marks = text.get(..self.prefix)?;
+        if !marks.bytes().all(|b| matches!(b, b' ' | b'+' | b'-')) {
+            return None;
+        }
+        let body = &text[self.prefix..];
+        let (base, mark_color) = if marks.contains('-') {
+            (Style::new().bg(REMOVED_BG), Color::Red)
+        } else if marks.contains('+') {
+            (Style::new().bg(ADDED_BG), Color::Green)
+        } else {
+            (Style::new(), Color::DarkGray)
+        };
+        let mut spans = vec![Span::styled(marks.to_owned(), base.fg(mark_color))];
+        if marks.contains('-') {
+            spans.extend(self.old.spans(body, base));
+        } else {
+            if !marks.contains('+') {
+                // Context belongs to both sides.
+                self.old.tokens(body);
+            }
+            spans.extend(self.new.spans(body, base));
+        }
+        let mut line = Line::from(spans);
+        let used = line.width();
+        if base.bg.is_some() && used < usize::from(width) {
+            line.spans
+                .push(Span::styled(" ".repeat(usize::from(width) - used), base));
+        }
+        Some(line)
+    }
+}
+
 pub fn diff_lines<'a>(
     lines: impl IntoIterator<Item = &'a str>,
     width: u16,
@@ -1684,6 +1765,10 @@ pub fn diff_lines<'a>(
     };
     let mut output = Vec::new();
     let mut files = 0;
+    // The current file's language, once a hunk starts.
+    let mut syntax: Option<DiffSyntax> = None;
+    let mut in_hunk = false;
+    let mut language = None;
     for line in lines {
         let text = label(line);
         if line.starts_with("diff --git ") || line.starts_with("diff --cc ") {
@@ -1696,6 +1781,9 @@ pub fn diff_lines<'a>(
                 output.push(Line::default());
             }
             files += 1;
+            in_hunk = false;
+            syntax = None;
+            language = diff_header_path(line).and_then(|path| crate::syntax::detect(path, None));
             output.push(Line::styled(
                 text,
                 Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
@@ -1717,17 +1805,40 @@ pub fn diff_lines<'a>(
                 continue;
             }
         }
-        let style =
-            if line.starts_with("+++") || line.starts_with("---") || line.starts_with("index ") {
-                Style::new().fg(Color::DarkGray)
-            } else {
-                match line.as_bytes().first() {
-                    Some(b'+') => Style::new().fg(Color::Green),
-                    Some(b'-') => Style::new().fg(Color::Red),
-                    Some(b'@') => Style::new().fg(Color::Cyan),
-                    _ => Style::new(),
-                }
-            };
+        if line.starts_with("@@") {
+            in_hunk = files > 0;
+            if let Some(language) = language.filter(|_| in_hunk) {
+                let syntax = syntax.get_or_insert_with(|| DiffSyntax {
+                    language,
+                    old: crate::syntax::Highlighter::new(language),
+                    new: crate::syntax::Highlighter::new(language),
+                    prefix: 1,
+                });
+                syntax.hunk(line);
+            }
+            output.push(Line::styled(text, Style::new().fg(Color::Cyan)));
+            continue;
+        }
+        if in_hunk
+            && let Some(syntax) = &mut syntax
+            && let Some(colored) = syntax.line(&text, width)
+        {
+            output.push(colored);
+            continue;
+        }
+        let header = !in_hunk
+            && (line.starts_with("+++") || line.starts_with("---") || line.starts_with("index "));
+        let style = if header {
+            Style::new().fg(Color::DarkGray)
+        } else {
+            match line.as_bytes().first() {
+                Some(b'+') => Style::new().fg(Color::Green),
+                Some(b'-') => Style::new().fg(Color::Red),
+                Some(b'@') => Style::new().fg(Color::Cyan),
+                Some(b'\\') if in_hunk => Style::new().fg(Color::DarkGray),
+                _ => Style::new(),
+            }
+        };
         output.push(Line::styled(text, style));
     }
     if wrap_diffs() && width > 1 {

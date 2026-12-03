@@ -1168,6 +1168,7 @@ impl Conflict {
             .filter(|_| self.highlight)
             .map(|(query, _)| query.to_lowercase())
             .filter(|query| !query.is_empty());
+        let syntax = self.syntax(self.top, self.height);
         let lines: Vec<Line> = (self.top..self.lines.len())
             .take(self.height)
             .map(|row| {
@@ -1188,7 +1189,11 @@ impl Conflict {
                     format!("{:>number_width$}  ", row + 1),
                     number_style,
                 )];
-                let text = visible(&self.lines[row], self.left, self.text_width);
+                let kinds = syntax
+                    .get(row - self.top)
+                    .map(|tokens| crate::syntax::char_tokens(&self.lines[row], tokens))
+                    .unwrap_or_default();
+                let text = visible(&self.lines[row], &kinds, self.left, self.text_width);
                 let cursor = (row == self.row).then(|| cursor_x.saturating_sub(self.left));
                 spans.extend(cursor_spans(
                     &text,
@@ -1222,6 +1227,46 @@ impl Conflict {
         frame.render_widget(Paragraph::new(lines), body);
         self.draw_status(frame, status);
         self.draw_command(frame, command);
+    }
+
+    /// Syntax colors for `count` rows from `from`, scanning from the top so
+    /// comments and strings opened earlier carry over. Each side of a
+    /// conflict starts from the state before it, so an unclosed string on
+    /// one side does not color the other. Empty without a known language.
+    fn syntax(
+        &self,
+        from: usize,
+        count: usize,
+    ) -> Vec<Vec<(std::ops::Range<usize>, crate::syntax::Token)>> {
+        let Some(language) = crate::syntax::detect(
+            &self.path.to_string_lossy(),
+            self.lines.first().map(String::as_str),
+        ) else {
+            return Vec::new();
+        };
+        let mut highlighter = crate::syntax::Highlighter::new(language);
+        let mut before = highlighter.state().clone();
+        let mut result = Vec::with_capacity(count);
+        for (row, line) in self.lines.iter().enumerate().take(from + count) {
+            let tokens = match self.roles.get(row).copied().unwrap_or(Role::Text) {
+                Role::StartMarker => {
+                    before = highlighter.state().clone();
+                    Vec::new()
+                }
+                Role::BaseMarker | Role::Divider => {
+                    highlighter.set_state(before.clone());
+                    Vec::new()
+                }
+                Role::EndMarker => Vec::new(),
+                Role::Text | Role::Current | Role::Base | Role::Incoming => {
+                    highlighter.tokens(line)
+                }
+            };
+            if row >= from {
+                result.push(tokens);
+            }
+        }
+        result
     }
 
     /// Neovim-style virtual text after a marker line.
@@ -1366,17 +1411,24 @@ fn display_width(line: &str, col: usize) -> usize {
     line.chars().take(col).map(char_width).sum()
 }
 
-/// The part of `line` on screen, tabs expanded, as (column, text) cells.
-fn visible(line: &str, left: usize, width: usize) -> Vec<String> {
+/// The part of `line` on screen, tabs expanded, as cells with each
+/// character's syntax color (`kinds`, one per character, may be empty).
+fn visible(
+    line: &str,
+    kinds: &[Option<crate::syntax::Token>],
+    left: usize,
+    width: usize,
+) -> Vec<(String, Option<crate::syntax::Token>)> {
     let mut cells = Vec::new();
     let mut x = 0;
-    for ch in line.chars() {
+    for (index, ch) in line.chars().enumerate() {
         let w = char_width(ch);
+        let kind = kinds.get(index).copied().flatten();
         if x + w > left && x < left + width {
             if ch == '\t' {
-                cells.extend(std::iter::repeat_n(" ".to_owned(), w));
+                cells.extend(std::iter::repeat_n((" ".to_owned(), kind), w));
             } else {
-                cells.push(ch.to_string());
+                cells.push((ch.to_string(), kind));
             }
         }
         x += w;
@@ -1387,31 +1439,41 @@ fn visible(line: &str, left: usize, width: usize) -> Vec<String> {
     cells
 }
 
-/// The line's cells with the cursor cell reversed (or a bar in insert mode
-/// past the end).
+/// The line's cells as spans, each run of one color together, with the
+/// cursor cell reversed (or a bar in insert mode past the end).
 fn cursor_spans(
-    cells: &[String],
+    cells: &[(String, Option<crate::syntax::Token>)],
     cursor: Option<usize>,
     style: Style,
     insert: bool,
 ) -> Vec<Span<'static>> {
-    let Some(cursor) = cursor else {
-        return vec![Span::styled(cells.concat(), style)];
-    };
     let cursor_style = if insert {
-        style.add_modifier(Modifier::UNDERLINED | Modifier::REVERSED)
+        Modifier::UNDERLINED | Modifier::REVERSED
     } else {
-        style.add_modifier(Modifier::REVERSED)
+        Modifier::REVERSED
     };
-    let mut spans = Vec::new();
-    let before: String = cells.iter().take(cursor).map(String::as_str).collect();
-    spans.push(Span::styled(before, style));
-    match cells.get(cursor) {
-        Some(cell) => spans.push(Span::styled(cell.clone(), cursor_style)),
-        None => spans.push(Span::styled(" ", cursor_style)),
+    let cell_style = |index: usize, kind: Option<crate::syntax::Token>| {
+        let style = kind.map_or(style, |kind| style.patch(kind.style()));
+        if cursor == Some(index) {
+            style.add_modifier(cursor_style)
+        } else {
+            style
+        }
+    };
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (index, (cell, kind)) in cells.iter().enumerate() {
+        let style = cell_style(index, *kind);
+        match spans.last_mut() {
+            Some(last) if last.style == style => last.content.to_mut().push_str(cell),
+            _ => spans.push(Span::styled(cell.clone(), style)),
+        }
     }
-    let after: String = cells.iter().skip(cursor + 1).map(String::as_str).collect();
-    spans.push(Span::styled(after, style));
+    if cursor.is_some_and(|cursor| cursor >= cells.len()) {
+        spans.push(Span::styled(" ", style.add_modifier(cursor_style)));
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled(String::new(), style));
+    }
     spans
 }
 
