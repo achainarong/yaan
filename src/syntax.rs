@@ -39,24 +39,206 @@ pub enum Token {
 
 impl Token {
     pub fn style(self) -> Style {
-        let fg = |r, g, b| Style::new().fg(Color::Rgb(r, g, b));
+        let palette = palette();
+        let fg = |value: Option<u32>| match value {
+            Some(value) => Style::new().fg(rgb(value)),
+            None => Style::new(),
+        };
+        let colors = palette.colors;
         match self {
-            Token::Keyword => fg(0xbb, 0x9a, 0xf7),
-            Token::Type => fg(0x2a, 0xc3, 0xde),
-            Token::Function => fg(0x7a, 0xa2, 0xf7),
-            Token::String => fg(0x9e, 0xce, 0x6a),
-            Token::Comment => fg(0x7a, 0x82, 0xab).add_modifier(Modifier::ITALIC),
-            Token::Number | Token::Constant => fg(0xff, 0x9e, 0x64),
-            Token::Macro => fg(0xe0, 0xaf, 0x68),
-            Token::Property => fg(0x73, 0xda, 0xca),
-            Token::Variable | Token::Tag => fg(0xf7, 0x76, 0x8e),
-            Token::Heading => fg(0x7a, 0xa2, 0xf7).add_modifier(Modifier::BOLD),
+            Token::Keyword => fg(colors.map(|c| c.keyword)),
+            Token::Type => fg(colors.map(|c| c.kind)),
+            Token::Function => fg(colors.map(|c| c.function)),
+            Token::String => fg(colors.map(|c| c.string)),
+            Token::Comment => fg(colors.map(|c| c.comment)).add_modifier(Modifier::ITALIC),
+            Token::Number | Token::Constant | Token::Punctuation => fg(colors.map(|c| c.number)),
+            Token::Macro => fg(colors.map(|c| c.macro_)),
+            Token::Property => fg(colors.map(|c| c.property)),
+            Token::Variable | Token::Tag => fg(colors.map(|c| c.variable)),
+            Token::Heading => fg(colors.map(|c| c.function)).add_modifier(Modifier::BOLD),
             Token::Bold => Style::new().add_modifier(Modifier::BOLD),
             Token::Italic => Style::new().add_modifier(Modifier::ITALIC),
-            Token::Link => fg(0x7d, 0xcf, 0xff).add_modifier(Modifier::UNDERLINED),
-            Token::Punctuation => fg(0xff, 0x9e, 0x64),
+            Token::Link => fg(colors.map(|c| c.link)).add_modifier(Modifier::UNDERLINED),
         }
     }
+}
+
+fn rgb(value: u32) -> Color {
+    Color::Rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
+}
+
+/// The colors of one syntax theme, as `0xRRGGBB`.
+#[derive(Clone, Copy, Debug)]
+pub struct Colors {
+    keyword: u32,
+    kind: u32,
+    function: u32,
+    string: u32,
+    comment: u32,
+    number: u32,
+    macro_: u32,
+    property: u32,
+    variable: u32,
+    link: u32,
+    /// Backgrounds of added and removed lines in diffs.
+    added: u32,
+    removed: u32,
+}
+
+/// A syntax theme; `colors` is `None` for no highlighting.
+#[derive(Debug)]
+pub struct Palette {
+    pub name: &'static str,
+    colors: Option<Colors>,
+}
+
+impl Palette {
+    /// The backgrounds of added and removed diff lines.
+    pub fn diff_backgrounds(&self) -> Option<(Color, Color)> {
+        self.colors.map(|c| (rgb(c.added), rgb(c.removed)))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn colors(
+    keyword: u32,
+    kind: u32,
+    function: u32,
+    string: u32,
+    comment: u32,
+    number: u32,
+    macro_: u32,
+    property: u32,
+    variable: u32,
+    link: u32,
+    added: u32,
+    removed: u32,
+) -> Option<Colors> {
+    Some(Colors {
+        keyword,
+        kind,
+        function,
+        string,
+        comment,
+        number,
+        macro_,
+        property,
+        variable,
+        link,
+        added,
+        removed,
+    })
+}
+
+pub const PALETTES: &[Palette] = &[
+    Palette {
+        name: "Tokyo Night",
+        colors: colors(
+            0xbb9af7, 0x2ac3de, 0x7aa2f7, 0x9ece6a, 0x7a82ab, 0xff9e64, 0xe0af68, 0x73daca,
+            0xf7768e, 0x7dcfff, 0x1d3627, 0x3d1e24,
+        ),
+    },
+    Palette {
+        name: "Catppuccin Mocha",
+        colors: colors(
+            0xcba6f7, 0xf9e2af, 0x89b4fa, 0xa6e3a1, 0x7f849c, 0xfab387, 0xf5c2e7, 0x94e2d5,
+            0xf38ba8, 0x74c7ec, 0x24382c, 0x40242e,
+        ),
+    },
+    Palette {
+        name: "Gruvbox Dark",
+        colors: colors(
+            0xfb4934, 0xfabd2f, 0x8ec07c, 0xb8bb26, 0x928374, 0xd3869b, 0xfe8019, 0x83a598,
+            0xfe8019, 0x83a598, 0x32361a, 0x3c1f1e,
+        ),
+    },
+    Palette {
+        name: "Nord",
+        colors: colors(
+            0x81a1c1, 0x8fbcbb, 0x88c0d0, 0xa3be8c, 0x6e7a91, 0xb48ead, 0xd08770, 0xebcb8b,
+            0xbf616a, 0x81a1c1, 0x2f3d34, 0x432e34,
+        ),
+    },
+    Palette {
+        name: "Dracula",
+        colors: colors(
+            0xff79c6, 0x8be9fd, 0x50fa7b, 0xf1fa8c, 0x6272a4, 0xbd93f9, 0xffb86c, 0x66d9ef,
+            0xffb86c, 0x8be9fd, 0x23382a, 0x41232d,
+        ),
+    },
+    Palette {
+        name: "One Dark",
+        colors: colors(
+            0xc678dd, 0xe5c07b, 0x61afef, 0x98c379, 0x7f848e, 0xd19a66, 0x56b6c2, 0xe06c75,
+            0xe06c75, 0x56b6c2, 0x263828, 0x3f2428,
+        ),
+    },
+    Palette {
+        name: "Kanagawa",
+        colors: colors(
+            0x957fb8, 0x7aa89f, 0x7e9cd8, 0x98bb6c, 0x727169, 0xd27e99, 0xe6c384, 0x7fb4ca,
+            0xe46876, 0x7fb4ca, 0x2b3328, 0x43242b,
+        ),
+    },
+    Palette {
+        name: "Rosé Pine",
+        colors: colors(
+            0x31748f, 0x9ccfd8, 0xebbcba, 0xf6c177, 0x6e6a86, 0xc4a7e7, 0xeb6f92, 0x9ccfd8,
+            0xeb6f92, 0xc4a7e7, 0x23332f, 0x3d2433,
+        ),
+    },
+    Palette {
+        name: "Monokai",
+        colors: colors(
+            0xf92672, 0x66d9ef, 0xa6e22e, 0xe6db74, 0x88846f, 0xae81ff, 0xfd971f, 0x66d9ef,
+            0xfd971f, 0x66d9ef, 0x2a3520, 0x45212a,
+        ),
+    },
+    Palette {
+        name: "GitHub Dark",
+        colors: colors(
+            0xff7b72, 0xffa657, 0xd2a8ff, 0xa5d6ff, 0x8b949e, 0x79c0ff, 0xffa657, 0x7ee787,
+            0xffa657, 0xa5d6ff, 0x1b3a26, 0x452128,
+        ),
+    },
+    Palette {
+        name: "Solarized Dark",
+        colors: colors(
+            0x859900, 0xb58900, 0x268bd2, 0x2aa198, 0x657b83, 0xd33682, 0xcb4b16, 0x6c71c4,
+            0xcb4b16, 0x2aa198, 0x0b3a2a, 0x3a1f2b,
+        ),
+    },
+    Palette {
+        name: "Off",
+        colors: None,
+    },
+];
+
+/// The syntax theme in use, by index into [`PALETTES`].
+static PALETTE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn palette_index() -> usize {
+    PALETTE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn palette() -> &'static Palette {
+    PALETTES.get(palette_index()).unwrap_or(&PALETTES[0])
+}
+
+pub fn use_palette(index: usize) {
+    PALETTE.store(
+        index.min(PALETTES.len() - 1),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn palette_named(name: &str) -> Option<usize> {
+    PALETTES.iter().position(|palette| palette.name == name)
+}
+
+/// Whether syntax highlighting is on (a theme other than Off).
+pub fn enabled() -> bool {
+    palette().colors.is_some()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1539,6 +1721,9 @@ static MARKDOWN: Language = Language {
 
 /// The language of a file, from its name, or from a `#!` first line.
 pub fn detect(path: &str, first_line: Option<&str>) -> Option<&'static Language> {
+    if !enabled() {
+        return None;
+    }
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let by_name = match name {
         "Makefile" | "makefile" | "GNUmakefile" => Some(&MAKE),
@@ -2505,7 +2690,7 @@ mod tests {
         assert_eq!(style_of(4, "fn").and_then(|s| s.fg), keyword);
         assert_eq!(
             style_of(5, "let").and_then(|s| s.bg),
-            Some(crate::git::REMOVED_BG)
+            palette().diff_backgrounds().map(|(_, removed)| removed)
         );
         assert_eq!(
             style_of(6, "\"s\"").and_then(|s| s.fg),

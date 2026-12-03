@@ -24,6 +24,10 @@ pub struct State {
     pub shell_history: Vec<String>,
     pub ignore_whitespace: Option<bool>,
     pub diff_context: Option<u32>,
+    /// The app theme picked in the settings, by name.
+    pub app_theme: Option<String>,
+    /// The syntax theme picked in the settings, by name.
+    pub syntax_theme: Option<String>,
     pub repos: BTreeMap<PathBuf, RepoState>,
 }
 
@@ -86,6 +90,8 @@ impl State {
             diff_context: value["diffContextSize"]
                 .as_u64()
                 .and_then(|size| u32::try_from(size).ok()),
+            app_theme: value["appTheme"].as_str().map(str::to_owned),
+            syntax_theme: value["syntaxTheme"].as_str().map(str::to_owned),
             repos: BTreeMap::new(),
         };
         if let Some(repos) = value["repos"].as_mapping() {
@@ -138,6 +144,12 @@ impl State {
         }
         if let Some(context) = self.diff_context {
             root.insert("diffContextSize".into(), u64::from(context).into());
+        }
+        if let Some(theme) = &self.app_theme {
+            root.insert("appTheme".into(), theme.clone().into());
+        }
+        if let Some(theme) = &self.syntax_theme {
+            root.insert("syntaxTheme".into(), theme.clone().into());
         }
         let mut repos = Mapping::new();
         for (path, repo) in &self.repos {
@@ -217,6 +229,8 @@ mod tests {
             shell_history: vec!["git status".into()],
             ignore_whitespace: Some(true),
             diff_context: Some(5),
+            app_theme: Some("Nord".into()),
+            syntax_theme: Some("Off".into()),
             ..State::default()
         };
         state.visit(Path::new("/one"));

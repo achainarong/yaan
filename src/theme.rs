@@ -61,10 +61,17 @@ impl Default for Theme {
 /// 208), a warning color apart from the yellow of mixed directories.
 pub const CONFLICT: Color = Color::Indexed(208);
 
+/// The theme from the configuration.
 static THEME: RwLock<Option<Theme>> = RwLock::new(None);
+/// A preset picked in the settings, over the configured theme.
+static CHOSEN: RwLock<Option<(usize, Theme)>> = RwLock::new(None);
 
-/// The active theme.
+/// The active theme: a preset picked in the settings, or else the
+/// configured one.
 pub fn get() -> Theme {
+    if let Some((_, theme)) = CHOSEN.read().ok().and_then(|chosen| *chosen) {
+        return theme;
+    }
     THEME
         .read()
         .ok()
@@ -72,11 +79,176 @@ pub fn get() -> Theme {
         .unwrap_or_default()
 }
 
-/// Make `theme` the active theme, as a configuration is applied.
+/// Make `theme` the configured theme, as a configuration is applied.
 pub fn set(theme: Theme) {
     if let Ok(mut current) = THEME.write() {
         *current = Some(theme);
     }
+}
+
+/// A named look for borders, selections and highlights.
+pub struct Preset {
+    pub name: &'static str,
+    /// `None` keeps the configured theme.
+    build: fn() -> Option<Theme>,
+}
+
+/// A preset from a few colors: accent (focused borders), muted (other
+/// borders and hints), search, selection background, unfocused selection
+/// background, and the warning red.
+fn preset(
+    accent: u32,
+    muted: u32,
+    search: u32,
+    selection: u32,
+    inactive_selection: u32,
+    red: u32,
+) -> Theme {
+    let rgb = |value: u32| Color::Rgb((value >> 16) as u8, (value >> 8) as u8, value as u8);
+    Theme {
+        active_border: Style::new().fg(rgb(accent)).add_modifier(Modifier::BOLD),
+        inactive_border: Style::new().fg(rgb(muted)),
+        searching_border: Style::new().fg(rgb(search)).add_modifier(Modifier::BOLD),
+        options_text: Style::new().fg(rgb(muted)),
+        selected_line: Style::new().bg(rgb(selection)).add_modifier(Modifier::BOLD),
+        inactive_selected_line: Style::new().bg(rgb(inactive_selection)),
+        cherry_picked: Style::new().fg(rgb(selection)).bg(rgb(accent)),
+        marked_base: Style::new().fg(rgb(selection)).bg(rgb(search)),
+        unstaged: rgb(red),
+        default_fg: Color::Reset,
+        border: Some(BorderType::Rounded),
+    }
+}
+
+pub const PRESETS: &[Preset] = &[
+    Preset {
+        name: "Default",
+        build: || None,
+    },
+    Preset {
+        name: "Tokyo Night",
+        build: || {
+            Some(preset(
+                0x7aa2f7, 0x565f89, 0xe0af68, 0x2e3c64, 0x222436, 0xf7768e,
+            ))
+        },
+    },
+    Preset {
+        name: "Catppuccin Mocha",
+        build: || {
+            Some(preset(
+                0xcba6f7, 0x6c7086, 0xf9e2af, 0x45475a, 0x313244, 0xf38ba8,
+            ))
+        },
+    },
+    Preset {
+        name: "Gruvbox Dark",
+        build: || {
+            Some(preset(
+                0xfabd2f, 0x7c6f64, 0xfe8019, 0x504945, 0x3c3836, 0xfb4934,
+            ))
+        },
+    },
+    Preset {
+        name: "Nord",
+        build: || {
+            Some(preset(
+                0x88c0d0, 0x4c566a, 0xebcb8b, 0x434c5e, 0x3b4252, 0xbf616a,
+            ))
+        },
+    },
+    Preset {
+        name: "Dracula",
+        build: || {
+            Some(preset(
+                0xbd93f9, 0x6272a4, 0xf1fa8c, 0x44475a, 0x343746, 0xff5555,
+            ))
+        },
+    },
+    Preset {
+        name: "One Dark",
+        build: || {
+            Some(preset(
+                0x61afef, 0x5c6370, 0xe5c07b, 0x3e4451, 0x2c313a, 0xe06c75,
+            ))
+        },
+    },
+    Preset {
+        name: "Kanagawa",
+        build: || {
+            Some(preset(
+                0x7e9cd8, 0x727169, 0xe6c384, 0x2d4f67, 0x2a2a37, 0xe46876,
+            ))
+        },
+    },
+    Preset {
+        name: "Rosé Pine",
+        build: || {
+            Some(preset(
+                0xc4a7e7, 0x6e6a86, 0xf6c177, 0x403d52, 0x26233a, 0xeb6f92,
+            ))
+        },
+    },
+    Preset {
+        name: "Everforest",
+        build: || {
+            Some(preset(
+                0xa7c080, 0x859289, 0xdbbc7f, 0x475258, 0x374145, 0xe67e80,
+            ))
+        },
+    },
+    Preset {
+        name: "Solarized Dark",
+        build: || {
+            Some(preset(
+                0x268bd2, 0x586e75, 0xb58900, 0x073642, 0x02303a, 0xdc322f,
+            ))
+        },
+    },
+    Preset {
+        name: "Monochrome",
+        build: || {
+            Some(Theme {
+                active_border: Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                inactive_border: Style::new().fg(Color::DarkGray),
+                searching_border: Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+                options_text: Style::new().fg(Color::DarkGray),
+                selected_line: Style::new().add_modifier(Modifier::REVERSED),
+                inactive_selected_line: Style::new().add_modifier(Modifier::BOLD),
+                cherry_picked: Style::new().add_modifier(Modifier::REVERSED),
+                marked_base: Style::new().add_modifier(Modifier::UNDERLINED),
+                unstaged: Color::Red,
+                default_fg: Color::Reset,
+                border: Some(BorderType::Plain),
+            })
+        },
+    },
+];
+
+/// The preset in use, by index into [`PRESETS`]; 0 is the configured
+/// theme.
+pub fn preset_index() -> usize {
+    CHOSEN
+        .read()
+        .ok()
+        .and_then(|chosen| *chosen)
+        .map_or(0, |(index, _)| index)
+}
+
+/// Use preset `index` (0, or an unknown index, for the configured theme).
+pub fn use_preset(index: usize) {
+    let chosen = PRESETS
+        .get(index)
+        .and_then(|preset| (preset.build)())
+        .map(|theme| (index, theme));
+    if let Ok(mut current) = CHOSEN.write() {
+        *current = chosen;
+    }
+}
+
+/// The index of the preset named `name`.
+pub fn preset_named(name: &str) -> Option<usize> {
+    PRESETS.iter().position(|preset| preset.name == name)
 }
 
 impl Theme {

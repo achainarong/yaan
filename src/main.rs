@@ -18,6 +18,7 @@ mod patch;
 mod profiling;
 mod rebase;
 mod repository;
+mod settings;
 mod state;
 mod syntax;
 mod theme;
@@ -445,6 +446,9 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             MOUSE.store(true, Ordering::Relaxed);
             execute!(io::stdout(), EnableMouseCapture)?;
         }
+        settings::apply_saved();
+        // The settings modal (Alt+S), over whatever screen is open.
+        let mut settings: Option<settings::Settings> = None;
         let mut fetch = None;
         let mut fetch_interval = 0;
         let mut refresh_interval = Duration::ZERO;
@@ -492,6 +496,9 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                     repository.draw(frame);
                 } else if let Some(dashboard) = &mut dashboard {
                     dashboard.draw(frame);
+                }
+                if let Some(settings) = &mut settings {
+                    settings.draw(frame);
                 }
             })?;
 
@@ -565,6 +572,24 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                     }
                     continue;
                 }
+            }
+            if let Some(open) = &mut settings {
+                let outcome = match event {
+                    Event::Key(key) if key.kind != KeyEventKind::Release => open.handle(key),
+                    Event::Mouse(mouse) => open.mouse(mouse),
+                    _ => settings::Outcome::Stay,
+                };
+                if outcome == settings::Outcome::Close {
+                    settings = None;
+                }
+                continue;
+            }
+            if let Event::Key(key) = event
+                && key.kind != KeyEventKind::Release
+                && settings::is_open_key(key)
+            {
+                settings = Some(settings::Settings::open());
+                continue;
             }
             let key = match event {
                 Event::Key(key) => key,

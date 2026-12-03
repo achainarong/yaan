@@ -1649,7 +1649,8 @@ fn wrap_line(
 /// so scrolling a large diff does not color and wrap it on every frame.
 #[derive(Default)]
 pub struct RenderedDiff {
-    key: Option<(u64, u16, bool)>,
+    /// Text version, width, wrapping, and syntax theme.
+    key: Option<(u64, u16, bool, usize)>,
     rows: Vec<ratatui::text::Line<'static>>,
 }
 
@@ -1665,7 +1666,7 @@ impl RenderedDiff {
     where
         I: IntoIterator<Item = &'a str>,
     {
-        let key = (version, width, wrap_diffs());
+        let key = (version, width, wrap_diffs(), crate::syntax::palette_index());
         if self.key != Some(key) {
             self.rows = diff_lines(text(), width);
             self.key = Some(key);
@@ -1673,11 +1674,6 @@ impl RenderedDiff {
         &self.rows
     }
 }
-
-/// The background of an added line in a highlighted diff.
-const ADDED_BG: ratatui::style::Color = ratatui::style::Color::Rgb(0x1d, 0x36, 0x27);
-/// The background of a removed line in a highlighted diff.
-pub(crate) const REMOVED_BG: ratatui::style::Color = ratatui::style::Color::Rgb(0x3d, 0x1e, 0x24);
 
 /// The file a `diff --git a/… b/…` or `diff --cc …` header is about.
 fn diff_header_path(line: &str) -> Option<&str> {
@@ -1728,10 +1724,11 @@ impl DiffSyntax {
             return None;
         }
         let body = &text[self.prefix..];
+        let (added, removed) = crate::syntax::palette().diff_backgrounds()?;
         let (base, mark_color) = if marks.contains('-') {
-            (Style::new().bg(REMOVED_BG), Color::Red)
+            (Style::new().bg(removed), Color::Red)
         } else if marks.contains('+') {
-            (Style::new().bg(ADDED_BG), Color::Green)
+            (Style::new().bg(added), Color::Green)
         } else {
             (Style::new(), Color::DarkGray)
         };

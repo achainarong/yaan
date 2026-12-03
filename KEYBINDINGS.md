@@ -30,6 +30,7 @@ Any window, unless a popup or a text field has the keys.
 | `W` | Wrap long diff lines (off at start) |
 | `{ / }` | Less / more diff context |
 | `Ctrl+R` | Refresh |
+| `Alt+S` | Settings: app and syntax themes, shown as you move over them |
 | `Esc` | Back, clear, or close |
 | `q` | Quit or leave the repository |
 | `Ctrl+C` | Cancel a running command, or quit |
@@ -267,4 +268,5 @@ The overview of several repositories.
 | `Ctrl+T` | Open in tea or tmux |
 | `Ctrl+U` | Fetch and prune every repository |
 | `Ctrl+S` | Sync every repository |
+| `Alt+S` | Settings: app and syntax themes, shown as you move over them |
 | `q` | Quit |
