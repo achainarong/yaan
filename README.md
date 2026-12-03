@@ -259,7 +259,7 @@ The commit actions menu can also change the author of the selected commit or
 `Co-authored-by` trailer to each commit. HEAD alone is amended in place;
 older commits go through the same autostashing rebase.
 
-`?` lists keys, Ctrl+R refreshes, and Esc returns to the previous view. Use
+`?` lists keys (starting with the current window; `/` filters them, and [KEYBINDINGS.md](KEYBINDINGS.md) has the same list), Ctrl+R refreshes, and Esc returns to the previous view. Use
 `:` to open a shell command popup for the repository. ↑/↓ recall commands from this
 session; a leading space keeps a command out of that history. Ctrl+S filters
 history by a selected or typed path or author. Commit history follows file

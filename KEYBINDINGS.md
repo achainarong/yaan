@@ -1,0 +1,243 @@
+# Keyboard shortcuts
+
+Press `?` in yaan for the keys of the view you are in; there `a` shows them all and `/` searches.
+Digits before a key are Vim counts (`12j`), so windows use Alt+1–5.
+
+<!-- Generated from src/keys.rs: run `UPDATE_KEYBINDINGS=1 cargo test` after changing it. -->
+
+## Everywhere in a repository
+
+Any window, unless a popup or a text field has the keys.
+
+| Key | Action |
+|---|---|
+| `?` | This list |
+| `Alt+1 … Alt+5` | Jump to window 1 status, 2 files, 3 branches, 4 commits, 5 stash (Option+digit on macOS) |
+| `h / l, ← / →` | Previous / next window |
+| `Tab / Shift+Tab` | Next / previous list or right pane |
+| `[ / ]` | Previous / next tab of the window |
+| `Ctrl+W h/l/j/k` | Vim window moves: list, right pane, next or previous window |
+| `Ctrl+W w / W / p` | Cycle forward / backward, return to the last window |
+| `+ / _` | Larger / smaller right pane (in a side window, + opens it full screen) |
+| `m` | Actions menu for the selection (type / to search it) |
+| `p / P` | Pull / push the current branch |
+| `:` | Run a shell command (↑/↓ recall earlier ones) |
+| `Ctrl+S` | Filter history by path or author |
+| `Alt+W` | Show or ignore whitespace changes in diffs |
+| `Alt+Z` | Wrap long diff lines (off at start) |
+| `{ / }` | Less / more diff context |
+| `Ctrl+R` | Refresh |
+| `Esc` | Back, clear, or close |
+| `q` | Quit or leave the repository |
+| `Ctrl+C` | Cancel a running command, or quit |
+
+## Lists
+
+Every list: files, branches, commits, menus.
+
+| Key | Action |
+|---|---|
+| `j / k, ↓ / ↑` | Move |
+| `12j / 12k` | Move 12 rows (digits are Vim counts) |
+| `gg / G, < / >` | Top / bottom (also Home / End) |
+| `12G, 12gg` | Go to row 12 |
+| `, / .` | Page up / down |
+| `J / K` | Scroll the right pane |
+| `Ctrl+D / Ctrl+U` | Scroll the right pane further |
+| `PgDn / PgUp` | Scroll the right pane a page |
+| `Mouse` | Click focuses and selects, click again opens, wheel scrolls |
+
+## Status window
+
+Window 1 (Alt+1).
+
+| Key | Action |
+|---|---|
+| `Enter` | Recent repositories |
+| `a` | Next all-branches log graph |
+| `e / o` | Edit / open the config file |
+
+## Files window
+
+Window 2 (Alt+2).
+
+| Key | Action |
+|---|---|
+| `Space` | Stage or unstage the file, directory, or range |
+| `s / u` | Stage / unstage |
+| `a` | Stage everything (unstage when all is staged) |
+| `Enter` | Stage lines of the file (a conflict opens the resolver); folds a directory |
+| `c` | Commit the staged changes (offers to stage all when nothing is) |
+| `d` | Discard menu (also undoes the last saved conflict resolution) |
+| `D` | Reset menu: nuke, discard unstaged or untracked, mixed or hard reset |
+| `Ctrl+B` | Show only staged, unstaged, tracked, untracked, or conflicted files |
+| `v` | Select a range |
+| `` ` `` | Tree or flat list |
+| `- / =` | Collapse / expand the whole tree |
+| `/` | Search the diff; n / N next / previous match |
+| `e` | Open the file in the editor |
+| `B` | Blame the file |
+| `O / \|` | Open the diff in the pager / switch to the next pager |
+
+## Line staging
+
+Enter on a changed file.
+
+| Key | Action |
+|---|---|
+| `j / k` | Move by line |
+| `← / →, h / l` | Previous / next hunk (also [ / ] and { / }) |
+| `v` | Select a range of lines |
+| `Space` | Stage or unstage the selected lines |
+| `a` | Stage or unstage the whole hunk |
+| `Tab` | Switch between unstaged and staged changes |
+| `/` | Search; n / N next / previous match |
+| `Esc` | Back to the files |
+
+## Merge conflicts
+
+Enter on a conflicted file.
+
+| Key | Action |
+|---|---|
+| `j / k` | Previous / next conflict |
+| `o / t / b` | Keep ours (current) / theirs (incoming) / both |
+| `u` | Clear the choice |
+| `Enter` | Save once every conflict has a choice |
+| `Esc` | Leave without saving |
+
+## Branches window
+
+Window 3 (Alt+3): Local, one tab per remote, Remotes, Tags.
+
+| Key | Action |
+|---|---|
+| `Space` | Check out the branch (a tag as detached HEAD) |
+| `n` | New branch from the selected one, and switch to it |
+| `Enter` | The branch's commits, or a remote's branches |
+| `o` | The branch's commits (full screen) |
+| `R` | Rebase onto the base marked with B in the commits (full screen) |
+| `/` | Filter the list |
+
+## Commits window
+
+Window 4 (Alt+4): Commits and Reflog tabs.
+
+| Key | Action |
+|---|---|
+| `Enter` | The commit's files |
+| `v` | Select a range of commits |
+| `s / f` | Squash / fix up into the commit below |
+| `Ctrl+J / Ctrl+K` | Move the commits down / up |
+| `S` | Apply the fixup commits above (autosquash) |
+| `r / R` | Reword / reword in the editor |
+| `d` | Drop |
+| `e` | Edit (stop a rebase at this commit) |
+| `F` | Create a fixup commit from the staged changes |
+| `A` | Amend this commit with the staged changes |
+| `a` | Change the author |
+| `t / T` | Revert / tag |
+| `Space` | Check out the commit (detached HEAD) |
+| `n` | New branch at the commit, and switch to it |
+| `D` | Mark for comparison |
+| `/` | Search; n / N next / previous match |
+| `C / V` | Queue for cherry-pick / cherry-pick the queue (full screen) |
+| `B` | Mark as the rebase base for R in branches (full screen) |
+
+## Commit files
+
+Enter on a commit or a stash.
+
+| Key | Action |
+|---|---|
+| `p` | Patch actions: apply, reverse, remove, split out, move to the index or another commit |
+| `B` | Blame the file at this commit |
+
+## Stash window
+
+Window 5 (Alt+5).
+
+| Key | Action |
+|---|---|
+| `Space` | Apply (keep the stash) |
+| `g` | Pop |
+| `d` | Drop |
+| `s` | Stash the changes, including untracked files |
+| `Enter` | The stash's files |
+
+## Full-screen panels
+
++ on a window, or b branches, t tags, z stash, w worktrees, r remotes, S submodules, L reflog.
+
+| Key | Action |
+|---|---|
+| `/` | Filter (search in commit lists) |
+| `Enter` | Keep the filter, or open the selection |
+| `Tab` | Move into the right pane: j/k J/K scroll, / search, Esc back |
+| `+ / _` | Larger / smaller detail pane |
+| `Esc` | Clear, or back to the overview |
+
+## Commit message
+
+c in the files window.
+
+| Key | Action |
+|---|---|
+| `Tab` | Switch between subject and description |
+| `Enter / Ctrl+S` | Commit |
+| `Ctrl+E` | Continue in Git's editor |
+| `Ctrl+G` | Co-author and clipboard menu |
+| `Esc` | Close and keep the draft |
+
+## Interactive rebase plan
+
+Rebase actions from the m menu.
+
+| Key | Action |
+|---|---|
+| `j / k` | Move |
+| `J / K` | Reorder |
+| `p r e s f d` | Pick, reword, edit, squash, fixup, drop |
+
+## Blame
+
+B on a file.
+
+| Key | Action |
+|---|---|
+| `Enter` | Blame the version before that line's commit |
+| `Esc` | Step forward again, then close |
+| `/` | Search |
+
+## Popups and menus
+
+Actions menu, prompts, confirmations.
+
+| Key | Action |
+|---|---|
+| `y / Enter` | Confirm or choose |
+| `/` | Search the actions menu |
+| `Esc` | Close |
+| `Mouse` | Wheel moves, click selects, click again chooses, click outside closes |
+
+## Workspace
+
+The overview of several repositories.
+
+| Key | Action |
+|---|---|
+| `?` | These keys (a shows all) |
+| `Enter` | Open the repository |
+| `/ or i` | Search; Ctrl+N/P or Ctrl+J/K move, Ctrl+W clears |
+| `Esc` | Clear the filter |
+| `l, →, Tab` | Its changed files: j/k pick, J/K scroll, + full screen |
+| `h, ←, Tab` | Back to the list (Ctrl+W c closes the changes) |
+| `Ctrl+D` | Only dirty repositories |
+| `Ctrl+R` | Rescan |
+| `Ctrl+E` | Open in the editor |
+| `Ctrl+G` | Open the remote in the browser |
+| `Ctrl+O` | Open a shell there |
+| `Ctrl+T` | Open in tea or tmux |
+| `Ctrl+U` | Fetch and prune every repository |
+| `Ctrl+S` | Sync every repository |
+| `q` | Quit |

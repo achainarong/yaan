@@ -15,7 +15,7 @@ use ratatui::{
     layout::{Layout, Rect},
     style::{Color, Modifier, Style},
     text::Line,
-    widgets::{Block, List, ListItem, Paragraph},
+    widgets::{List, ListItem, Paragraph},
 };
 
 use crate::{Navigation, config::Config, control, git, typed_character};
@@ -190,6 +190,9 @@ pub struct Item {
     pub revision: Option<String>,
     label: String,
     followed_paths: Vec<OsString>,
+    /// The row drawn with colors, when it has more than plain text (a
+    /// branch's upstream); `label` stays its text for filtering.
+    spans: Vec<ratatui::text::Span<'static>>,
 }
 
 impl Item {
@@ -206,6 +209,7 @@ impl Item {
             revision: None,
             label: String::new(),
             followed_paths: Vec::new(),
+            spans: Vec::new(),
         })
     }
 }
@@ -569,6 +573,12 @@ impl Panel {
             self.nav.select(row, self.visible.len());
             self.defer_preview();
         }
+    }
+
+    /// Whether a commit-list search is active, so `n`/`N` move between
+    /// its matches.
+    pub fn finding(&self) -> bool {
+        self.find.is_some()
     }
 
     pub fn editing(&self) -> bool {
@@ -1269,25 +1279,6 @@ impl Panel {
     }
 
     pub fn draw(&mut self, frame: &mut Frame, area: Rect, split: Layout) {
-        if self.view == View::Help {
-            frame.render_widget(
-                Paragraph::new(
-                    "FILES       j/k select, gg/G jump, Enter stage lines in the diff, / search diff (n/N next/prev), Tab staged/unstaged, s stage, u unstage, a stage/unstage all, c commit\n\
-                     FILE TREE   ` toggle tree, Enter toggle directory, -/= collapse/expand, v range, Space stage/unstage\n\
-                     FILE MENUS  d discard (or undo a saved conflict resolution), D reset options, Ctrl+B filter by status, B blame, O pager, | next pager\n\
-                     PATCH       j/k move, ←/→ or h/l hunk, v select range, Space apply lines, a apply hunk\n\
-                     WINDOWS     h/l or ←/→ move, Alt+1-5 jump (1 status), [/] tabs, Enter open, + full screen, Space checkout branch, J/K scroll preview\n\
-                     COMMITS     s squash, f fixup, Ctrl+J/K move, S apply fixups, r/R reword, d drop, e edit, a author, t revert, T tag\n\
-                     PANELS      b branches, t tags, z stash, w worktrees, r remotes, S submodules, L reflog\n\
-                     PANEL KEYS  / filter, v commit range, D compare, Enter open, Ctrl+D/U scroll\n\
-                     ACTIONS     m lists contextual and repository commands, p pull, P push, : shell\n\
-                     COUNTS      12j/12k move 12 rows, 12G or 12gg go to row 12, ,/. page up/down, </> top/bottom\n\
-                     GENERAL     +/_ resize details, Ctrl+R refresh, Esc back, Ctrl+C exit",
-                ).block(Block::bordered().title("Repository keys · Esc back")),
-                area,
-            );
-            return;
-        }
         let [list_area, preview] = split.areas(area);
         self.draw_list(frame, list_area, None, true, &[]);
         self.draw_preview(frame, preview);
@@ -1383,7 +1374,9 @@ impl Panel {
             .enumerate()
             .map(|(row, &index)| {
                 let label = &self.items[index].label;
+                let spans = &self.items[index].spans;
                 let line = match label.strip_prefix("◆ ") {
+                    _ if !spans.is_empty() => Line::from(spans.clone()),
                     Some(rest) if self.view.commit_list() => Line::from(vec![
                         ratatui::text::Span::styled("◆ ", Color::Cyan),
                         rest.to_owned().into(),
@@ -1515,10 +1508,39 @@ fn divergent_commits(
                 revision: None,
                 label: format!("{arrow} {}", git::label(label)),
                 followed_paths: Vec::new(),
+                spans: Vec::new(),
             })
         }));
     }
     Ok(items)
+}
+
+/// A local branch's upstream as LazyGit shows it: `✓` when in sync,
+/// `↑ahead↓behind` otherwise, `gone` when the upstream was deleted, then
+/// the upstream's name. `None` without an upstream.
+fn tracking(upstream: &str, track: &str) -> Option<Vec<(String, Color)>> {
+    if upstream.is_empty() {
+        return None;
+    }
+    let count = |word: &str| {
+        track
+            .split(", ")
+            .find_map(|part| part.strip_prefix(word))
+            .and_then(|number| number.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    };
+    let status = if track == "gone" {
+        ("upstream gone".to_owned(), Color::Red)
+    } else {
+        let (ahead, behind) = (count("ahead "), count("behind "));
+        match (ahead, behind) {
+            (0, 0) => ("✓".to_owned(), Color::Green),
+            (ahead, 0) => (format!("↑{ahead}"), Color::Yellow),
+            (0, behind) => (format!("↓{behind}"), Color::Yellow),
+            (ahead, behind) => (format!("↑{ahead}↓{behind}"), Color::Yellow),
+        }
+    };
+    Some(vec![status, (git::label(upstream), Color::DarkGray)])
 }
 
 pub(crate) fn load(
@@ -1551,15 +1573,15 @@ pub(crate) fn load(
                 path,
                 [
                     "for-each-ref",
-                    "--format=%(HEAD)%09%(refname)%09%(symref)%09%(subject)",
+                    "--format=%(HEAD)%09%(refname)%09%(symref)%09%(upstream:short)%09%(upstream:track,nobracket)%09%(subject)",
                     namespace[0],
                     namespace[1],
                 ],
             )?;
             text.lines()
                 .filter_map(|line| {
-                    let columns: Vec<_> = line.splitn(4, '\t').collect();
-                    let [head, id, symref, subject] = columns.as_slice() else {
+                    let columns: Vec<_> = line.splitn(6, '\t').collect();
+                    let [head, id, symref, upstream, track, subject] = columns.as_slice() else {
                         return None;
                     };
                     if !symref.is_empty() {
@@ -1569,15 +1591,26 @@ pub(crate) fn load(
                         .iter()
                         .find_map(|prefix| id.strip_prefix(prefix))
                         .unwrap_or(id);
-                    let label = format!(
-                        "{head} {}  {}",
-                        if id.starts_with("refs/remotes/") {
-                            format!("remote/{name}")
-                        } else {
-                            name.into()
-                        },
-                        git::label(subject)
-                    );
+                    let shown = if id.starts_with("refs/remotes/") {
+                        format!("remote/{name}")
+                    } else {
+                        name.into()
+                    };
+                    let subject = git::label(subject);
+                    let tracking = tracking(upstream, track);
+                    let mut label = format!("{head} {shown}");
+                    let mut spans = Vec::new();
+                    if let Some(parts) = &tracking {
+                        spans.push(ratatui::text::Span::raw(label.clone()));
+                        for (text, color) in parts {
+                            label.push(' ');
+                            label.push_str(text);
+                            spans.push(ratatui::text::Span::raw(" "));
+                            spans.push(ratatui::text::Span::styled(text.clone(), *color));
+                        }
+                        spans.push(ratatui::text::Span::raw(format!("  {subject}")));
+                    }
+                    label.push_str(&format!("  {subject}"));
                     Some(Item {
                         id: (*id).into(),
                         name: name.into(),
@@ -1585,6 +1618,7 @@ pub(crate) fn load(
                         revision: None,
                         label,
                         followed_paths: Vec::new(),
+                        spans,
                     })
                 })
                 .collect()
@@ -1760,6 +1794,7 @@ pub(crate) fn load(
                         revision: None,
                         label,
                         followed_paths: Vec::new(),
+                        spans: Vec::new(),
                     })
                 })
                 .collect();
@@ -1780,6 +1815,7 @@ pub(crate) fn load(
                 revision: None,
                 label: git::label(name),
                 followed_paths: Vec::new(),
+                spans: Vec::new(),
             })
             .collect(),
         View::Worktrees => {
@@ -1796,6 +1832,7 @@ pub(crate) fn load(
                         revision: None,
                         label: git::label(id),
                         followed_paths: Vec::new(),
+                        spans: Vec::new(),
                     })
                 })
                 .collect()
@@ -1823,6 +1860,7 @@ pub(crate) fn load(
                             revision: None,
                             label: git::label(id),
                             followed_paths: Vec::new(),
+                            spans: Vec::new(),
                         })
                 })
                 .collect()
@@ -1854,6 +1892,7 @@ fn rebase_steps(path: &Path) -> Vec<Item> {
                 revision: None,
                 label: format!("  {action:<6} {short} {}", git::label(&rest)),
                 followed_paths: Vec::new(),
+                spans: Vec::new(),
             }
         })
         .collect();
@@ -1941,6 +1980,7 @@ fn followed_history(output: &[u8], filter: &Path) -> Vec<Item> {
             revision: None,
             label: format!(" {}", git::label(summary)),
             followed_paths,
+            spans: Vec::new(),
         });
     }
     if directory {
@@ -2012,6 +2052,7 @@ fn commit_files(path: &Path, revision: &str, base: Option<&str>) -> io::Result<V
             revision: Some(revision.into()),
             label: format!("{}  {}", String::from_utf8_lossy(status), git::label(file)),
             followed_paths: Vec::new(),
+            spans: Vec::new(),
         });
     }
     Ok(items)

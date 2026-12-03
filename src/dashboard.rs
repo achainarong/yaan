@@ -84,6 +84,8 @@ pub struct Dashboard {
     /// Bumped whenever `change_diff` changes, for `change_render`.
     change_diff_version: u64,
     change_render: git::RenderedDiff,
+    /// The `?` key list.
+    help: Option<crate::keys::Help>,
     diff_offset: usize,
     diff_page: usize,
 }
@@ -139,6 +141,7 @@ impl Dashboard {
             change_diff: Vec::new(),
             change_diff_version: 0,
             change_render: git::RenderedDiff::default(),
+            help: None,
             diff_offset: 0,
             diff_page: 1,
         };
@@ -665,6 +668,16 @@ impl Dashboard {
     }
 
     pub fn handle(&mut self, key: KeyEvent) -> Action {
+        if let Some(help) = &mut self.help {
+            if let crate::keys::Outcome::Close = help.handle(key) {
+                self.help = None;
+            }
+            return Action::Stay;
+        }
+        if !self.searching && self.report.is_none() && crate::typed_character(key) == Some('?') {
+            self.help = Some(crate::keys::Help::new(Some("Workspace")));
+            return Action::Stay;
+        }
         if let Some(report) = &self.report {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter)
                 || crate::typed_character(key) == Some('q')
@@ -838,6 +851,15 @@ impl Dashboard {
             ),
             title,
         );
+        if let Some(help) = &mut self.help {
+            let area = Rect {
+                y: search.y,
+                height: footer.bottom().saturating_sub(search.y),
+                ..search
+            };
+            help.draw(frame, area);
+            return;
+        }
         let mode = if self.searching { "SEARCH" } else { "NORMAL" };
         let filter = if self.dirty { "dirty" } else { "all" };
         frame.render_widget(

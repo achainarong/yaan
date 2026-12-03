@@ -381,8 +381,17 @@ const GENERAL: &[Spec] = &[
     ),
 ];
 
+/// LazyGit's `n`: a new branch starting at the selection, checked out.
+pub const NEW_BRANCH: &str = "New branch from here and switch to it";
+
 const LOCAL_BRANCH: &[Spec] = &[
     git_op("Switch to branch", &["switch", "--", "$name"], None, false),
+    git_op(
+        NEW_BRANCH,
+        &["switch", "--create", "$value", "$ref"],
+        Some("New branch name"),
+        false,
+    ),
     git_op(
         "Create a branch from this branch",
         &["branch", "--", "$value", "$ref"],
@@ -483,6 +492,12 @@ const REMOTE_BRANCH: &[Spec] = &[
         false,
     ),
     git_op(
+        NEW_BRANCH,
+        &["switch", "--create", "$value", "$ref"],
+        Some("New branch name"),
+        false,
+    ),
+    git_op(
         "Create a branch from this remote branch",
         &["branch", "--", "$value", "$ref"],
         Some("New branch name"),
@@ -555,6 +570,12 @@ const COMMIT: &[Spec] = &[
         "Open commit in browser",
         Operation::OpenCommitInBrowser,
         None,
+        false,
+    ),
+    git_op(
+        NEW_BRANCH,
+        &["switch", "--create", "$value", "$ref"],
+        Some("New branch name"),
         false,
     ),
     git_op(
@@ -709,6 +730,12 @@ const TAG: &[Spec] = &[
         &["switch", "--detach", "--", "$ref"],
         None,
         true,
+    ),
+    git_op(
+        NEW_BRANCH,
+        &["switch", "--create", "$value", "$ref"],
+        Some("New branch name"),
+        false,
     ),
     git_op(
         "Create branch from tag",
@@ -1710,5 +1737,51 @@ pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
         y: area.y + (area.height - height) / 3,
         width,
         height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deleting a branch removes the local branch only: no action may
+    /// delete a branch on a remote (`git push --delete`, `-d`, or a
+    /// `:branch` refspec).
+    #[test]
+    fn no_action_deletes_a_remote_branch() {
+        let tables = [
+            GENERAL,
+            LOCAL_BRANCH,
+            REMOTE_BRANCH,
+            COMMIT,
+            TAG,
+            STASH,
+            WORKTREE,
+            REMOTE,
+            FILE,
+            SUBMODULE,
+            COMMIT_FILE,
+        ];
+        for spec in tables.into_iter().flatten() {
+            let Operation::Git(args) = spec.operation else {
+                continue;
+            };
+            if args.first() == Some(&"push") {
+                assert!(
+                    !args
+                        .iter()
+                        .any(|arg| matches!(*arg, "--delete" | "-d") || arg.starts_with(':')),
+                    "{} would delete a remote branch",
+                    spec.label
+                );
+            }
+            if args.first() == Some(&"branch") {
+                assert!(
+                    !args.iter().any(|arg| matches!(*arg, "-r" | "--remotes")),
+                    "{} would act on remote-tracking branches",
+                    spec.label
+                );
+            }
+        }
     }
 }

@@ -164,6 +164,8 @@ pub struct Repository {
     /// A stage or unstage running on a background thread; the file list
     /// already shows its expected result.
     stage_job: Option<StageJob>,
+    /// The `?` key list.
+    help: Option<crate::keys::Help>,
     /// A refresh reading Git on a background thread after an action, a
     /// timer, or regained focus; the screen keeps the last state meanwhile.
     /// With whether its result reloads the side windows.
@@ -313,6 +315,7 @@ impl Repository {
             slot_jobs: [None, None, None],
             remotes: std::cell::RefCell::new(None),
             stage_job: None,
+            help: None,
             refresh_job: None,
             diff_cache: HashMap::new(),
             diff_job: None,
@@ -628,6 +631,10 @@ impl Repository {
     }
 
     fn open_panel(&mut self, view: View) {
+        if view == View::Help {
+            self.help = Some(crate::keys::Help::new(self.help_context()));
+            return;
+        }
         self.message = None;
         self.unzoom();
         // Views that live in an overview window open as that window zoomed
@@ -706,6 +713,26 @@ impl Repository {
             },
             tab_of,
         )
+    }
+
+    /// The key list section for where `?` was pressed.
+    fn help_context(&self) -> Option<&'static str> {
+        let view = self.panel.as_ref().map(|panel| panel.view).or_else(|| {
+            self.slot()
+                .and_then(|slot| self.overview[slot].as_ref())
+                .map(|panel| panel.view)
+        });
+        Some(match view {
+            Some(View::Branches | View::RemoteBranches | View::Remotes | View::Tags) => {
+                "Branches window"
+            }
+            Some(View::Commits | View::Reflog | View::SubCommits) => "Commits window",
+            Some(View::Stash) => "Stash window",
+            Some(View::CommitFiles) => "Commit files",
+            Some(_) => "Full-screen panels",
+            None if self.focus == STATUS => "Status window",
+            None => "Files window",
+        })
     }
 
     fn ensure_slot(&mut self, slot: usize) -> &mut Panel {
@@ -1425,6 +1452,21 @@ impl Repository {
         let Some(ch) = typed_character(key) else {
             return false;
         };
+        if ch == 'n'
+            && matches!(
+                view,
+                View::Branches
+                    | View::RemoteBranches
+                    | View::Tags
+                    | View::Commits
+                    | View::SubCommits
+                    | View::Reflog
+            )
+            && !self.active_panel().is_some_and(Panel::finding)
+        {
+            self.quick_action(actions::NEW_BRANCH);
+            return true;
+        }
         let label = match (view, ch) {
             // LazyGit's commit keys.
             (View::Commits, 's') => "Squash selected commits into the commit below",
@@ -3101,6 +3143,28 @@ impl Repository {
         if !moving || self.focus != FILES {
             self.settle_pending();
         }
+        if let Some(help) = &mut self.help {
+            if let crate::keys::Outcome::Close = help.handle(key) {
+                self.help = None;
+            }
+            return false;
+        }
+        // `?` in a view that takes the keys itself shows that view's keys.
+        if typed_character(key) == Some('?') {
+            let context = if self.patch.as_ref().is_some_and(|patch| !patch.typing()) {
+                Some("Line staging")
+            } else if self.conflict.is_some() {
+                Some("Merge conflicts")
+            } else if self.blame.as_ref().is_some_and(|blame| !blame.typing()) {
+                Some("Blame")
+            } else {
+                None
+            };
+            if context.is_some() {
+                self.help = Some(crate::keys::Help::new(context));
+                return false;
+            }
+        }
         // Keys in a side window act on its current rows.
         if let Some(slot) = self.slot() {
             self.settle_slot(slot);
@@ -4046,6 +4110,8 @@ impl Repository {
             self.command_log.draw(frame, body);
         } else if let Some(form) = &mut self.custom {
             form.draw(frame, body);
+        } else if let Some(help) = &mut self.help {
+            help.draw(frame, body);
         } else if let Some(patch) = &mut self.patch {
             patch.draw(frame, body, self.side, self.patch_commit.is_some());
         } else if let Some(conflict) = &mut self.conflict {

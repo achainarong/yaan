@@ -12,6 +12,7 @@ mod files;
 mod git;
 mod git_ui;
 mod hosting;
+mod keys;
 mod patch;
 mod profiling;
 mod rebase;
