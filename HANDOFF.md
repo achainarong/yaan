@@ -99,5 +99,10 @@ Reference: [LazyGit 0.61.1](https://github.com/jesseduffield/lazygit/tree/v0.61.
 - `git::git_dir` caches `--absolute-git-dir` per path (also seeded by `config_paths`, which now asks `rev-parse` for both paths at once); `operation` and custom commands use it. `git --version` runs on a thread alongside the first lookup. Tab titles and the default slot tab never run `git remote` (`tabs_of(_, false)`).
 - `git::RenderedDiff` caches colored/wrapped rows by (version, width, wrap) for the files diff, panel previews, and the workspace preview; searches use the same rows.
 - `for_repos` (workspace scan) uses a shared work queue instead of fixed chunks.
+- Conflict editor (`conflicts.rs`): syntax colors are cached per row (`SyntaxCache`, reused while the row and every row above are unchanged by hash and role), `dirty()` compares in place, and lines are `Rc<str>` so undo snapshots share them. Files with mixed line endings keep each line's `\r` (shown as `^M`); only all-CRLF files are rewritten as CRLF.
+- Blame (`blame.rs`): `git blame` and the commit summary run on threads (`Blame::tick` from `tick_previews`; a failed first read closes the view), and only the rows on screen are built.
+- Workspace changes pane (`dashboard.rs`): status and diffs are read on a thread after a 40 ms rest (`ChangesWork`, `read_changes`), Git errors are shown, an unborn HEAD diffs against the index, and renames pass the old path so they diff as renames. The repository preview is colored once per text.
+- Main loop: with input already queued, drawing is skipped (at most 50 ms between frames), so held keys stop when released.
+- Worktrees: force remove and prune in the worktree menu, a worktree from a remote branch (new tracking branch) or a commit (detached).
 - Not done: replacing Git subprocesses with a library (gix). After the above only two `rev-parse` calls block startup (~50 ms); gix would add a large dependency and its status differs from Git's in edge cases.
 

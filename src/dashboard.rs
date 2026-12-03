@@ -43,6 +43,9 @@ pub struct Dashboard {
     visible: Vec<usize>,
     nav: Navigation,
     preview: Option<(PathBuf, String)>,
+    /// Bumped whenever `preview` changes; the colored rows of that version.
+    preview_version: u64,
+    preview_rows: Option<(u64, Vec<Line<'static>>)>,
     preview_offset: u16,
     /// Whether `preview` was read since the last change; a stale preview
     /// stays on screen until the background read replaces it.
@@ -81,8 +84,18 @@ pub struct Dashboard {
     changes_repo: Option<PathBuf>,
     /// `Ctrl+W` was pressed; the next key picks a window, as in Vim.
     window_prefix: bool,
-    /// Changed files (status, path) of the repository the preview shows.
-    changes: Vec<(String, String, bool)>,
+    /// Changed files of the repository the preview shows, after a `/`
+    /// row for all of them.
+    changes: Vec<ChangedFile>,
+    /// The repository `changes` belong to.
+    changes_owner: Option<PathBuf>,
+    /// The changed files are being read for a newly selected repository.
+    changes_loading: bool,
+    /// Bumped by every request below, so a stale reply is dropped.
+    changes_generation: u64,
+    /// A read to start once the selection has rested, and the one running.
+    changes_due: Option<(ChangesWork, std::time::Instant)>,
+    changes_job: Option<Receiver<ChangesReply>>,
     change_nav: Navigation,
     change_diff: Vec<String>,
     /// Bumped whenever `change_diff` changes, for `change_render`.
@@ -121,6 +134,8 @@ impl Dashboard {
             visible: Vec::new(),
             nav: Navigation::default(),
             preview: None,
+            preview_version: 0,
+            preview_rows: None,
             preview_offset: 0,
             preview_fresh: false,
             preview_cache: HashMap::new(),
@@ -142,6 +157,11 @@ impl Dashboard {
             changes_repo: None,
             window_prefix: false,
             changes: Vec::new(),
+            changes_owner: None,
+            changes_loading: false,
+            changes_generation: 0,
+            changes_due: None,
+            changes_job: None,
             change_nav: Navigation::default(),
             change_diff: Vec::new(),
             change_diff_version: 0,
@@ -295,6 +315,7 @@ impl Dashboard {
 
     pub fn tick(&mut self) {
         self.tick_preview();
+        self.tick_changes();
         self.tick_revisit();
         if let Some(scanning) = &self.scanning {
             match scanning.try_recv() {
@@ -347,6 +368,7 @@ impl Dashboard {
     fn ensure_preview(&mut self) {
         let Some(repo) = self.selected() else {
             self.preview = None;
+            self.preview_version += 1;
             return;
         };
         let path = repo.path.clone();
@@ -361,6 +383,7 @@ impl Dashboard {
                 .cloned()
                 .unwrap_or_else(|| "Loading…".into());
             self.preview = Some((path.clone(), text));
+            self.preview_version += 1;
             self.preview_offset = 0;
             self.preview_fresh = false;
         }
@@ -374,7 +397,10 @@ impl Dashboard {
     }
 
     pub fn preview_pending(&self) -> bool {
-        self.preview_due.is_some() || self.preview_job.is_some()
+        self.preview_due.is_some()
+            || self.preview_job.is_some()
+            || self.changes_due.is_some()
+            || self.changes_job.is_some()
     }
 
     fn tick_preview(&mut self) {
@@ -389,6 +415,7 @@ impl Dashboard {
                         .is_some_and(|(shown, _)| *shown == path)
                     {
                         self.preview = Some((path, text));
+                        self.preview_version += 1;
                         self.preview_fresh = true;
                     }
                     self.preview_job = None;
@@ -530,47 +557,97 @@ impl Dashboard {
 
     /// Reload the changed files when the selected repository differs from
     /// the one they were read from.
+    /// Follow the selected repository: its changed files are read on
+    /// another thread once the selection rests, so moving through the
+    /// list never waits for Git.
     fn sync_changes(&mut self) {
         let path = self.selected().map(|repo| repo.path.clone());
         if path == self.changes_repo {
             return;
         }
+        // A reload of the same repository (after a rescan) keeps the list
+        // and the selected file on screen until the new read arrives.
+        let same = path.is_some() && path == self.changes_owner;
         self.changes_repo.clone_from(&path);
-        self.changes.clear();
-        self.change_nav = Navigation::default();
-        self.diff_offset = 0;
-        let Some(path) = path else {
+        if path.is_none() {
+            self.changes.clear();
+            self.changes_owner = None;
+            self.changes_loading = false;
+            self.request_changes(None);
             self.change_diff_version += 1;
             self.change_diff = vec!["Select a repository".into()];
             return;
+        }
+        if !same {
+            self.changes.clear();
+            self.changes_owner = None;
+            self.change_nav = Navigation::default();
+            self.diff_offset = 0;
+            self.changes_loading = true;
+            self.change_diff_version += 1;
+            self.change_diff = vec!["Loading…".into()];
+        }
+        let keep = self.selected_change().map(|file| file.path.clone());
+        self.request_changes(Some(ChangesWork::Files { keep }));
+    }
+
+    fn selected_change(&self) -> Option<&ChangedFile> {
+        self.changes.get(self.change_nav.state.selected()?)
+    }
+
+    /// Queue `work` for the shown repository, replacing (and dropping the
+    /// reply of) any earlier request.
+    fn request_changes(&mut self, work: Option<ChangesWork>) {
+        self.changes_generation += 1;
+        self.changes_job = None;
+        self.changes_due = work.map(|work| (work, std::time::Instant::now()));
+    }
+
+    fn tick_changes(&mut self) {
+        if let Some(receiver) = &self.changes_job {
+            match receiver.try_recv() {
+                Ok(reply) => {
+                    self.changes_job = None;
+                    if reply.generation == self.changes_generation {
+                        self.apply_changes(reply);
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.changes_job = None,
+            }
+        }
+        let rested = self
+            .changes_due
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= std::time::Duration::from_millis(40));
+        if !rested {
+            return;
+        }
+        let (Some((work, _)), Some(repo)) = (self.changes_due.take(), self.changes_repo.clone())
+        else {
+            return;
         };
-        match git::status(&path, true) {
-            Ok(status) => {
-                self.changes = status
-                    .changes
-                    .iter()
-                    .map(|change| {
-                        (
-                            format!("{}{}", change.index, change.working),
-                            change.path.to_string_lossy().into_owned(),
-                            change.untracked(),
-                        )
-                    })
-                    .collect();
-            }
-            Err(error) => {
-                self.change_diff_version += 1;
-                self.change_diff = vec![format!("Cannot read changes: {error}")];
-                return;
-            }
+        let (sender, receiver) = mpsc::channel();
+        let generation = self.changes_generation;
+        thread::spawn(move || {
+            let _ = sender.send(read_changes(&repo, work, generation));
+        });
+        self.changes_job = Some(receiver);
+    }
+
+    fn apply_changes(&mut self, reply: ChangesReply) {
+        if let Some(files) = reply.files {
+            self.changes_owner = Some(reply.repo);
+            let offset = self.change_nav.state.offset();
+            self.changes = files;
+            self.changes_loading = false;
+            self.change_nav.select(reply.selected, self.changes.len());
+            *self.change_nav.state.offset_mut() = offset;
         }
-        // A root entry first, like the repository's file tree: it shows
-        // every change at once.
-        if !self.changes.is_empty() {
-            self.changes.insert(0, ("▼".into(), "/".into(), false));
+        if self.change_diff != reply.diff {
+            self.change_diff_version += 1;
+            self.change_diff = reply.diff;
         }
-        self.change_nav.select(0, self.changes.len());
-        self.load_change_diff();
     }
 
     /// The key after `Ctrl+W`: `l` focuses the changes on the right, `h` the
@@ -595,44 +672,22 @@ impl Dashboard {
         }
     }
 
-    /// The selected file's staged and unstaged changes against HEAD (or the
-    /// whole file when it is untracked).
+    /// Read the selected file's diff on another thread; the last diff
+    /// stays on screen meanwhile.
     fn load_change_diff(&mut self) {
         self.diff_offset = 0;
-        let (Some(repo), Some((_, file, untracked))) = (
-            self.selected().map(|repo| repo.path.clone()),
-            self.change_nav
-                .state
-                .selected()
-                .and_then(|index| self.changes.get(index)),
-        ) else {
+        let Some(file) = self.selected_change() else {
+            self.request_changes(None);
             self.change_diff_version += 1;
             self.change_diff = vec!["No changes".into()];
             return;
         };
-        if file == "/" {
-            self.change_diff_version += 1;
-            self.change_diff = whole_diff(&repo, &self.changes[1..]);
-            return;
-        }
-        let mut command = git::command(&repo);
-        if *untracked {
-            command.args(["diff", "--no-color", "--no-index", "--", "/dev/null", file]);
+        let work = if file.path == "/" {
+            ChangesWork::Whole(self.changes[1..].to_vec())
         } else {
-            command.args(["diff", "--no-color", "HEAD", "--", file]);
-        }
-        self.change_diff_version += 1;
-        self.change_diff = match command.output() {
-            Ok(output) => String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .map(str::to_owned)
-                .collect(),
-            Err(error) => vec![format!("Cannot read diff: {error}")],
+            ChangesWork::File(file.clone())
         };
-        if self.change_diff.is_empty() {
-            self.change_diff_version += 1;
-            self.change_diff = vec!["No textual changes".into()];
-        }
+        self.request_changes(Some(work));
     }
 
     /// Keys while the preview has focus; `None` lets the dashboard handle
@@ -1033,22 +1088,39 @@ impl Dashboard {
             self.draw_changes(frame, preview);
         } else if preview.width > 0 && preview.height > 0 {
             self.ensure_preview();
-            let text: Vec<Line> = self.preview.as_ref().map_or_else(
-                || vec![Line::raw("Select a repository")],
-                |(_, text)| {
-                    let lines: Vec<String> = text.lines().map(git::label).collect();
-                    crate::log_colors::overview(lines.iter().map(String::as_str))
-                },
-            );
-            let maximum = text
-                .len()
-                .saturating_sub(usize::from(preview.height.saturating_sub(2)));
+            // Colored once per preview text, not on every frame.
+            let version = self.preview_version;
+            if self
+                .preview_rows
+                .as_ref()
+                .is_none_or(|(colored, _)| *colored != version)
+            {
+                let rows = self.preview.as_ref().map_or_else(
+                    || vec![Line::raw("Select a repository")],
+                    |(_, text)| {
+                        let lines: Vec<String> = text.lines().map(git::label).collect();
+                        crate::log_colors::overview(lines.iter().map(String::as_str))
+                    },
+                );
+                self.preview_rows = Some((version, rows));
+            }
+            let rows = self
+                .preview_rows
+                .as_ref()
+                .map_or(&[][..], |(_, rows)| rows.as_slice());
+            let height = usize::from(preview.height.saturating_sub(2));
+            let maximum = rows.len().saturating_sub(height);
             self.preview_offset = self
                 .preview_offset
                 .min(maximum.min(u16::MAX as usize) as u16);
+            let text: Vec<Line> = rows
+                .iter()
+                .skip(usize::from(self.preview_offset))
+                .take(height)
+                .cloned()
+                .collect();
             frame.render_widget(
                 Paragraph::new(text)
-                    .scroll((self.preview_offset, 0))
                     .block(Block::bordered().title("Preview · PgUp/PgDn")),
                 preview,
             );
@@ -1160,10 +1232,14 @@ impl Dashboard {
         let items: Vec<_> = self
             .changes
             .iter()
-            .map(|(status, path, _)| {
+            .map(|ChangedFile { status, path, previous, .. }| {
                 if path == "/" {
                     return ListItem::new(Line::styled("▼ /", Color::Cyan));
                 }
+                let path = match previous {
+                    Some(previous) => format!("{previous} → {path}"),
+                    None => path.clone(),
+                };
                 let color = if status.starts_with('?') || !status.ends_with('.') {
                     Color::Red
                 } else {
@@ -1172,7 +1248,7 @@ impl Dashboard {
                 ListItem::new(Line::from(vec![
                     Span::raw("  "),
                     Span::styled(format!("{status} "), Color::Yellow),
-                    Span::styled(git::label(path), color),
+                    Span::styled(git::label(&path), color),
                 ]))
             })
             .collect();
@@ -1181,7 +1257,9 @@ impl Dashboard {
         } else {
             "l focus · Esc close"
         };
-        let title = if items.is_empty() {
+        let title = if self.changes_loading {
+            format!("{name} · loading… · {keys}")
+        } else if items.is_empty() {
             format!("{name} · no changes · {keys}")
         } else {
             format!(
@@ -1217,37 +1295,211 @@ impl Dashboard {
     }
 }
 
+/// One row of the changes view.
+#[derive(Clone, Debug, PartialEq)]
+struct ChangedFile {
+    /// Porcelain v2 `XY`, such as `.M` or `??`.
+    status: String,
+    path: String,
+    /// The path before a rename or copy.
+    previous: Option<String>,
+    untracked: bool,
+}
+
+impl ChangedFile {
+    fn root() -> Self {
+        Self {
+            status: "▼".into(),
+            path: "/".into(),
+            previous: None,
+            untracked: false,
+        }
+    }
+}
+
+/// What to read for the changes view.
+enum ChangesWork {
+    /// The changed files, keeping `keep` selected if it is still changed,
+    /// and that file's diff (all changes without it).
+    Files { keep: Option<String> },
+    File(ChangedFile),
+    /// Every change: the files after the `/` row.
+    Whole(Vec<ChangedFile>),
+}
+
+struct ChangesReply {
+    generation: u64,
+    repo: PathBuf,
+    /// The changed files, when the request read them.
+    files: Option<Vec<ChangedFile>>,
+    selected: usize,
+    diff: Vec<String>,
+}
+
+fn read_changes(repo: &Path, work: ChangesWork, generation: u64) -> ChangesReply {
+    let file_diff = |file: &ChangedFile, files: &[ChangedFile]| {
+        if file.path == "/" {
+            whole_diff(repo, &files[1..])
+        } else {
+            diff_lines(single_diff(repo, file))
+        }
+    };
+    match work {
+        ChangesWork::Files { keep } => {
+            let files = match git::status(repo, true) {
+                Ok(status) => status
+                    .changes
+                    .iter()
+                    .map(|change| ChangedFile {
+                        status: format!("{}{}", change.index, change.working),
+                        path: change.path.to_string_lossy().into_owned(),
+                        previous: change
+                            .previous_path()
+                            .map(|path| path.to_string_lossy().into_owned()),
+                        untracked: change.untracked(),
+                    })
+                    .collect::<Vec<_>>(),
+                Err(error) => {
+                    return ChangesReply {
+                        generation,
+                        repo: repo.to_owned(),
+                        files: Some(Vec::new()),
+                        selected: 0,
+                        diff: vec![format!("Cannot read changes: {error}")],
+                    };
+                }
+            };
+            if files.is_empty() {
+                return ChangesReply {
+                    generation,
+                    repo: repo.to_owned(),
+                    files: Some(files),
+                    selected: 0,
+                    diff: vec!["No changes".into()],
+                };
+            }
+            // A root entry first, like the repository's file tree: it
+            // shows every change at once.
+            let files: Vec<_> = std::iter::once(ChangedFile::root()).chain(files).collect();
+            let selected = keep
+                .and_then(|keep| files.iter().position(|file| file.path == keep))
+                .unwrap_or(0);
+            let diff = file_diff(&files[selected], &files);
+            ChangesReply {
+                generation,
+                repo: repo.to_owned(),
+                files: Some(files),
+                selected,
+                diff,
+            }
+        }
+        ChangesWork::File(file) => ChangesReply {
+            generation,
+            repo: repo.to_owned(),
+            files: None,
+            selected: 0,
+            diff: diff_lines(single_diff(repo, &file)),
+        },
+        ChangesWork::Whole(files) => ChangesReply {
+            generation,
+            repo: repo.to_owned(),
+            files: None,
+            selected: 0,
+            diff: whole_diff(repo, &files),
+        },
+    }
+}
+
+/// Git's output, or why it failed. `--no-index` exits with 1 when the
+/// files differ, which is not a failure.
+fn run_diff(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let output = git::literal_command(repo)
+        .args(args)
+        .output()
+        .map_err(|error| error.to_string())?;
+    let no_index = args.contains(&"--no-index");
+    if output.status.success() || (no_index && output.status.code() == Some(1)) {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Err(if error.is_empty() {
+        format!("git diff failed ({})", output.status)
+    } else {
+        error
+    })
+}
+
+/// Staged and unstaged changes to `paths` (all when empty), with renames
+/// detected. Before the first commit there is no HEAD, so the staged
+/// changes are read against the empty tree and the unstaged ones after.
+fn tracked_diff(repo: &Path, paths: &[&str]) -> Result<String, String> {
+    let with_paths = |args: &[&str]| -> Vec<String> {
+        args.iter()
+            .chain(std::iter::once(&"--"))
+            .chain(paths)
+            .map(|arg| (*arg).to_owned())
+            .collect()
+    };
+    let run = |args: &[&str]| {
+        let args = with_paths(args);
+        run_diff(repo, &args.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let has_head = git::command(repo)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if has_head {
+        run(&["diff", "--no-color", "-M", "HEAD"])
+    } else {
+        Ok(run(&["diff", "--no-color", "-M", "--cached"])? + &run(&["diff", "--no-color"])?)
+    }
+}
+
+fn single_diff(repo: &Path, file: &ChangedFile) -> Result<String, String> {
+    if file.untracked {
+        return run_diff(
+            repo,
+            &["diff", "--no-color", "--no-index", "--", "/dev/null", &file.path],
+        );
+    }
+    // The old path too, so a rename shows as one.
+    let mut paths = vec![file.path.as_str()];
+    paths.extend(file.previous.as_deref());
+    tracked_diff(repo, &paths)
+}
+
+fn diff_lines(diff: Result<String, String>) -> Vec<String> {
+    match diff {
+        Ok(text) if text.is_empty() => vec!["No textual changes".into()],
+        Ok(text) => text.lines().map(str::to_owned).collect(),
+        Err(error) => error
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                if index == 0 {
+                    format!("Cannot read diff: {line}")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect(),
+    }
+}
+
 /// Every change in the repository: tracked changes against HEAD, then each
 /// untracked file (the first 50) as a new file.
-fn whole_diff(repo: &Path, changes: &[(String, String, bool)]) -> Vec<String> {
-    let diff = |args: &[&str]| {
-        git::command(repo)
-            .args(args)
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-            .unwrap_or_else(|error| format!("Cannot read diff: {error}\n"))
+fn whole_diff(repo: &Path, changes: &[ChangedFile]) -> Vec<String> {
+    let mut text = match tracked_diff(repo, &[]) {
+        Ok(text) => text,
+        Err(error) => format!("Cannot read diff: {error}\n"),
     };
-    let mut text = diff(&["diff", "--no-color", "HEAD"]);
-    for (_, file, _) in changes
-        .iter()
-        .filter(|(_, _, untracked)| *untracked)
-        .take(50)
-    {
-        text.push_str(&diff(&[
-            "diff",
-            "--no-color",
-            "--no-index",
-            "--",
-            "/dev/null",
-            file,
-        ]));
+    for file in changes.iter().filter(|file| file.untracked).take(50) {
+        match single_diff(repo, file) {
+            Ok(diff) => text.push_str(&diff),
+            Err(error) => text.push_str(&format!("Cannot read diff of {}: {error}\n", file.path)),
+        }
     }
-    let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    if lines.is_empty() {
-        vec!["No textual changes".into()]
-    } else {
-        lines
-    }
+    diff_lines(Ok(text))
 }
 
 fn column(value: &str, width: u16) -> String {
@@ -1270,4 +1522,76 @@ fn fuzzy_match(text: &str, query: &str) -> bool {
     query
         .chars()
         .all(|ch| text.any(|candidate| candidate == ch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(path: &Path, args: &[&str]) {
+        git::checked(git::command(path).args(args).output().unwrap()).unwrap();
+    }
+
+    fn init(path: &Path) {
+        git(path, &["init", "--initial-branch=main"]);
+        git(path, &["config", "user.name", "Yaan Test"]);
+        git(path, &["config", "user.email", "test@example.invalid"]);
+        git(path, &["config", "commit.gpgsign", "false"]);
+        git(path, &["config", "core.hooksPath", ".git/hooks"]);
+    }
+
+    fn files(repo: &Path) -> (Vec<ChangedFile>, Vec<String>) {
+        let reply = read_changes(repo, ChangesWork::Files { keep: None }, 0);
+        (reply.files.unwrap(), reply.diff)
+    }
+
+    #[test]
+    fn changes_before_the_first_commit_show_their_diff() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        init(repo);
+        std::fs::write(repo.join("staged"), "new\n").unwrap();
+        git(repo, &["add", "staged"]);
+        std::fs::write(repo.join("loose"), "untracked\n").unwrap();
+        let (files, diff) = files(repo);
+        assert_eq!(files.len(), 3, "root, staged, untracked");
+        let text = diff.join("\n");
+        assert!(text.contains("+new"), "{text}");
+        assert!(text.contains("+untracked"), "{text}");
+        assert!(!text.contains("Cannot read"), "{text}");
+        let staged = files.iter().find(|file| file.path == "staged").unwrap();
+        let single = read_changes(repo, ChangesWork::File(staged.clone()), 0).diff;
+        assert!(single.join("\n").contains("+new"), "{single:?}");
+    }
+
+    #[test]
+    fn renamed_files_diff_as_renames() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        init(repo);
+        std::fs::write(repo.join("old"), "one\ntwo\nthree\nfour\n").unwrap();
+        git(repo, &["add", "old"]);
+        git(repo, &["commit", "-m", "first"]);
+        git(repo, &["mv", "old", "new"]);
+        let (files, _) = files(repo);
+        let renamed = files.iter().find(|file| file.path == "new").unwrap();
+        assert_eq!(renamed.previous.as_deref(), Some("old"));
+        let diff = read_changes(repo, ChangesWork::File(renamed.clone()), 0).diff;
+        let text = diff.join("\n");
+        assert!(text.contains("rename from old"), "{text}");
+        assert!(!text.contains("-one"), "{text}");
+    }
+
+    #[test]
+    fn diff_errors_are_shown() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = ChangedFile {
+            status: ".M".into(),
+            path: "file".into(),
+            previous: None,
+            untracked: false,
+        };
+        let diff = read_changes(temp.path(), ChangesWork::File(file), 0).diff;
+        assert!(diff[0].starts_with("Cannot read diff:"), "{diff:?}");
+    }
 }

@@ -603,6 +603,12 @@ const REMOTE_BRANCH: &[Spec] = &[
         false,
     ),
     git_op(
+        "Create worktree with a new branch tracking this remote branch",
+        &["worktree", "add", "--track", "-b", "$word", "--", "$rest", "$ref"],
+        Some("New branch name followed by the worktree directory"),
+        false,
+    ),
+    git_op(
         "Merge remote branch into current branch",
         &["merge", "--no-edit", "--", "$ref"],
         None,
@@ -628,6 +634,12 @@ const COMMIT: &[Spec] = &[
         &["checkout", "--detach", "$ref"],
         None,
         true,
+    ),
+    git_op(
+        "Create worktree at this commit (detached HEAD)",
+        &["worktree", "add", "--detach", "--", "$value", "$ref"],
+        Some("New worktree directory"),
+        false,
     ),
     special(
         "Copy commit subject",
@@ -896,6 +908,18 @@ const WORKTREE: &[Spec] = &[
         &["worktree", "remove", "--", "$ref"],
         None,
         true,
+    ),
+    git_op(
+        "Force remove worktree (discards its uncommitted changes)",
+        &["worktree", "remove", "--force", "--", "$ref"],
+        None,
+        true,
+    ),
+    git_op(
+        "Prune records of worktrees whose directory is gone",
+        &["worktree", "prune", "--verbose"],
+        None,
+        false,
     ),
 ];
 

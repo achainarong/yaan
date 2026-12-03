@@ -1308,6 +1308,14 @@ impl Repository {
 
     /// Load previews deferred while the selection moved.
     pub fn tick_previews(&mut self) {
+        if let Some(blame) = &mut self.blame
+            && let Err((error, closed)) = blame.tick()
+        {
+            if closed {
+                self.blame = None;
+            }
+            self.message = Some((error, Color::Yellow));
+        }
         self.tick_stage();
         self.tick_refresh();
         self.tick_diff();
@@ -1341,6 +1349,7 @@ impl Repository {
             || self.stage_job.is_some()
             || self.refresh_job.is_some()
             || self.diff_job.is_some()
+            || self.blame.as_ref().is_some_and(crate::blame::Blame::pending)
     }
 
     pub fn tick_command_log(&mut self) {
@@ -3206,13 +3215,8 @@ impl Repository {
     }
 
     fn open_blame(&mut self, revision: Option<&str>, path: &str) {
-        match crate::blame::Blame::open(&self.root, revision, path) {
-            Ok(blame) => {
-                self.blame = Some(blame);
-                self.message = None;
-            }
-            Err(error) => self.message = Some((error.to_string(), Color::Yellow)),
-        }
+        self.blame = Some(crate::blame::Blame::open(&self.root, revision, path));
+        self.message = None;
     }
 
     fn open_historical_patch(&mut self, item: &Item) {

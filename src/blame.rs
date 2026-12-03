@@ -6,6 +6,8 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
 };
 
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
@@ -14,7 +16,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{List, ListItem, Paragraph},
+    widgets::{List, ListItem, ListState, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -57,9 +59,14 @@ struct Version {
 
 pub struct Blame {
     root: PathBuf,
-    /// The current version last; Enter pushes an older one.
+    /// The current version last; Enter pushes an older one. Empty until
+    /// the first blame has been read.
     versions: Vec<Version>,
+    /// A version being read on another thread, and what it is of.
+    loading: Option<(String, Receiver<io::Result<Version>>)>,
     preview: HashMap<String, String>,
+    /// The commit summary being read on another thread.
+    preview_job: Option<(String, Receiver<String>)>,
     offset: u16,
     search: Option<(String, bool)>,
     area: Rect,
@@ -71,24 +78,76 @@ pub enum Action {
 }
 
 impl Blame {
-    pub fn open(root: &Path, revision: Option<&str>, path: &str) -> io::Result<Self> {
-        let version = Version::load(root, revision, path, None)?;
-        Ok(Self {
+    /// Start blaming `path`; `Git blame` runs on another thread and the view
+    /// shows that it is loading until `tick` receives the result.
+    pub fn open(root: &Path, revision: Option<&str>, path: &str) -> Self {
+        let mut blame = Self {
             root: root.to_owned(),
-            versions: vec![version],
+            versions: Vec::new(),
+            loading: None,
             preview: HashMap::new(),
+            preview_job: None,
             offset: 0,
             search: None,
             area: Rect::default(),
-        })
+        };
+        blame.load(revision.map(str::to_owned), path.to_owned(), None);
+        blame
     }
 
-    fn version(&self) -> &Version {
-        self.versions.last().expect("a blame has a version")
+    fn load(&mut self, revision: Option<String>, path: String, line: Option<usize>) {
+        let (sender, receiver) = mpsc::channel();
+        let root = self.root.clone();
+        let what = path.clone();
+        thread::spawn(move || {
+            let _ = sender.send(Version::load(&root, revision.as_deref(), &path, line));
+        });
+        self.loading = Some((what, receiver));
     }
 
-    fn version_mut(&mut self) -> &mut Version {
-        self.versions.last_mut().expect("a blame has a version")
+    /// A Git read is running.
+    pub fn pending(&self) -> bool {
+        self.loading.is_some() || self.preview_job.is_some()
+    }
+
+    /// Take finished reads. `Err` carries a message to show; when the
+    /// first blame fails there is nothing to show, and `closed` is set.
+    pub fn tick(&mut self) -> Result<(), (String, bool)> {
+        if let Some((commit, receiver)) = &self.preview_job {
+            match receiver.try_recv() {
+                Ok(text) => {
+                    self.preview.insert(commit.clone(), text);
+                    self.preview_job = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.preview_job = None,
+            }
+        }
+        let Some((_, receiver)) = &self.loading else {
+            return Ok(());
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Disconnected) => Err(io::Error::other("The blame stopped")),
+        };
+        self.loading = None;
+        match result {
+            Ok(version) => {
+                self.versions.push(version);
+                self.offset = 0;
+                Ok(())
+            }
+            Err(error) => Err((error.to_string(), self.versions.is_empty())),
+        }
+    }
+
+    fn version(&self) -> Option<&Version> {
+        self.versions.last()
+    }
+
+    fn version_mut(&mut self) -> Option<&mut Version> {
+        self.versions.last_mut()
     }
 
     pub fn typing(&self) -> bool {
@@ -96,7 +155,7 @@ impl Blame {
     }
 
     fn selected(&self) -> Option<&Row> {
-        let version = self.version();
+        let version = self.version()?;
         version.rows.get(version.nav.state.selected()?)
     }
 
@@ -108,7 +167,9 @@ impl Blame {
         if query.is_empty() {
             return Vec::new();
         }
-        let version = self.version();
+        let Some(version) = self.version() else {
+            return Vec::new();
+        };
         version
             .rows
             .iter()
@@ -125,7 +186,9 @@ impl Blame {
 
     fn jump(&mut self, forward: bool, here: bool) {
         let matches = self.matches();
-        let version = self.version_mut();
+        let Some(version) = self.version_mut() else {
+            return;
+        };
         let selected = version.nav.state.selected().unwrap_or_default();
         let target = if forward {
             matches
@@ -148,7 +211,12 @@ impl Blame {
     /// Blame the selected line's previous version: the file as it was
     /// before the commit that last changed the line.
     fn step_back(&mut self) -> io::Result<()> {
-        let version = self.version();
+        if self.loading.is_some() {
+            return Err(io::Error::other("Still reading the blame"));
+        }
+        let version = self
+            .version()
+            .ok_or_else(|| io::Error::other("Still reading the blame"))?;
         let row = self
             .selected()
             .ok_or_else(|| io::Error::other("No line selected"))?;
@@ -161,15 +229,15 @@ impl Blame {
             .and_then(|commit| commit.previous.clone())
             .ok_or_else(|| io::Error::other("The line was added in this commit"))?;
         let origin = row.origin;
-        let older = Version::load(&self.root, Some(&parent), &path, Some(origin))?;
-        self.versions.push(older);
-        self.offset = 0;
+        self.load(Some(parent), path, Some(origin));
         Ok(())
     }
 
     pub fn mouse(&mut self, event: MouseEvent) {
         let area = self.area;
-        let version = self.version_mut();
+        let Some(version) = self.version_mut() else {
+            return;
+        };
         let len = version.rows.len();
         if crate::list_mouse(&mut version.nav, area, len, event) == crate::ListMouse::Moved {
             self.offset = 0;
@@ -178,6 +246,16 @@ impl Blame {
 
     /// Returns an error message to show, or whether to close.
     pub fn handle(&mut self, key: KeyEvent) -> Result<Action, String> {
+        if self.versions.is_empty() {
+            // Only closing works before the blame is read.
+            return Ok(
+                if key.code == KeyCode::Esc || typed_character(key) == Some('q') {
+                    Action::Close
+                } else {
+                    Action::Stay
+                },
+            );
+        }
         if let Some((query, typing @ true)) = &mut self.search {
             match key.code {
                 KeyCode::Esc => self.search = None,
@@ -203,13 +281,19 @@ impl Blame {
                 return Ok(Action::Stay);
             }
             (_, Some(ch @ ('n' | 'N'))) if self.search.is_some() => {
-                let count = self.version_mut().nav.count.take().unwrap_or(1).min(1000);
+                let count = self
+                    .version_mut()
+                    .and_then(|version| version.nav.count.take())
+                    .unwrap_or(1)
+                    .min(1000);
                 for _ in 0..count {
                     self.jump(ch == 'n', false);
                 }
                 return Ok(Action::Stay);
             }
             (KeyCode::Esc, _) if self.search.take().is_some() => return Ok(Action::Stay),
+            // Esc stops reading an older version first.
+            (KeyCode::Esc, _) if self.loading.take().is_some() => return Ok(Action::Stay),
             (KeyCode::Esc, _) | (_, Some('q')) => {
                 if self.versions.len() > 1 {
                     self.versions.pop();
@@ -236,7 +320,9 @@ impl Blame {
             }
             _ => {}
         }
-        let version = self.version_mut();
+        let Some(version) = self.version_mut() else {
+            return Ok(Action::Stay);
+        };
         let previous = version.nav.state.selected();
         let len = version.rows.len();
         version.nav.handle(key, len);
@@ -246,6 +332,7 @@ impl Blame {
         Ok(Action::Stay)
     }
 
+    /// The commit's summary, read on another thread the first time.
     fn commit_preview(&mut self, commit: &str) -> String {
         if commit == UNCOMMITTED {
             return "Not committed yet".into();
@@ -253,27 +340,20 @@ impl Blame {
         if let Some(text) = self.preview.get(commit) {
             return text.clone();
         }
-        let text = git::text(
-            &self.root,
-            [
-                "show",
-                "--shortstat",
-                "--no-color",
-                "--no-show-signature",
-                "--date=format:%Y-%m-%d %H:%M",
-                "--format=%h · %an · %ad%n%n%B",
-                commit,
-                "--",
-            ],
-        )
-        .unwrap_or_else(|error| error.to_string());
-        // One blank line at most between the header, message, and stats.
-        let mut text = text.trim_end().to_owned();
-        while text.contains("\n\n\n") {
-            text = text.replace("\n\n\n", "\n\n");
+        if self
+            .preview_job
+            .as_ref()
+            .is_none_or(|(job, _)| job != commit)
+        {
+            let (sender, receiver) = mpsc::channel();
+            let root = self.root.clone();
+            let target = commit.to_owned();
+            thread::spawn(move || {
+                let _ = sender.send(read_commit(&root, &target));
+            });
+            self.preview_job = Some((commit.to_owned(), receiver));
         }
-        self.preview.insert(commit.to_owned(), text.clone());
-        text
+        "Loading…".into()
     }
 
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
@@ -290,7 +370,26 @@ impl Blame {
             .as_ref()
             .map(|(query, _)| query.to_lowercase())
             .filter(|query| !query.is_empty());
-        let version = self.version();
+        let Some(version) = self.version() else {
+            let what = self
+                .loading
+                .as_ref()
+                .map_or_else(String::new, |(path, _)| git::label(path));
+            frame.render_widget(
+                Paragraph::new("Loading…").block(
+                    theme
+                        .block()
+                        .title(format!("Blame {what}"))
+                        .border_style(theme.active_border),
+                ),
+                body,
+            );
+            frame.render_widget(
+                Line::styled("Esc close", theme.options_text),
+                footer,
+            );
+            return;
+        };
         let author_width = version
             .commits
             .values()
@@ -311,10 +410,14 @@ impl Blame {
         } else {
             previous
         };
+        // Only the rows on screen are built: a long file would otherwise
+        // be formatted and colored in full on every frame.
         let items: Vec<_> = version
             .rows
             .iter()
             .enumerate()
+            .skip(top)
+            .take(rows)
             .map(|(index, row)| {
                 let first = last_commit != Some(&row.commit) || index == top;
                 last_commit = Some(&row.commit);
@@ -358,12 +461,17 @@ impl Blame {
             None => String::new(),
         };
         let mut title = format!(
-            "Blame {}{where_}{}",
+            "Blame {}{where_}{}{}",
             git::label(&version.path),
             if self.versions.len() > 1 {
                 format!(" · {} back", self.versions.len() - 1)
             } else {
                 String::new()
+            },
+            if self.loading.is_some() {
+                " · reading the older version (Esc stops)"
+            } else {
+                ""
             }
         );
         if let Some((query, typing)) = &self.search {
@@ -378,9 +486,12 @@ impl Blame {
             .highlight_style(theme.selected_line);
         self.area = list_area;
         let commit = self.selected().map(|row| row.commit.clone());
-        let version = self.version_mut();
-        version.nav.set_page(list_area.height);
-        frame.render_stateful_widget(list, list_area, &mut version.nav.state);
+        if let Some(version) = self.version_mut() {
+            version.nav.set_page(list_area.height);
+            *version.nav.state.offset_mut() = top;
+            let mut shown = ListState::default().with_selected(Some(selected - top));
+            frame.render_stateful_widget(list, list_area, &mut shown);
+        }
         let preview = commit
             .map(|commit| self.commit_preview(&commit))
             .unwrap_or_default();
@@ -413,6 +524,29 @@ impl Blame {
             footer,
         );
     }
+}
+
+fn read_commit(root: &Path, commit: &str) -> String {
+    let text = git::text(
+        root,
+        [
+            "show",
+            "--shortstat",
+            "--no-color",
+            "--no-show-signature",
+            "--date=format:%Y-%m-%d %H:%M",
+            "--format=%h · %an · %ad%n%n%B",
+            commit,
+            "--",
+        ],
+    )
+    .unwrap_or_else(|error| error.to_string());
+    // One blank line at most between the header, message, and stats.
+    let mut text = text.trim_end().to_owned();
+    while text.contains("\n\n\n") {
+        text = text.replace("\n\n\n", "\n\n");
+    }
+    text
 }
 
 impl Version {
@@ -552,6 +686,15 @@ fn color_for(commit: &str) -> Color {
 mod tests {
     use super::*;
 
+    /// Wait for the background read to finish.
+    fn settle(blame: &mut Blame) -> Result<(), (String, bool)> {
+        while blame.loading.is_some() {
+            blame.tick()?;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
     #[test]
     fn parses_porcelain_and_follows_previous_versions() {
         let temp = tempfile::tempdir().unwrap();
@@ -572,21 +715,66 @@ mod tests {
         git::commit(root, "second").unwrap();
         std::fs::write(root.join("file"), "one\nTWO\nthree\nlocal\n").unwrap();
 
-        let mut blame = Blame::open(root, None, "file").unwrap();
-        let version = blame.version();
+        let mut blame = Blame::open(root, None, "file");
+        settle(&mut blame).unwrap();
+        let version = blame.version().unwrap();
         assert_eq!(version.rows.len(), 4);
         assert_eq!(version.rows[3].commit, UNCOMMITTED);
         let second = &version.rows[1].commit;
         assert_eq!(version.commits[second].summary, "second");
         assert_eq!(version.commits[second].author, "Blame Test");
         // Line 2 was "two" before the second commit changed it.
-        blame.version_mut().nav.select(1, 4);
+        blame.version_mut().unwrap().nav.select(1, 4);
         blame.step_back().unwrap();
-        let older = blame.version();
+        settle(&mut blame).unwrap();
+        let older = blame.version().unwrap();
         assert_eq!(older.rows.len(), 2);
         assert_eq!(older.rows[1].text, "two");
         assert_eq!(older.nav.state.selected(), Some(1));
         assert_eq!(date(0), "1970-01-01");
         assert_eq!(date(1_700_000_000), "2023-11-14");
+    }
+
+    #[test]
+    fn a_failed_first_blame_closes_the_view() {
+        let temp = tempfile::tempdir().unwrap();
+        git::output(temp.path(), ["init", "-q"]).unwrap();
+        let mut blame = Blame::open(temp.path(), None, "missing");
+        let (_, closed) = settle(&mut blame).unwrap_err();
+        assert!(closed);
+    }
+
+    #[test]
+    fn draws_only_the_rows_on_screen() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        git::output(root, ["init", "-q"]).unwrap();
+        let text: String = (0..5000).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(root.join("file"), text).unwrap();
+        for args in [
+            ["config", "user.name", "Blame Test"].as_slice(),
+            &["config", "user.email", "blame@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+            &["add", "file"],
+        ] {
+            git::output(root, args).unwrap();
+        }
+        git::commit(root, "lines").unwrap();
+        let mut blame = Blame::open(root, None, "file");
+        settle(&mut blame).unwrap();
+        blame.version_mut().unwrap().nav.select(4000, 5000);
+        let backend = ratatui::backend::TestBackend::new(80, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| blame.draw(frame, frame.area())).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("line 4000"), "the selected line is shown");
+        let top = blame.version().unwrap().nav.state.offset();
+        assert!(top <= 4000 && 4000 < top + 30, "offset {top}");
     }
 }

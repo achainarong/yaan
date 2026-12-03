@@ -453,6 +453,7 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         let mut fetch_interval = 0;
         let mut refresh_interval = Duration::ZERO;
         let mut next_refresh = Instant::now();
+        let mut last_draw: Option<Instant> = None;
         loop {
             let active_config = repository
                 .as_ref()
@@ -491,16 +492,24 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                     dashboard.refresh_if_idle();
                 }
             }
-            terminal.draw(|frame| {
-                if let Some(repository) = &mut repository {
-                    repository.draw(frame);
-                } else if let Some(dashboard) = &mut dashboard {
-                    dashboard.draw(frame);
-                }
-                if let Some(settings) = &mut settings {
-                    settings.draw(frame);
-                }
-            })?;
+            // With more input already queued (a held key, a wheel burst),
+            // handle it before drawing, so the screen keeps up and stops
+            // when the keys stop. A frame still goes out every 50 ms.
+            let behind = event::poll(Duration::ZERO)?
+                && last_draw.is_some_and(|at| at.elapsed() < Duration::from_millis(50));
+            if !behind {
+                terminal.draw(|frame| {
+                    if let Some(repository) = &mut repository {
+                        repository.draw(frame);
+                    } else if let Some(dashboard) = &mut dashboard {
+                        dashboard.draw(frame);
+                    }
+                    if let Some(settings) = &mut settings {
+                        settings.draw(frame);
+                    }
+                })?;
+                last_draw = Some(Instant::now());
+            }
 
             let busy = dashboard.as_ref().is_some_and(dashboard::Dashboard::busy);
             let scanning = repository.is_none()
