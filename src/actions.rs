@@ -59,6 +59,9 @@ pub enum Operation {
     RebaseFromMark,
     FilterHistory,
     FilterAuthor { selected: bool },
+    FilterMessage,
+    FilterDate,
+    EditRebasePlan,
     ClearHistoryFilter,
     ContinueAfterConflicts(git::Operation),
     Squash { fixup: bool },
@@ -307,6 +310,15 @@ const GENERAL: &[Spec] = &[
         true,
     ),
     git_op("Abort rebase", &["rebase", "--abort"], None, true),
+    special(
+        "Edit the remaining rebase steps",
+        Operation::EditRebasePlan,
+        None,
+        false,
+    ),
+    git_op("Continue git am", &["am", "--continue"], None, false),
+    git_op("Skip current git am patch", &["am", "--skip"], None, true),
+    git_op("Abort git am", &["am", "--abort"], None, true),
     git_op("Continue merge", &["merge", "--continue"], None, false),
     git_op("Abort merge", &["merge", "--abort"], None, true),
     git_op(
@@ -1352,6 +1364,18 @@ impl Actions {
             "Enter author to filter history",
             Operation::FilterAuthor { selected: false },
             Some("Author name, email, or Git pattern"),
+            false,
+        ));
+        menu.menu.specs.push(special(
+            "Enter text to filter history by message",
+            Operation::FilterMessage,
+            Some("Text or Git pattern in the message (case ignored)"),
+            false,
+        ));
+        menu.menu.specs.push(special(
+            "Enter dates to filter history",
+            Operation::FilterDate,
+            Some("since..until, since.., or ..until (e.g. 2026-01-01.., 2 weeks ago..)"),
             false,
         ));
         if active {

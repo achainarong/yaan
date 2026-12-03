@@ -193,6 +193,9 @@ pub struct Item {
     /// The row drawn with colors, when it has more than plain text (a
     /// branch's upstream); `label` stays its text for filtering.
     spans: Vec<ratatui::text::Span<'static>>,
+    /// A pending step of a stopped rebase, listed above the commits: its
+    /// position among the todo's instructions.
+    pub step: Option<usize>,
 }
 
 impl Item {
@@ -209,6 +212,7 @@ impl Item {
             revision: None,
             label: String::new(),
             followed_paths: Vec::new(),
+            step: None,
             spans: Vec::new(),
         })
     }
@@ -223,14 +227,73 @@ struct FileComparison {
 #[derive(Clone)]
 pub enum HistoryFilter {
     Path(PathBuf),
-    Author { pattern: String, literal: bool },
+    Author {
+        pattern: String,
+        literal: bool,
+    },
+    /// Commits whose message matches a Git pattern, ignoring case.
+    Message(String),
+    /// Commits made in a date range; either end may be open. Git reads the
+    /// dates (`--since`, `--until`), so `2 weeks ago` works too.
+    Date {
+        since: Option<String>,
+        until: Option<String>,
+    },
 }
 
 impl HistoryFilter {
     pub fn path(&self) -> Option<&Path> {
         match self {
             Self::Path(path) => Some(path),
-            Self::Author { .. } => None,
+            _ => None,
+        }
+    }
+
+    /// Read `since..until`, `since..`, `..until`, or a lone `since`.
+    pub fn date(input: &str) -> Option<Self> {
+        let (since, until) = input.split_once("..").unwrap_or((input, ""));
+        let end = |text: &str| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
+        let (since, until) = (end(since), end(until));
+        (since.is_some() || until.is_some()).then_some(Self::Date { since, until })
+    }
+
+    /// The `git log` options that select the matching commits.
+    pub fn log_args(&self) -> Vec<String> {
+        match self {
+            Self::Path(_) => Vec::new(),
+            Self::Author { pattern, literal } => {
+                let mut args = Vec::new();
+                if *literal {
+                    args.push("--fixed-strings".to_owned());
+                }
+                args.push(format!("--author={pattern}"));
+                args
+            }
+            Self::Message(pattern) => {
+                vec!["--regexp-ignore-case".into(), format!("--grep={pattern}")]
+            }
+            Self::Date { since, until } => since
+                .iter()
+                .map(|since| format!("--since={since}"))
+                .chain(until.iter().map(|until| format!("--until={until}")))
+                .collect(),
+        }
+    }
+
+    /// The window title's note, e.g. `author: Ana`.
+    pub fn title(&self) -> String {
+        match self {
+            Self::Path(path) => format!("history: {}", git::label(&path.to_string_lossy())),
+            Self::Author { pattern, .. } => format!("author: {}", git::label(pattern)),
+            Self::Message(pattern) => format!("message: {}", git::label(pattern)),
+            Self::Date { since, until } => match (since, until) {
+                (Some(since), Some(until)) => {
+                    format!("dates: {} .. {}", git::label(since), git::label(until))
+                }
+                (Some(since), None) => format!("since: {}", git::label(since)),
+                (None, Some(until)) => format!("until: {}", git::label(until)),
+                (None, None) => String::new(),
+            },
         }
     }
 }
@@ -1593,6 +1656,7 @@ fn divergent_commits(
                 revision: None,
                 label: format!("{arrow} {}", git::label(label)),
                 followed_paths: Vec::new(),
+                step: None,
                 spans: Vec::new(),
             })
         }));
@@ -1717,6 +1781,7 @@ pub(crate) fn load(
                         revision: None,
                         label,
                         followed_paths: Vec::new(),
+                        step: None,
                         spans,
                     })
                 })
@@ -1754,12 +1819,9 @@ pub(crate) fn load(
                     && !filter.as_os_str().as_encoded_bytes().ends_with(b"/")
             });
             if view.commit_list()
-                && let Some(HistoryFilter::Author { pattern, literal }) = filter
+                && let Some(filter) = filter
             {
-                if *literal {
-                    command.arg("--fixed-strings");
-                }
-                command.arg(format!("--author={pattern}"));
+                command.args(filter.log_args());
             }
             if matches!(view, View::Commits | View::SubCommits) {
                 if follow.is_some() {
@@ -1895,6 +1957,7 @@ pub(crate) fn load(
                         revision: None,
                         label,
                         followed_paths: Vec::new(),
+                        step: None,
                         spans,
                     })
                 })
@@ -1916,6 +1979,7 @@ pub(crate) fn load(
                 revision: None,
                 label: git::label(name),
                 followed_paths: Vec::new(),
+                step: None,
                 spans: Vec::new(),
             })
             .collect(),
@@ -1933,6 +1997,7 @@ pub(crate) fn load(
                         revision: None,
                         label: git::label(id),
                         followed_paths: Vec::new(),
+                        step: None,
                         spans: Vec::new(),
                     })
                 })
@@ -1961,6 +2026,7 @@ pub(crate) fn load(
                             revision: None,
                             label: git::label(id),
                             followed_paths: Vec::new(),
+                            step: None,
                             spans: Vec::new(),
                         })
                 })
@@ -1979,8 +2045,9 @@ fn rebase_steps(path: &Path) -> Vec<Item> {
     }
     let mut items: Vec<_> = todo
         .into_iter()
+        .enumerate()
         .rev()
-        .map(|(action, id, rest)| {
+        .map(|(step, (action, id, rest))| {
             let short = id.get(..id.len().min(8)).unwrap_or(&id).to_owned();
             Item {
                 id: if id.is_empty() {
@@ -1993,6 +2060,7 @@ fn rebase_steps(path: &Path) -> Vec<Item> {
                 revision: None,
                 label: format!("  {action:<6} {short} {}", git::label(&rest)),
                 followed_paths: Vec::new(),
+                step: Some(step),
                 spans: Vec::new(),
             }
         })
@@ -2148,6 +2216,7 @@ fn followed_history(output: &[u8], filter: &Path, remotes: &[String]) -> Vec<Ite
             label,
             followed_paths,
             spans,
+            step: None,
         });
     }
     if directory {
@@ -2219,6 +2288,7 @@ fn commit_files(path: &Path, revision: &str, base: Option<&str>) -> io::Result<V
             revision: Some(revision.into()),
             label: format!("{}  {}", String::from_utf8_lossy(status), git::label(file)),
             followed_paths: Vec::new(),
+            step: None,
             spans: Vec::new(),
         });
     }
@@ -2232,6 +2302,25 @@ fn raw_text<const N: usize>(path: &Path, args: [&str; N]) -> io::Result<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn date_filters_read_ranges_and_open_ends() {
+        let args = |input: &str| HistoryFilter::date(input).map(|filter| filter.log_args());
+        assert_eq!(
+            args("2026-01-01..2026-06-30"),
+            Some(vec![
+                "--since=2026-01-01".into(),
+                "--until=2026-06-30".into()
+            ])
+        );
+        assert_eq!(
+            args("2 weeks ago.."),
+            Some(vec!["--since=2 weeks ago".into()])
+        );
+        assert_eq!(args("..yesterday"), Some(vec!["--until=yesterday".into()]));
+        assert_eq!(args("monday"), Some(vec!["--since=monday".into()]));
+        assert!(args(" .. ").is_none());
+    }
 
     #[test]
     fn followed_history_keeps_rename_paths_with_tabs_and_newlines() {

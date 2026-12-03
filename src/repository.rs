@@ -1435,7 +1435,46 @@ impl Repository {
     /// Space checks out a branch, commit, or tag, or applies a stash; in the
     /// stash, `g` pops, `d` drops, and `s` creates a stash. Returns whether
     /// the key was used.
+    /// The pending rebase step selected in the commits, as its position in
+    /// the todo and the commit it names.
+    fn selected_step(&self) -> Option<(usize, String)> {
+        let item = self.active_panel()?.selected()?;
+        Some((item.step?, item.name.clone()))
+    }
+
+    /// LazyGit's keys on a stopped rebase's pending steps: change what a
+    /// step does, or move it, through `git rebase --edit-todo`.
+    fn step_shortcut(&mut self, key: KeyEvent) -> bool {
+        let Some((step, id)) = self.selected_step() else {
+            return false;
+        };
+        let change = if control(key, 'j') {
+            "down"
+        } else if control(key, 'k') {
+            "up"
+        } else {
+            match typed_character(key) {
+                Some('p') => "pick",
+                Some('s') => "squash",
+                Some('f') => "fixup",
+                Some('e') => "edit",
+                Some('d') => "drop",
+                _ => return false,
+            }
+        };
+        let result = rebase::edit_step(&self.root, step, &id, change).and_then(|mut command| {
+            self.command_log
+                .run_git(&mut command, &format!("Rebase step: {change}"))
+                .map(drop)
+        });
+        self.finish(result, "Rebase plan updated");
+        true
+    }
+
     fn panel_shortcut(&mut self, view: View, key: KeyEvent) -> bool {
+        if view == View::Commits && self.step_shortcut(key) {
+            return true;
+        }
         if view == View::Commits {
             let label = if control(key, 'j') {
                 Some("Move selected commits down")
@@ -1741,6 +1780,21 @@ impl Repository {
                     literal: selected,
                 });
             }
+            Operation::FilterMessage => {
+                let pattern = request.value.trim();
+                if pattern.is_empty() {
+                    return Err(io::Error::other(
+                        "Enter text or a Git pattern to search for",
+                    ));
+                }
+                self.set_history_filter(HistoryFilter::Message(pattern.to_owned()));
+            }
+            Operation::FilterDate => {
+                let filter = HistoryFilter::date(&request.value).ok_or_else(|| {
+                    io::Error::other("Enter a date range, e.g. 2026-01-01..2026-06-30")
+                })?;
+                self.set_history_filter(filter);
+            }
             Operation::ClearHistoryFilter => {
                 self.history_filter = None;
             }
@@ -1902,6 +1956,10 @@ impl Repository {
                 };
                 let label = "Rebase command finished";
                 self.foreground = Some((rebase::interactive(&self.root, base)?, label.into()));
+            }
+            Operation::EditRebasePlan => {
+                let label = "Rebase plan saved";
+                self.foreground = Some((rebase::edit_plan(&self.root)?, label.into()));
             }
             Operation::AbortMergeToUpstream => {
                 if git::operation(&self.root) != Some(git::Operation::Merge) {
@@ -2973,6 +3031,11 @@ impl Repository {
         {
             command.env("GIT_PAGER", pager);
         }
+        // Git's default `LESS=FRX` quits at once when the diff fits on one
+        // screen, and yaan's redraw then hides it: keep less open until `q`.
+        if std::env::var_os("LESS").is_none() {
+            command.env("LESS", "R");
+        }
         if self.side == DiffSide::Staged {
             command.arg("--cached");
         }
@@ -3017,7 +3080,6 @@ impl Repository {
     }
 
     fn change_diff_options(&mut self, key: KeyEvent) -> bool {
-        let options = &mut self.diff_options;
         // `Ctrl+W` is Vim's window prefix here, so whitespace is Alt+W (on
         // macOS, Option+W types `∑`).
         let whitespace = (key.code == KeyCode::Char('w') && key.modifiers == KeyModifiers::ALT)
@@ -3025,6 +3087,15 @@ impl Repository {
         // Alt+Z wraps long lines, as in VS Code (Option+Z types `Ω`).
         let wrap = (key.code == KeyCode::Char('z') && key.modifiers == KeyModifiers::ALT)
             || typed_character(key) == Some('Ω');
+        // `F` shows whole files, except in the commits window, where it is
+        // LazyGit's fixup commit; Alt+F works there too (Option+F types `ƒ`).
+        let in_commits = self
+            .active_panel()
+            .is_some_and(|panel| panel.item_view() == View::Commits);
+        let options = &mut self.diff_options;
+        let full_file = (key.code == KeyCode::Char('f') && key.modifiers == KeyModifiers::ALT)
+            || typed_character(key) == Some('ƒ')
+            || (typed_character(key) == Some('F') && !in_commits);
         if wrap {
             let label = if git::toggle_wrap_diffs() {
                 "Wrapping long diff lines"
@@ -3042,7 +3113,18 @@ impl Repository {
                 "Showing whitespace changes in diffs"
             }
             .to_owned()
+        } else if full_file {
+            options.full_file = !options.full_file;
+            if options.full_file {
+                format!(
+                    "Showing whole files (up to {} lines around each change)",
+                    git::FULL_FILE_CONTEXT
+                )
+            } else {
+                "Showing only the changes in diffs".to_owned()
+            }
         } else if let Some(ch @ ('{' | '}')) = typed_character(key) {
+            options.full_file = false;
             let context = options.context.unwrap_or(3);
             let context = if ch == '}' {
                 context.saturating_add(1)
@@ -3572,6 +3654,8 @@ impl Repository {
             // LazyGit: `p` pulls and `P` pushes from anywhere except a commit's
             // file list, where `p` builds a patch.
             let label = match typed_character(key) {
+                // On a pending rebase step, `p` picks it (LazyGit).
+                Some('p') if self.selected_step().is_some() => None,
                 Some('p') => Some("Pull using Git config"),
                 Some('P') => Some("Push current branch to upstream"),
                 _ => None,
@@ -4196,14 +4280,7 @@ impl Repository {
         let filter = self
             .history_filter
             .as_ref()
-            .map_or_else(String::new, |filter| match filter {
-                HistoryFilter::Path(path) => {
-                    format!(" · history: {}", git::label(&path.to_string_lossy()))
-                }
-                HistoryFilter::Author { pattern, .. } => {
-                    format!(" · author: {}", git::label(pattern))
-                }
-            });
+            .map_or_else(String::new, |filter| format!(" · {}", filter.title()));
         let windows = self.windows_line();
         let room = usize::from(title.width).saturating_sub(windows.width() + 1);
         let running = self

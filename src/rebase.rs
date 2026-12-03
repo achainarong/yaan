@@ -50,6 +50,7 @@ pub fn interactive_onto(path: &Path, base: &str, onto: Option<&str>) -> io::Resu
     command.env_remove("YAAN_REBASE_EXEC");
     command.env_remove("YAAN_REBASE_SQUASH");
     command.env_remove("YAAN_REBASE_MOVE");
+    command.env_remove("YAAN_TODO_STEP");
     track_stack(&mut command)?;
     Ok(command)
 }
@@ -210,7 +211,8 @@ fn history_rebase(path: &Path, base: &str) -> io::Result<Command> {
         .env_remove("YAAN_REBASE_EXEC_AFTER")
         .env_remove("YAAN_REBASE_EXEC")
         .env_remove("YAAN_REBASE_SQUASH")
-        .env_remove("YAAN_REBASE_MOVE");
+        .env_remove("YAAN_REBASE_MOVE")
+        .env_remove("YAAN_TODO_STEP");
     track_stack(&mut command)?;
     Ok(command)
 }
@@ -257,25 +259,10 @@ fn contiguous_run(
     Ok(first..=last)
 }
 
-/// Refuse history edits whose rebase would have to recreate merges.
-fn require_linear(path: &Path, base: &str) -> io::Result<()> {
-    let range = if base == "--root" {
-        "HEAD".to_owned()
-    } else {
-        format!("{base}..HEAD")
-    };
-    let merges = git::text(path, ["rev-list", "--merges", "--count", &range, "--"])?;
-    if merges != "0" {
-        return Err(io::Error::other(
-            "This range contains merge commits; use interactive rebase instead",
-        ));
-    }
-    Ok(())
-}
-
 /// LazyGit's `s` and `f`: squash (keeping both messages) or fix up
 /// (keeping the older message) the selected commits into the commit just
-/// below them.
+/// below them. Merges above the selection are recreated with their own
+/// trees (see `replay_merge`), so their conflict resolutions survive.
 pub fn squash(path: &Path, commits: &[String], fixup: bool) -> io::Result<Command> {
     require_idle(path)?;
     branch(path)?;
@@ -294,7 +281,6 @@ pub fn squash(path: &Path, commits: &[String], fixup: bool) -> io::Result<Comman
     {
         return Err(io::Error::other("Merge commits cannot be squashed"));
     }
-    require_linear(path, base)?;
     let mut command = history_rebase(path, base)?;
     command
         .args(["--no-autosquash", "--autostash"])
@@ -344,7 +330,6 @@ pub fn move_commits(path: &Path, commits: &[String], down: bool) -> io::Result<C
         return Err(io::Error::other("Merge commits cannot be moved"));
     }
     let base = &history[oldest].1;
-    require_linear(path, base)?;
     let mut command = history_rebase(path, base)?;
     command
         .args(["--no-autosquash", "--autostash"])
@@ -740,9 +725,110 @@ pub fn replace_message(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Change one pending step of a stopped rebase: `pick`, `squash`,
+/// `fixup`, `edit`, or `drop` it, or move it `down` (older) or `up`
+/// (newer). `step` and `id` name it as `git::rebase_todo` listed it; if the
+/// plan changed since, nothing is changed.
+pub fn edit_step(path: &Path, step: usize, id: &str, change: &str) -> io::Result<Command> {
+    if git::operation(path) != Some(git::Operation::Rebase) {
+        return Err(io::Error::other("No rebase is in progress"));
+    }
+    let id = if id.is_empty() { "-" } else { id };
+    let mut command = git::command(path);
+    command
+        .args(["rebase", "--edit-todo"])
+        .env("GIT_SEQUENCE_EDITOR", helper("--internal-rebase-todo")?)
+        .env("YAAN_TODO_STEP", format!("{change} {step} {id}"));
+    Ok(command)
+}
+
+/// Open the plan editor on a stopped rebase's remaining steps.
+pub fn edit_plan(path: &Path) -> io::Result<Command> {
+    if git::operation(path) != Some(git::Operation::Rebase) || git::rebase_todo(path).is_empty() {
+        return Err(io::Error::other("No interactive rebase is stopped"));
+    }
+    let mut command = git::command(path);
+    command
+        .args(["rebase", "--edit-todo"])
+        .env("GIT_SEQUENCE_EDITOR", helper("--internal-rebase-todo")?)
+        .env("YAAN_TODO_STEP", "plan");
+    Ok(command)
+}
+
+fn change_step(lines: &mut [String], spec: &str) -> io::Result<()> {
+    let mut words = spec.split_whitespace();
+    let (Some(action), Some(step), Some(id)) = (words.next(), words.next(), words.next()) else {
+        return Err(io::Error::other("Invalid rebase step"));
+    };
+    let step: usize = step
+        .parse()
+        .map_err(|_| io::Error::other("Invalid rebase step"))?;
+    let steps: Vec<_> = (0..lines.len())
+        .filter(|&index| {
+            let line = lines[index].trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
+        .collect();
+    let index = steps
+        .get(step)
+        .copied()
+        // `--edit-todo` shows abbreviated hashes; the plan on disk has full ones.
+        .filter(|&index| {
+            id == "-"
+                || lines[index].split_whitespace().any(|field| {
+                    field.len() >= 4 && (id.starts_with(field) || field.starts_with(id))
+                })
+        })
+        .ok_or_else(|| io::Error::other("The rebase plan changed; refresh and try again"))?;
+    let movable = |line: &str| editable(line) || update_ref(line);
+    match action {
+        "down" | "up" => {
+            let other = if action == "down" {
+                step.checked_sub(1)
+            } else {
+                step.checked_add(1)
+            }
+            .and_then(|other| steps.get(other).copied())
+            .ok_or_else(|| io::Error::other("The step cannot move further"))?;
+            if !movable(&lines[index]) || !movable(&lines[other]) {
+                return Err(io::Error::other("Only commits and branch updates can move"));
+            }
+            lines.swap(index, other);
+        }
+        "pick" | "squash" | "fixup" | "edit" | "drop" if editable(&lines[index]) => {
+            change(&mut lines[index], action);
+        }
+        _ => {
+            return Err(io::Error::other(format!(
+                "A {} step cannot be changed to {action}",
+                lines[index].split_whitespace().next().unwrap_or_default()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn edit_todo(path: PathBuf) -> io::Result<()> {
     let todo = fs::read_to_string(&path)?;
     let mut lines: Vec<String> = todo.lines().map(str::to_owned).collect();
+    if let Ok(spec) = env::var("YAAN_TODO_STEP") {
+        // `git rebase --edit-todo`: change one step, or edit the plan, and
+        // nothing else.
+        if spec == "plan" {
+            let mut terminal = ratatui::try_init()?;
+            let result = run_editor(&mut terminal, &mut lines);
+            let restore = ratatui::try_restore();
+            result?;
+            restore?;
+        } else {
+            change_step(&mut lines, &spec)?;
+        }
+        let mut file = fs::File::create(path)?;
+        for line in lines {
+            writeln!(file, "{line}")?;
+        }
+        return Ok(());
+    }
     // Branches that shared the original tip are copies, not lower stack
     // boundaries. Keep them on the old history unless explicitly rebased.
     if let Some(last_commit) = lines.iter().rposition(|line| {
@@ -766,9 +852,14 @@ pub fn edit_todo(path: PathBuf) -> io::Result<()> {
             .next()
             .filter(|action| matches!(*action, "squash" | "fixup"))
             .ok_or_else(|| io::Error::other("Invalid squash request"))?;
-        change_todos(&mut lines, words, action)?;
+        let ids: Vec<_> = words.collect();
+        let span = squash_span(&lines, &ids)?;
+        change_todos(&mut lines, ids.iter().copied(), action)?;
+        replay_merges_after(&mut lines, *span.end())?;
     } else if let Ok(spec) = env::var("YAAN_REBASE_MOVE") {
+        let span = commit_span(&lines, spec.split_whitespace().skip(1))?;
         move_todos(&mut lines, &spec)?;
+        replay_merges_after(&mut lines, *span.end())?;
     } else if let Ok(targets) = env::var("YAAN_REBASE_EXEC_AFTER") {
         let command = env::var("YAAN_REBASE_EXEC")
             .map_err(|_| io::Error::other("No rebase command supplied"))?;
@@ -928,6 +1019,179 @@ fn todo_id(line: &str) -> Option<&str> {
     }
 }
 
+/// The todo lines naming `ids`, from the first to the last. Between them
+/// may only be picks and branch updates: a `label` or `reset` means a side
+/// branch starts inside the run, and moving or squashing would cut it off.
+fn commit_span<'a>(
+    lines: &[String],
+    ids: impl IntoIterator<Item = &'a str>,
+) -> io::Result<std::ops::RangeInclusive<usize>> {
+    let missing = || io::Error::other("Selected commits were not found in the rebase plan");
+    let positions = ids
+        .into_iter()
+        .map(|target| {
+            lines.iter().position(|line| {
+                todo_id(line).is_some_and(|id| id.len() >= 4 && target.starts_with(id))
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(missing)?;
+    let start = *positions.iter().min().ok_or_else(missing)?;
+    let end = *positions.iter().max().ok_or_else(missing)?;
+    require_plain(&lines[start..=end])?;
+    Ok(start..=end)
+}
+
+/// `commit_span` of the commits to squash, widened to the pick they squash
+/// into.
+fn squash_span(lines: &[String], ids: &[&str]) -> io::Result<std::ops::RangeInclusive<usize>> {
+    let span = commit_span(lines, ids.iter().copied())?;
+    let target = (0..*span.start())
+        .rev()
+        .find(|&index| !skippable(&lines[index]))
+        .filter(|&index| matches!(lines[index].split_whitespace().next(), Some("pick" | "p")))
+        .ok_or_else(|| {
+            io::Error::other(
+                "A side branch starts at the commit below the selection; use interactive rebase instead",
+            )
+        })?;
+    require_plain(&lines[target..=*span.end()])?;
+    Ok(target..=*span.end())
+}
+
+/// Blank lines, comments, and branch updates, which squashes and moves pass
+/// over.
+fn skippable(line: &str) -> bool {
+    let line = line.trim();
+    line.is_empty() || line.starts_with('#') || update_ref(line)
+}
+
+fn require_plain(lines: &[String]) -> io::Result<()> {
+    if lines.iter().all(|line| skippable(line) || editable(line)) {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "A side branch starts inside the selection; use interactive rebase instead",
+        ))
+    }
+}
+
+/// Recreate the merges after line `end` with `replay_merge` instead of
+/// merging again, which would bring back their conflicts.
+fn replay_merges_after(lines: &mut [String], end: usize) -> io::Result<()> {
+    let replay = helper("--internal-replay-merge")?;
+    for line in lines.iter_mut().skip(end + 1) {
+        let mut fields = line.split_whitespace();
+        if !matches!(fields.next(), Some("merge" | "m"))
+            || !matches!(fields.next(), Some("-C" | "-c"))
+        {
+            continue;
+        }
+        let Some(merge) = fields.next() else {
+            continue;
+        };
+        let labels: Vec<_> = fields.take_while(|field| !field.starts_with('#')).collect();
+        if labels.is_empty() {
+            continue;
+        }
+        *line = format!(
+            "exec {replay} {} {}",
+            shell_words::quote(merge),
+            shell_words::join(labels)
+        );
+    }
+    Ok(())
+}
+
+/// Recreate `merge` during a rebase, after a squash or move below it. Those
+/// leave every later tree as it was, so when each new parent has its
+/// original parent's tree, the merge keeps its own tree, message, and
+/// author, and with them any conflict resolution. Otherwise the `merge`
+/// line goes back to the top of the todo, and Git merges again.
+pub fn replay_merge(merge: &str, labels: &[String]) -> io::Result<()> {
+    let path = Path::new(".");
+    let tree = |revision: &str| {
+        git::text(
+            path,
+            ["rev-parse", "--verify", &format!("{revision}^{{tree}}")],
+        )
+    };
+    let original: Vec<String> = git::text(
+        path,
+        ["rev-list", "--parents", "--max-count=1", merge, "--"],
+    )?
+    .split_whitespace()
+    .skip(1)
+    .map(str::to_owned)
+    .collect();
+    let mut parents = vec![commit_id(path, "HEAD")?];
+    for label in labels {
+        parents.push(
+            commit_id(path, &format!("refs/rewritten/{label}"))
+                .or_else(|_| commit_id(path, label))?,
+        );
+    }
+    let unchanged = original.len() == parents.len()
+        && original
+            .iter()
+            .zip(&parents)
+            .all(|(old, new)| matches!((tree(old), tree(new)), (Ok(old), Ok(new)) if old == new));
+    if !unchanged {
+        let todo = git::text(
+            path,
+            ["rev-parse", "--git-path", "rebase-merge/git-rebase-todo"],
+        )?;
+        let rest = fs::read_to_string(&todo)?;
+        let mut line = vec!["merge".to_owned(), "-C".to_owned(), merge.to_owned()];
+        line.extend(labels.iter().cloned());
+        // Git reads the todo again after an `exec` that changed it.
+        fs::write(&todo, format!("{}\n{rest}", line.join(" ")))?;
+        return Ok(());
+    }
+    let identity = git::text(
+        path,
+        [
+            "show",
+            "--no-patch",
+            "--no-show-signature",
+            "--format=%an%x00%ae%x00%ad",
+            "--date=raw",
+            merge,
+        ],
+    )?;
+    let [name, email, date] = identity.splitn(3, '\0').collect::<Vec<_>>()[..] else {
+        return Err(io::Error::other("Could not read the merge's author"));
+    };
+    let message = git::output(
+        path,
+        [
+            "show",
+            "--no-patch",
+            "--no-show-signature",
+            "--format=%B",
+            merge,
+        ],
+    )?;
+    let mut file = tempfile::NamedTempFile::new()?;
+    file.write_all(&message)?;
+    let mut command = git::command(path);
+    command
+        .arg("commit-tree")
+        .arg(tree(merge)?)
+        .env("GIT_AUTHOR_NAME", name)
+        .env("GIT_AUTHOR_EMAIL", email)
+        .env("GIT_AUTHOR_DATE", date);
+    for parent in &parents {
+        command.args(["-p", parent]);
+    }
+    command.arg("-F").arg(file.path());
+    let commit = String::from_utf8_lossy(&git::checked(command.output()?)?)
+        .trim()
+        .to_owned();
+    git::output(path, ["checkout", "--quiet", "--detach", &commit])?;
+    Ok(())
+}
+
 /// `down <other> <ids>` moves the commit `other` (just older than the
 /// selection) to after it; `up <other> <ids>` moves `other` (just newer)
 /// before it. The todo lists oldest first.
@@ -1069,5 +1333,61 @@ fn run_editor(terminal: &mut ratatui::DefaultTerminal, lines: &mut Vec<String>) 
             };
             change(line, action);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn todo(text: &str) -> Vec<String> {
+        text.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn squash_and_move_recreate_later_merges_and_refuse_side_branch_starts() {
+        let lines = todo(
+            "label onto\nreset onto\npick 1111aaaa S1\nlabel side\nreset onto\n\
+             pick 2222bbbb B\npick 3333cccc C\nmerge -C 4444dddd side # M\npick 5555eeee D",
+        );
+        let span = squash_span(&lines, &["3333cccc00"]).unwrap();
+        assert_eq!(span, 5..=6);
+        let mut edited = lines.clone();
+        replay_merges_after(&mut edited, *span.end()).unwrap();
+        assert!(edited[7].starts_with("exec "));
+        assert!(edited[7].ends_with("--internal-replay-merge 4444dddd side"));
+        assert_eq!(edited[8], "pick 5555eeee D");
+
+        // A side branch starting at B: squashing C into B would cut it off.
+        let forked = todo("reset onto\npick 2222bbbb B\nlabel fork\npick 3333cccc C");
+        assert!(squash_span(&forked, &["3333cccc00"]).is_err());
+        assert!(commit_span(&forked, ["2222bbbb00", "3333cccc00"]).is_err());
+        // Branch updates in between are fine.
+        let stacked = todo("pick 2222bbbb B\nupdate-ref refs/heads/x\npick 3333cccc C");
+        assert_eq!(squash_span(&stacked, &["3333cccc00"]).unwrap(), 0..=2);
+    }
+
+    #[test]
+    fn pending_steps_change_or_move_and_stale_steps_are_refused() {
+        let mut lines = todo("pick aaaa1111 A\n# comment\n\npick bbbb2222 B\nexec make");
+        change_step(&mut lines, "fixup 1 bbbb2222ffff").unwrap();
+        assert_eq!(lines[3], "fixup bbbb2222 B");
+        change_step(&mut lines, "up 0 aaaa1111").unwrap();
+        assert_eq!(
+            (lines[0].as_str(), lines[3].as_str()),
+            ("fixup bbbb2222 B", "pick aaaa1111 A")
+        );
+        assert!(
+            change_step(&mut lines, "drop 1 bbbb2222").is_err(),
+            "stale id"
+        );
+        assert!(
+            change_step(&mut lines, "drop 2 -").is_err(),
+            "exec is not a commit"
+        );
+        assert!(
+            change_step(&mut lines, "up 2 -").is_err(),
+            "exec cannot move"
+        );
     }
 }

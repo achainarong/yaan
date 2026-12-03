@@ -23,8 +23,9 @@ Any window, unless a popup or a text field has the keys.
 | `p / P` | Pull / push the current branch |
 | `X` | During a merge: abort it, or abort and reset to the remote branch (? explains) |
 | `:` | Run a shell command (↑/↓ recall earlier ones) |
-| `Ctrl+S` | Filter history by path or author |
+| `Ctrl+S` | Filter history by path, author, message, or date |
 | `Alt+W` | Show or ignore whitespace changes in diffs |
+| `F` | Show the whole file around the changes in diffs (Alt+F in the commits window) |
 | `Alt+Z` | Wrap long diff lines (off at start) |
 | `{ / }` | Less / more diff context |
 | `Ctrl+R` | Refresh |
@@ -134,6 +135,7 @@ Window 4 (Alt+4): Commits and Reflog tabs.
 | `v` | Select a range of commits |
 | `s / f` | Squash / fix up into the commit below |
 | `Ctrl+J / Ctrl+K` | Move the commits down / up |
+| `s f d e p, Ctrl+J/K` | On a pending rebase step: squash, fixup, drop, edit, pick, or move it |
 | `S` | Apply the fixup commits above (autosquash) |
 | `r / R` | Reword / reword in the editor |
 | `d` | Drop |

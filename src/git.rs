@@ -281,6 +281,9 @@ pub fn preview(path: &Path) -> Result<String> {
     }
     let status = text(path, ["status", "-sb", "--no-ahead-behind"])?;
     preview.push_str(&format!("\nStatus\n{status}\n"));
+    if let Some(note) = operation_note(path) {
+        preview.push_str(&format!("\n{note}\n"));
+    }
     for (heading, revision) in [
         ("Unpushed commits", "@{u}..HEAD"),
         ("Recent commits", "HEAD"),
@@ -634,6 +637,88 @@ pub fn remotes(root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Why an operation stopped and what to do next, for the status window.
+/// Covers operations started outside yaan: Git's sequencer state says
+/// whether a rebase stopped at a conflict, an `edit`, a `break`, or a
+/// failed `exec`.
+pub fn operation_note(path: &Path) -> Option<String> {
+    let operation = operation(path)?;
+    let conflicts = text(path, ["diff", "--name-only", "--diff-filter=U"])
+        .map(|files| files.lines().count())
+        .unwrap_or_default();
+    let menu = "the m menu";
+    if conflicts > 0 {
+        let verb = operation
+            .continuation()
+            .map_or("continue", |(command, _)| command);
+        return Some(format!(
+            "{} stopped: {conflicts} conflicted file{}\n  Resolve them (Enter on a file), then continue {verb} from {menu}",
+            capitalized(operation.label()),
+            if conflicts == 1 { "" } else { "s" }
+        ));
+    }
+    if operation != Operation::Rebase {
+        return Some(format!(
+            "{}\n  Continue, skip, or abort it from {menu}",
+            capitalized(operation.label())
+        ));
+    }
+    let dir = git_dir(path)?;
+    if dir.join("rebase-apply").exists() {
+        return Some(format!(
+            "Rebase stopped (apply backend)\n  Continue, skip, or abort it from {menu}"
+        ));
+    }
+    let state = dir.join("rebase-merge");
+    let last = fs::read_to_string(state.join("done"))
+        .ok()?
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let mut words = last.split_whitespace();
+    let action = words.next().unwrap_or_default();
+    let rest = label(&words.collect::<Vec<_>>().join(" "));
+    let (why, next) = match action {
+        _ if state.join("amend").exists() => (
+            format!("Rebase stopped to edit {rest}"),
+            "Change files and amend (A on the commit) or add commits, then continue",
+        ),
+        "break" | "b" => (
+            "Rebase stopped at a break".to_owned(),
+            "Look around, then continue",
+        ),
+        "exec" | "x" => (
+            format!("Rebase stopped: exec failed: {rest}"),
+            "Fix the cause, then continue (the command is not run again)",
+        ),
+        _ if fs::metadata(state.join("message")).is_ok()
+            && fs::metadata(dir.join("REBASE_HEAD")).is_ok() =>
+        {
+            (
+                format!("Rebase stopped after {rest}"),
+                "Commit or stage the changes, then continue, or skip this commit",
+            )
+        }
+        _ => (
+            "Rebase in progress".to_owned(),
+            "Continue, skip, or abort it",
+        ),
+    };
+    Some(format!(
+        "{why}\n  {next} from {menu}; s/f/d/e/p and Ctrl+J/K change the pending steps listed atop the commits"
+    ))
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 pub fn operation(path: &Path) -> Option<Operation> {
     let git_dir = git_dir(path)?;
     [
@@ -654,14 +739,23 @@ pub fn operation(path: &Path) -> Option<Operation> {
 pub struct DiffOptions {
     pub ignore_whitespace: bool,
     pub context: Option<u32>,
+    /// Show the whole file around the changes (Alt+F), up to
+    /// `FULL_FILE_CONTEXT` lines on each side of a change, so a huge file
+    /// stays a bounded read. Binary files stay "Binary files differ".
+    pub full_file: bool,
 }
+
+/// Context lines around each change in full-file diffs.
+pub const FULL_FILE_CONTEXT: u32 = 5000;
 
 impl DiffOptions {
     pub fn apply(self, command: &mut Command) {
         if self.ignore_whitespace {
             command.arg("--ignore-all-space");
         }
-        if let Some(context) = self.context {
+        if self.full_file {
+            command.arg(format!("--unified={FULL_FILE_CONTEXT}"));
+        } else if let Some(context) = self.context {
             command.arg(format!("--unified={context}"));
         }
     }

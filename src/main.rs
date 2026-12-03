@@ -155,6 +155,10 @@ struct Args {
 
     #[arg(long, hide = true)]
     internal_git_message: Option<PathBuf>,
+
+    /// Recreate a merge during a rebase: the merge, then its labels.
+    #[arg(long, hide = true, num_args = 2..)]
+    internal_replay_merge: Vec<String>,
 }
 
 fn main() -> ExitCode {
@@ -253,6 +257,9 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
     }
     if let [state, record] = args.internal_rebase_refs.as_slice() {
         return undo::record_stack(state, record).map_err(Into::into);
+    }
+    if let [merge, labels @ ..] = args.internal_replay_merge.as_slice() {
+        return rebase::replay_merge(merge, labels).map_err(Into::into);
     }
     if let Some(path) = args.internal_git_message {
         return rebase::replace_message(&path).map_err(Into::into);

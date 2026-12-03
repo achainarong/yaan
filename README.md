@@ -226,9 +226,17 @@ use an SSH agent or a credential helper.
   (autosquash); `r` rewords in the form and `R` in Git's editor; `d` drops;
   `e` stops a rebase at the commit; `F` creates a fixup commit; `A` amends an
   older commit with the staged changes; `a` changes the author; `t` reverts;
-  `T` tags. Ranges must be linear. Merge commits can be reworded anywhere in
-  the history, keeping their resolution. During a rebase the commits window
-  lists the pending steps on top with the next one marked. The actions menu
+  `T` tags. The selection and the commit below it must not be merges, but
+  merges above them may be: squash and move recreate each later merge with
+  its original tree, so earlier conflict resolutions are kept (if the trees
+  differ, Git merges again). Merge commits can be reworded anywhere in
+  the history, keeping their resolution. During a rebase, including one
+  started outside yaan, the commits window lists the pending steps on top
+  with the next one marked; on a step, `s`/`f`/`d`/`e`/`p` squash, fix up,
+  drop, edit, or pick it and Ctrl+J/Ctrl+K move it. The status window says
+  why the rebase stopped (conflict, `edit`, `break`, failed `exec`), and the
+  actions menu has **Edit the remaining rebase steps** and `git am`
+  continue/skip/abort. The actions menu
   also has **Hard reset to commit, keeping local changes (autostash)**.
   History-rewriting actions are disabled while history is filtered.
 - **Blame:** `B` on a changed file (or on a file in a commit's file list)
@@ -262,7 +270,9 @@ older commits go through the same autostashing rebase.
 `?` lists keys (starting with the current window; `/` filters them, and [KEYBINDINGS.md](KEYBINDINGS.md) has the same list), Ctrl+R refreshes, and Esc returns to the previous view. Use
 `:` to open a shell command popup for the repository. ↑/↓ recall commands from this
 session; a leading space keeps a command out of that history. Ctrl+S filters
-history by a selected or typed path or author. Commit history follows file
+history by a selected or typed path or author, by message text (a Git
+pattern, case ignored), or by dates (`2026-01-01..2026-06-30`,
+`2 weeks ago..`, `..yesterday`). Commit history follows file
 renames and uses the path at each revision in diff previews. Select a commit
 range with `v` and `j`/`k` to preview its combined diff.
 
