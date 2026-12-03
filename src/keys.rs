@@ -178,6 +178,10 @@ pub const SECTIONS: &[Section] = &[
             ("Enter", "The branch's commits, or a remote's branches"),
             ("o", "The branch's commits (full screen)"),
             (
+                "M",
+                "Merge into the current branch: merge, --no-ff, fast-forward only, squash, or rebase onto it; ? in that menu explains each",
+            ),
+            (
                 "R",
                 "Rebase onto the base marked with B in the commits (full screen)",
             ),

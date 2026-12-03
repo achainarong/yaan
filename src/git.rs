@@ -1305,10 +1305,7 @@ pub fn suggested_upstream(path: &Path, branch: &str) -> Result<Option<String>> {
     if config(&format!("branch.{branch}.remote")).is_some() {
         return Ok(None);
     }
-    let remotes: Vec<String> = text(path, ["remote"])?
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let remotes: Vec<String> = text(path, ["remote"])?.lines().map(str::to_owned).collect();
     let remote = config(&format!("branch.{branch}.pushRemote"))
         .or_else(|| config("remote.pushDefault"))
         .filter(|remote| remotes.contains(remote))
@@ -1539,12 +1536,18 @@ mod tests {
         let root = repo.path();
         init(root);
         assert!(suggested_upstream(root, "feature").is_err(), "no remotes");
-        git(root, &["remote", "add", "fork", "https://example.invalid/fork"]);
+        git(
+            root,
+            &["remote", "add", "fork", "https://example.invalid/fork"],
+        );
         assert_eq!(
             suggested_upstream(root, "feature").unwrap().as_deref(),
             Some("fork feature")
         );
-        git(root, &["remote", "add", "origin", "https://example.invalid/o"]);
+        git(
+            root,
+            &["remote", "add", "origin", "https://example.invalid/o"],
+        );
         assert_eq!(
             suggested_upstream(root, "feature").unwrap().as_deref(),
             Some("origin feature")

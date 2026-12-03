@@ -34,6 +34,7 @@ pub enum Operation {
     Push,
     PushSetUpstream,
     PullSetUpstream,
+    SquashMergeCommit,
     RestoreHead,
     RedoHead,
     GithubPr,
@@ -121,6 +122,12 @@ pub struct Actions {
     force_push: Option<Box<Command>>,
     /// A prompt opened on its own, not from the menu: Esc closes it.
     standalone: bool,
+    /// The menu's title in place of "Git actions".
+    title: Option<String>,
+    /// Explanations of the menu's choices, shown by `?`, and whether
+    /// they are showing.
+    help: Option<&'static [(&'static str, &'static str)]>,
+    showing_help: bool,
     /// Where the last frame drew the popup, for the mouse.
     popup: Rect,
     /// Known authors for author prompts, loaded on first need, and the
@@ -802,6 +809,70 @@ const WORKTREE: &[Spec] = &[
     ),
 ];
 
+/// LazyGit's `M` on a branch: ways to bring it into the current branch.
+/// Each flag comes before `--no-edit`, so `git.merging.args` is not added.
+const MERGE: &[Spec] = &[
+    git_op("Merge", &["merge", "--no-edit", "--", "$ref"], None, false),
+    git_op(
+        "Merge with a merge commit (--no-ff)",
+        &["merge", "--no-ff", "--no-edit", "--", "$ref"],
+        None,
+        false,
+    ),
+    git_op(
+        "Fast-forward only (--ff-only)",
+        &["merge", "--ff-only", "--no-edit", "--", "$ref"],
+        None,
+        false,
+    ),
+    git_op(
+        "Squash merge, leave changes staged",
+        &["merge", "--squash", "--", "$ref"],
+        None,
+        false,
+    ),
+    special(
+        "Squash merge and commit",
+        Operation::SquashMergeCommit,
+        None,
+        false,
+    ),
+    special(
+        "Rebase current branch onto this branch",
+        Operation::SimpleRebase,
+        None,
+        false,
+    ),
+];
+
+/// What each `M` choice does, for `?` in that menu: (label, explanation).
+const MERGE_HELP: &[(&str, &str)] = &[
+    (
+        "Merge",
+        "Brings the branch's commits into yours. If yours has no new commits, Git just moves it forward (fast-forward); otherwise it adds a merge commit that joins the two histories. git.merging.args from your config applies here.",
+    ),
+    (
+        "Merge with a merge commit (--no-ff)",
+        "Always adds a merge commit, even when a fast-forward would do. History then shows the branch was merged as one unit, and it can be undone by reverting that one commit.",
+    ),
+    (
+        "Fast-forward only (--ff-only)",
+        "Only moves your branch forward to the other branch's tip. Git refuses if your branch has commits the other lacks, so nothing is ever merged or rewritten.",
+    ),
+    (
+        "Squash merge, leave changes staged",
+        "Takes all of the branch's changes and stages them as if you made them yourself, without committing. You review them and write the commit. The branch's individual commits are not kept in your history.",
+    ),
+    (
+        "Squash merge and commit",
+        "Same as the squash above, then commits right away as one commit whose message lists the squashed commits.",
+    ),
+    (
+        "Rebase current branch onto this branch",
+        "Replays your branch's commits on top of the other branch, one by one, so history stays a straight line with no merge commit. It rewrites your commits: if you already pushed them, you will need to force-push.",
+    ),
+];
+
 const REMOTE: &[Spec] = &[
     git_op(
         "Fetch and prune this remote",
@@ -1090,6 +1161,17 @@ impl Actions {
         menu
     }
 
+    /// `M` on a branch: merge it into `current` or rebase onto it.
+    pub fn merge(target: Item, current: &str, config: Rc<Config>) -> Self {
+        let title = format!("Merge {} into {}", target.name, current);
+        let mut menu = Self::new(None, Some(target), config);
+        menu.menu.specs = MERGE.to_vec();
+        menu.title = Some(git::label(&title));
+        menu.help = Some(MERGE_HELP);
+        menu.reset_selection();
+        menu
+    }
+
     /// `P` on a branch without an upstream: ask where to push it, prefilled
     /// with `remote branch`, then push and set the upstream, like LazyGit.
     pub fn push_set_upstream(suggestion: String, config: Rc<Config>) -> Self {
@@ -1332,6 +1414,9 @@ impl Actions {
             confirming: false,
             force_push: None,
             standalone: false,
+            title: None,
+            help: None,
+            showing_help: false,
             popup: Rect::default(),
             authors: None,
             suggestion: 0,
@@ -1579,6 +1664,11 @@ impl Actions {
                 }
             }
             self.reset_selection();
+        } else if self.showing_help {
+            // Any key closes the explanations and returns to the menu.
+            self.showing_help = false;
+        } else if typed_character(key) == Some('?') && self.help.is_some() {
+            self.showing_help = true;
         } else if key.code == KeyCode::Esc || typed_character(key) == Some('q') {
             return Action::Close;
         } else if typed_character(key) == Some('/') {
@@ -1673,13 +1763,44 @@ impl Actions {
             );
             return;
         }
+        if let (true, Some(help)) = (self.showing_help, self.help) {
+            let mut body = Vec::new();
+            for (index, (label, text)) in help.iter().enumerate() {
+                if index > 0 {
+                    body.push(Line::default());
+                }
+                body.push(Line::styled(
+                    *label,
+                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ));
+                body.push(Line::from(*text));
+            }
+            let popup = centered(area, 80, area.height.saturating_sub(4).max(10));
+            self.popup = popup;
+            frame.render_widget(Clear, popup);
+            frame.render_widget(
+                Paragraph::new(body)
+                    .wrap(ratatui::widgets::Wrap { trim: false })
+                    .block(
+                        Block::bordered()
+                            .border_type(BorderType::Rounded)
+                            .border_style(border)
+                            .title(Line::styled(" What each choice does ", Modifier::BOLD))
+                            .title_bottom(Line::styled(" any key back ", Color::DarkGray))
+                            .padding(ratatui::widgets::Padding::horizontal(1)),
+                    ),
+                popup,
+            );
+            return;
+        }
         let items: Vec<_> = self
             .filtered()
             .map(|spec| ListItem::new(self.label(spec).to_owned()))
             .collect();
+        let name = self.title.as_deref().unwrap_or("Git actions");
         let title = self.menu.search.as_ref().map_or_else(
-            || "Git actions · / filter".into(),
-            |text| format!("Git actions · /{text}"),
+            || format!("{name} · / filter"),
+            |text| format!("{name} · /{text}"),
         );
         let height = u16::try_from(items.len())
             .unwrap_or(u16::MAX)
@@ -1693,7 +1814,11 @@ impl Actions {
                     .border_style(border)
                     .title(title)
                     .title_bottom(Line::styled(
-                        " j/k move · Enter choose · Esc back ",
+                        if self.help.is_some() {
+                            " j/k move · Enter choose · ? explain · Esc back "
+                        } else {
+                            " j/k move · Enter choose · Esc back "
+                        },
                         Color::DarkGray,
                     )),
             )
@@ -1764,6 +1889,14 @@ pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
 mod tests {
     use super::*;
 
+    /// `?` in the `M` menu explains every choice it offers.
+    #[test]
+    fn every_merge_choice_is_explained() {
+        let explained: Vec<_> = MERGE_HELP.iter().map(|(label, _)| *label).collect();
+        let offered: Vec<_> = MERGE.iter().map(|spec| spec.label).collect();
+        assert_eq!(explained, offered);
+    }
+
     /// Deleting a branch removes the local branch only: no action may
     /// delete a branch on a remote (`git push --delete`, `-d`, or a
     /// `:branch` refspec).
@@ -1771,6 +1904,7 @@ mod tests {
     fn no_action_deletes_a_remote_branch() {
         let tables = [
             GENERAL,
+            MERGE,
             LOCAL_BRANCH,
             REMOTE_BRANCH,
             COMMIT,

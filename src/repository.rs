@@ -1524,6 +1524,27 @@ impl Repository {
                 }
                 return true;
             }
+            // LazyGit's `M`: merge the branch into the current one, or rebase.
+            (View::Branches | View::RemoteBranches, 'M') => {
+                let Some(item) = self.active_panel().and_then(Panel::selected).cloned() else {
+                    return true;
+                };
+                if item.head {
+                    self.message = Some((
+                        "Select a branch other than the current one to merge".into(),
+                        Color::Yellow,
+                    ));
+                    return true;
+                }
+                match rebase::branch(&self.root) {
+                    Ok(current) => {
+                        self.actions =
+                            Some(Actions::merge(item, &current, Rc::clone(&self.config)));
+                    }
+                    Err(error) => self.finish(Err(error), "Merged"),
+                }
+                return true;
+            }
             (View::Stash, ' ') => "Apply stash (keep stash)",
             (View::Stash, 'g') => "Pop stash",
             (View::Stash, 'd') => "Drop stash",
@@ -1881,6 +1902,27 @@ impl Repository {
                 };
                 let label = "Rebase command finished";
                 self.foreground = Some((rebase::interactive(&self.root, base)?, label.into()));
+            }
+            Operation::SquashMergeCommit => {
+                let source = target.ok_or_else(|| io::Error::other("Select a branch"))?;
+                self.command_log.run_git(
+                    git::command(&self.root).args(["merge", "--squash", "--", &source.id]),
+                    &request.label,
+                )?;
+                // The message is Git's SQUASH_MSG, which lists the squashed commits.
+                self.command_log
+                    .run_git(
+                        git::command(&self.root)
+                            .args(["commit", "--no-edit"])
+                            .env("GIT_EDITOR", "true"),
+                        &request.label,
+                    )
+                    .map_err(|error| {
+                        io::Error::other(format!(
+                            "Squashed {} into the index, but the commit failed:\n{error}",
+                            source.name
+                        ))
+                    })?;
             }
             Operation::SimpleRebase => {
                 let onto = target.ok_or_else(|| io::Error::other("Select a destination branch"))?;
@@ -4928,7 +4970,7 @@ type Tab = (View, Option<String>);
 fn panel_keys(view: View) -> &'static str {
     match view {
         View::Stash => "Space apply · g pop · d drop · s new stash",
-        View::Branches | View::RemoteBranches => "Space check out · n new branch",
+        View::Branches | View::RemoteBranches => "Space check out · n new branch · M merge",
         View::Commits | View::SubCommits | View::Reflog | View::Tags => {
             "Space check out · n new branch"
         }
