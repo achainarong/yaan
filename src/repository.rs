@@ -4836,11 +4836,10 @@ impl Repository {
             text.push_str(
                 "\nKeys\n  Enter  switch to a recent repository\n  a      show the all-branches log\n  e / o  edit or open the config file\n",
             );
-            return ratatui::text::Text::from(
-                text.lines()
-                    .map(|line| Line::from(git::label(line)))
-                    .collect::<Vec<_>>(),
-            );
+            let lines: Vec<String> = text.lines().map(git::label).collect();
+            return ratatui::text::Text::from(crate::log_colors::overview(
+                lines.iter().map(String::as_str),
+            ));
         };
         let Some(script) = self.config.all_branches_log_cmds.get(index) else {
             return ratatui::text::Text::default();

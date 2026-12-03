@@ -1438,6 +1438,21 @@ pub fn diff_lines<'a>(
             ));
             continue;
         }
+        // Above the first file: a branch's log graph, or `git show`'s header.
+        if files == 0 {
+            if let Some(colored) = crate::log_colors::log_line(&text) {
+                output.push(colored);
+                continue;
+            }
+            if let Some(hash) = text.strip_prefix("commit ")
+                && hash.split(' ').next().is_some_and(|hash| {
+                    hash.len() >= 7 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            {
+                output.push(Line::styled(text, Style::new().fg(crate::log_colors::HASH)));
+                continue;
+            }
+        }
         let style =
             if line.starts_with("+++") || line.starts_with("---") || line.starts_with("index ") {
                 Style::new().fg(Color::DarkGray)

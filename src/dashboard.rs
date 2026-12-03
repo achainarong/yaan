@@ -963,13 +963,11 @@ impl Dashboard {
                             Color::Green
                         },
                     ),
-                    format!(
-                        " {} {} {}",
-                        column(&repo.branch, widths[2]),
-                        column(&repo.updated, widths[3]),
-                        column(&repo.subject, widths[4])
-                    )
-                    .into(),
+                    " ".into(),
+                    Span::styled(column(&repo.branch, widths[2]), Color::Green),
+                    " ".into(),
+                    Span::styled(column(&repo.updated, widths[3]), Color::Blue),
+                    format!(" {}", column(&repo.subject, widths[4])).into(),
                 ]);
                 ListItem::new(row)
             }))
@@ -983,13 +981,15 @@ impl Dashboard {
             self.draw_changes(frame, preview);
         } else if preview.width > 0 && preview.height > 0 {
             self.ensure_preview();
-            let text = self.preview.as_ref().map_or_else(
-                || "Select a repository".into(),
-                |(_, text)| text.lines().map(git::label).collect::<Vec<_>>().join("\n"),
+            let text: Vec<Line> = self.preview.as_ref().map_or_else(
+                || vec![Line::raw("Select a repository")],
+                |(_, text)| {
+                    let lines: Vec<String> = text.lines().map(git::label).collect();
+                    crate::log_colors::overview(lines.iter().map(String::as_str))
+                },
             );
             let maximum = text
-                .lines()
-                .count()
+                .len()
                 .saturating_sub(usize::from(preview.height.saturating_sub(2)));
             self.preview_offset = self
                 .preview_offset

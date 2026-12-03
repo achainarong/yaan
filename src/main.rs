@@ -13,6 +13,7 @@ mod git;
 mod git_ui;
 mod hosting;
 mod keys;
+mod log_colors;
 mod patch;
 mod profiling;
 mod rebase;

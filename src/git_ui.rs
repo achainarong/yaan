@@ -1443,6 +1443,12 @@ impl Panel {
             .map(|(query, _)| query.to_lowercase())
             .filter(|query| !query.is_empty());
         let selected_row = self.nav.state.selected();
+        // A reversed selection would turn colored text into colored blocks;
+        // a background color keeps the row's colors readable.
+        let plain_selection = crate::theme::get()
+            .selection(focused)
+            .add_modifier
+            .contains(Modifier::REVERSED);
         let items: Vec<_> = self
             .visible
             .iter()
@@ -1453,7 +1459,7 @@ impl Panel {
                 let line = match label.strip_prefix("◆ ") {
                     // The selected row is drawn reversed, which would turn
                     // colored text into colored blocks.
-                    _ if !spans.is_empty() && Some(row) != selected_row => {
+                    _ if !(spans.is_empty() || plain_selection && Some(row) == selected_row) => {
                         Line::from(spans.clone())
                     }
                     Some(rest) if self.view.commit_list() => Line::from(vec![
@@ -1648,6 +1654,9 @@ pub(crate) fn load(
                 View::Branches | View::RemoteBranches => ["refs/heads/", "refs/remotes/"],
                 _ => ["refs/tags/", ""],
             };
+            if matches!(view, View::Branches | View::RemoteBranches) {
+                load_remotes(path);
+            }
             let text = raw_text(
                 path,
                 [
@@ -1677,14 +1686,27 @@ pub(crate) fn load(
                     let tracking = tracking(upstream, track);
                     let mut label = format!("{head} {shown}");
                     let mut spans = Vec::new();
+                    let current = *head == "*";
+                    if tracking.is_some() || current {
+                        // The checked-out branch stands out in bold green.
+                        spans.push(if current {
+                            ratatui::text::Span::styled(
+                                label.clone(),
+                                Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+                            )
+                        } else {
+                            ratatui::text::Span::raw(label.clone())
+                        });
+                    }
                     if let Some(parts) = &tracking {
-                        spans.push(ratatui::text::Span::raw(label.clone()));
                         for (text, color) in parts {
                             label.push(' ');
                             label.push_str(text);
                             spans.push(ratatui::text::Span::raw(" "));
                             spans.push(ratatui::text::Span::styled(text.clone(), *color));
                         }
+                    }
+                    if !spans.is_empty() {
                         spans.push(ratatui::text::Span::raw(format!("  {subject}")));
                     }
                     label.push_str(&format!("  {subject}"));
@@ -1708,7 +1730,7 @@ pub(crate) fn load(
                     count.as_str(),
                     "--no-color",
                     "--no-show-signature",
-                    "--format=%H%x09%h%d %s",
+                    "--format=%H%x09%an%x09%h%x09%D%x09%s",
                 ],
                 View::Reflog => vec![
                     "reflog",
@@ -1747,7 +1769,7 @@ pub(crate) fn load(
                         "--no-notes",
                         "--name-status",
                         "-z",
-                        "--format=tformat:%x00%H%x09%h%d %s",
+                        "--format=tformat:%x00%H%x09%an%x09%h%x09%D%x09%s",
                     ]);
                 } else if config.log_graph {
                     command.arg("--graph");
@@ -1795,9 +1817,10 @@ pub(crate) fn load(
                     graph.arg(argument);
                 }
             }
+            let remotes = load_remotes(path);
             let output = git::checked(command.output()?)?;
             if let Some(filter) = follow {
-                let mut items = followed_history(&output, filter);
+                let mut items = followed_history(&output, filter, &remotes);
                 if let Some(mut graph) = graph_command
                     && let Ok(text) = graph.output().and_then(git::checked)
                 {
@@ -1812,6 +1835,7 @@ pub(crate) fn load(
                     for item in &mut items {
                         if let Some(graph) = prefixes.get(item.id.as_str()) {
                             item.label = format!("{graph}{}", item.label);
+                            item.spans.splice(0..0, crate::log_colors::graph(graph));
                         }
                     }
                 }
@@ -1859,10 +1883,10 @@ pub(crate) fn load(
                             return None;
                         }
                     }
-                    let label = if view == View::Stash {
-                        format!("{id}  {}", git::label(rest))
-                    } else {
-                        format!("{graph} {}", git::label(rest))
+                    let (label, spans) = match view {
+                        View::Stash => (format!("{id}  {}", git::label(rest)), Vec::new()),
+                        View::Reflog => reflog_row(graph, rest),
+                        _ => commit_row(graph, rest, &remotes),
                     };
                     Some(Item {
                         id: id.into(),
@@ -1871,7 +1895,7 @@ pub(crate) fn load(
                         revision: None,
                         label,
                         followed_paths: Vec::new(),
-                        spans: Vec::new(),
+                        spans,
                     })
                 })
                 .collect();
@@ -2016,16 +2040,81 @@ fn mark_stack_heads(path: &Path, config: &Config, scope: Option<&str>, items: &m
         if heads.contains(item.id.as_str())
             && (mark_shared_tip || shared_tip.as_deref() != Some(&item.id))
         {
-            if item.label.starts_with(' ') {
-                item.label.insert(0, '◆');
+            let marker = if item.label.starts_with(' ') {
+                "◆"
             } else {
-                item.label.insert_str(0, "◆ ");
+                "◆ "
+            };
+            item.label.insert_str(0, marker);
+            if !item.spans.is_empty() {
+                item.spans
+                    .insert(0, ratatui::text::Span::styled(marker, Color::Cyan));
             }
         }
     }
 }
 
-fn followed_history(output: &[u8], filter: &Path) -> Vec<Item> {
+/// The repository's remote names, also kept for coloring previews.
+fn load_remotes(path: &Path) -> Vec<String> {
+    let remotes: Vec<String> = raw_text(path, ["remote"])
+        .map(|text| text.lines().map(str::to_owned).collect())
+        .unwrap_or_default();
+    crate::log_colors::set_remotes(remotes.clone());
+    remotes
+}
+
+/// A commit row from the log's `%an`, `%h`, `%D`, and `%s` fields (tab
+/// separated) after `graph`: its text, and the same text in colors.
+fn commit_row(
+    graph: &str,
+    fields: &str,
+    remotes: &[String],
+) -> (String, Vec<ratatui::text::Span<'static>>) {
+    use crate::log_colors;
+    use ratatui::text::Span;
+    let mut fields = fields.splitn(4, '\t');
+    let author = fields.next().unwrap_or_default();
+    let hash = fields.next().unwrap_or_default();
+    let refs = git::label(fields.next().unwrap_or_default());
+    let subject = git::label(fields.next().unwrap_or_default());
+    let mut spans = log_colors::graph(graph);
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(hash.to_owned(), log_colors::HASH));
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(
+        log_colors::initials(&git::label(author)),
+        log_colors::author_color(author),
+    ));
+    spans.push(Span::raw(" "));
+    if !refs.is_empty() {
+        spans.extend(log_colors::decorations(&refs, remotes));
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::raw(subject));
+    (spans_text(&spans), spans)
+}
+
+/// A reflog row from `%h %gd %gs` after `graph`.
+fn reflog_row(graph: &str, fields: &str) -> (String, Vec<ratatui::text::Span<'static>>) {
+    use crate::log_colors;
+    use ratatui::text::Span;
+    let fields = git::label(fields);
+    let (hash, rest) = fields.split_once(' ').unwrap_or((&fields, ""));
+    let (selector, message) = rest.split_once(' ').unwrap_or((rest, ""));
+    let mut spans = log_colors::graph(graph);
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(hash.to_owned(), log_colors::HASH));
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(selector.to_owned(), Color::DarkGray));
+    spans.push(Span::raw(format!(" {message}")));
+    (spans_text(&spans), spans)
+}
+
+fn spans_text(spans: &[ratatui::text::Span<'_>]) -> String {
+    spans.iter().map(|span| span.content.as_ref()).collect()
+}
+
+fn followed_history(output: &[u8], filter: &Path, remotes: &[String]) -> Vec<Item> {
     // Each commit starts with a NUL and a hash/label record. Git then emits
     // NUL-delimited status/path records, with two paths for copies and renames.
     let mut records = output.split(|&byte| byte == 0).peekable();
@@ -2050,14 +2139,15 @@ fn followed_history(output: &[u8], filter: &Path) -> Vec<Item> {
             .iter()
             .map(Path::new)
             .any(|path| path != filter && path.starts_with(filter));
+        let (label, spans) = commit_row("", summary, remotes);
         items.push(Item {
             id: id.into(),
             name: id.into(),
             head: false,
             revision: None,
-            label: format!(" {}", git::label(summary)),
+            label,
             followed_paths,
-            spans: Vec::new(),
+            spans,
         });
     }
     if directory {
@@ -2146,7 +2236,7 @@ mod tests {
     #[test]
     fn followed_history_keeps_rename_paths_with_tabs_and_newlines() {
         let output = b"\0rename\tRename file\0\nR100\0old\tfile\0new\nfile\0\0root\tAdd file\0\nA\0old\tfile\0";
-        let rows = followed_history(output, Path::new("new\nfile"));
+        let rows = followed_history(output, Path::new("new\nfile"), &[]);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].id, "rename");
         assert_eq!(rows[0].followed_paths, ["old\tfile", "new\nfile"]);
@@ -2157,8 +2247,25 @@ mod tests {
     #[test]
     fn a_deleted_directory_keeps_its_directory_filter_for_ranges() {
         let output = b"\0delete\tDelete directory\0\nD\0dir/one\0D\0dir/two\0";
-        let rows = followed_history(output, Path::new("dir"));
+        let rows = followed_history(output, Path::new("dir"), &[]);
         assert_eq!(rows.len(), 1);
         assert!(rows[0].followed_paths.is_empty());
+    }
+
+    #[test]
+    fn commit_rows_show_initials_and_decorations() {
+        let (label, spans) = commit_row(
+            "*",
+            "Apiseg Chainarong\tc9d53e6\tHEAD -> main, origin/main, tag: v1\tUpdate\tthings",
+            &["origin".into()],
+        );
+        assert_eq!(
+            label,
+            "* c9d53e6 AC (HEAD -> main, origin/main, tag: v1) Update\tthings"
+                .replace('\t', &git::label("\t"))
+        );
+        assert_eq!(spans_text(&spans), label);
+        let (label, _) = commit_row("", "Christoph\tbe59b39\t\tfix typo", &[]);
+        assert_eq!(label, " be59b39 Ch fix typo");
     }
 }
