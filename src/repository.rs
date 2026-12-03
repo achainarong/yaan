@@ -4524,26 +4524,45 @@ impl Repository {
         let paths = self.conflicted_paths();
         let position = paths.iter().position(|path| path == current);
         let count = paths.len();
-        let next = (1..=count)
+        let candidates: Vec<PathBuf> = (1..=count)
             .map(|step| match (position, forward) {
                 (Some(position), true) => (position + step) % count,
                 (Some(position), false) => (position + count - step % count) % count,
                 (None, _) => step - 1,
             })
-            .map(|index| &paths[index])
-            .find(|path| path.as_path() != current)
-            .cloned();
-        match next {
-            Some(path) => {
-                self.open_conflict(&path);
-            }
-            None => {
-                let text = "No other conflicted files".to_owned();
-                match &mut self.conflict {
-                    Some(conflict) => conflict.notice = Some(text),
-                    None => self.message = Some((text, Color::Cyan)),
+            .map(|index| paths[index].clone())
+            .filter(|path| path.as_path() != current)
+            .collect();
+        // Files the editor cannot show (deleted on one side, binary) are
+        // skipped and named, so `]` never silently stays put.
+        let mut skipped = Vec::new();
+        for path in candidates {
+            if self.open_conflict(&path) {
+                if !skipped.is_empty()
+                    && let Some(conflict) = &mut self.conflict
+                {
+                    conflict.notice = Some(format!(
+                        "Skipped {} (no conflict markers: deleted on one side or binary; resolve it from the files list with d or m)",
+                        skipped.join(", ")
+                    ));
                 }
+                self.message = None;
+                return;
             }
+            skipped.push(git::label(&path.to_string_lossy()));
+        }
+        let text = if skipped.is_empty() {
+            "No other conflicted files".to_owned()
+        } else {
+            format!(
+                "No other file opens in the editor; {} need{} resolving from the files list (d or m)",
+                skipped.join(", "),
+                if skipped.len() == 1 { "s" } else { "" }
+            )
+        };
+        match &mut self.conflict {
+            Some(conflict) => conflict.notice = Some(text),
+            None => self.message = Some((text, Color::Cyan)),
         }
     }
 
