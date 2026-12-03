@@ -1832,7 +1832,20 @@ impl Repository {
                 git::output(&self.root, ["remote", "get-url", "--", remote])
                     .map_err(|_| io::Error::other("Select a configured remote"))?;
                 let mut command = git::command(&self.root);
-                if matches!(request.operation, Operation::PushSetUpstream) {
+                // Stay in the TUI like `p`/`P`: a spinner, then a message.
+                let pushing = matches!(request.operation, Operation::PushSetUpstream);
+                let (label, success) = if pushing {
+                    (
+                        format!("Pushing {branch} to {remote}/{destination}"),
+                        format!("Pushed {branch} to {remote}/{destination}"),
+                    )
+                } else {
+                    (
+                        format!("Pulling {remote}/{destination}"),
+                        format!("Pulled {remote}/{destination}"),
+                    )
+                };
+                if pushing {
                     let refspec = format!("refs/heads/{branch}:{reference}");
                     command.args([
                         "push",
@@ -1856,7 +1869,7 @@ impl Repository {
                         .env("GIT_EDITOR", "true")
                         .env("GIT_SEQUENCE_EDITOR", "true");
                 }
-                self.foreground = Some((command, request.label.clone()));
+                self.run_in_background(command, label, success, !pushing)?;
             }
             Operation::InteractiveRebase => {
                 let base = if request.value.is_empty() {
