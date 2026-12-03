@@ -1135,7 +1135,48 @@ impl Repository {
         } else {
             result
         };
-        self.finish(result, success);
+        let mut success = success.to_owned();
+        match self.stage_resolved_conflicts() {
+            Ok(0) => {}
+            Ok(staged) => {
+                success = format!("{success} · staged {staged} resolved file(s)");
+            }
+            Err(error) => {
+                self.finish(Err(error), "");
+                return;
+            }
+        }
+        self.finish(result, &success);
+    }
+
+    /// LazyGit's `autoStageResolvedConflicts` after an editor or merge tool
+    /// returns: stage content conflicts (both modified or both added) whose
+    /// file no longer has conflict markers. Other conflicts, such as
+    /// modified/deleted, are left for the user. Returns how many were staged.
+    fn stage_resolved_conflicts(&mut self) -> io::Result<usize> {
+        if !self.config.auto_stage_conflicts {
+            return Ok(0);
+        }
+        let Some(status) = &self.status else {
+            return Ok(0);
+        };
+        let resolved: Vec<PathBuf> = status
+            .changes
+            .iter()
+            .filter(|change| matches!((change.index, change.working), ('U', 'U') | ('A', 'A')))
+            .filter(|change| conflicts::resolved_outside(&self.root, &change.path))
+            .map(|change| change.path.clone())
+            .collect();
+        if resolved.is_empty() {
+            return Ok(0);
+        }
+        git::literal_command(&self.root)
+            .args(["add", "--"])
+            .args(&resolved)
+            .output()
+            .and_then(git::checked)
+            .map_err(|error| io::Error::other(format!("Staging resolved files failed: {error}")))?;
+        Ok(resolved.len())
     }
 
     fn auto_forward_branches(&mut self) -> io::Result<()> {

@@ -176,8 +176,11 @@ use an SSH agent or a credential helper.
   Tab switches to a side-by-side view, `e` saves and opens your editor, and
   `M` runs `git mergetool`. Enter saves the choices made so far: conflicts
   left undecided keep their markers, so you can come back to them.
-  Once no conflict is left, the file is staged by default. Set `autoStageResolvedConflicts:
-  false` under `git:` in imported YAML to leave staging for later.
+  Once no conflict is left, the file is staged by default. Fixing a file in
+  your editor (`e`) or `git mergetool` (`M`) works too: when you return,
+  conflicted files (both modified or both added) without markers are staged.
+  Set `autoStageResolvedConflicts: false` under `git:` in imported YAML to
+  leave staging for later.
   Once the last conflict is staged, confirm or dismiss the prompt to continue
   the Git operation. Changed your mind? `d` in the files window offers
   **Undo the last saved conflict resolution**, which puts the conflict

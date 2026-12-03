@@ -289,21 +289,8 @@ impl Conflict {
         if index_entries.is_empty() {
             return Err(io::Error::other("The file is no longer unmerged"));
         }
-        let attributes = git::checked(
-            git::literal_command(root)
-                .args(["check-attr", "-z", "conflict-marker-size", "--"])
-                .arg(path)
-                .output()?,
-        )?;
-        let width = attributes
-            .split(|&byte| byte == 0)
-            .nth(2)
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|&width| width > 0)
-            .unwrap_or(7);
         let original = fs::read(target)?;
-        let hunks = parse_hunks(&original, width)?;
+        let hunks = parse_hunks(&original, marker_width(root, path)?)?;
         if hunks.is_empty() {
             return Err(io::Error::other(
                 "No conflict markers remain; stage the file after reviewing it",
@@ -931,6 +918,36 @@ pub fn undo_resolution(
         .set_permissions(fs::symlink_metadata(&target)?.permissions())?;
     temp.persist(target).map_err(|error| error.error)?;
     Ok(())
+}
+
+/// The conflict marker length for `path` (`conflict-marker-size`, 7 by
+/// default).
+fn marker_width(root: &Path, path: &Path) -> io::Result<usize> {
+    let attributes = git::checked(
+        git::literal_command(root)
+            .args(["check-attr", "-z", "conflict-marker-size", "--"])
+            .arg(path)
+            .output()?,
+    )?;
+    Ok(attributes
+        .split(|&byte| byte == 0)
+        .nth(2)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&width| width > 0)
+        .unwrap_or(7))
+}
+
+/// Whether a content-conflicted file was fixed outside yaan: a regular
+/// file without conflict markers. Broken markers count as unresolved.
+pub fn resolved_outside(root: &Path, path: &Path) -> bool {
+    let Ok(target) = worktree_file(root, path) else {
+        return false;
+    };
+    let (Ok(bytes), Ok(width)) = (fs::read(target), marker_width(root, path)) else {
+        return false;
+    };
+    parse_hunks(&bytes, width).is_ok_and(|hunks| hunks.is_empty())
 }
 
 fn index_entries(root: &Path, path: &Path) -> io::Result<Vec<u8>> {
