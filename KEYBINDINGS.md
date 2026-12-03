@@ -100,18 +100,18 @@ Enter on a changed file.
 
 ## Merge conflicts
 
-Enter on a conflicted file: a small Vim-like editor (:help shows this).
+Enter on a conflicted file: a small Vim-like editor (? or :help shows this).
 
 | Key | Action |
 |---|---|
-| `]x / [x` | Next / previous conflict |
+| `] / [` | Next / previous conflict |
 | `co / ct` | Keep ours (current) / theirs (incoming) for the conflict under the cursor |
 | `cb / c0 / cB` | Keep both / neither / the base (zdiff3 markers) |
 | `h j k l, w b, 0 ^ $` | Move (counts work: 12j) |
 | `gg / G / 42G, :42` | Top / bottom / line 42 |
 | `Ctrl+D/U, Ctrl+F/B` | Half / full page down and up |
 | `H M L, zz zt zb` | Top / middle / bottom of the screen; scroll the cursor line |
-| `/ ? n N *` | Search forward / backward, next / previous match, word under the cursor |
+| `/ n N *` | Search, next / previous match, the word under the cursor |
 | `i a I A o O` | Insert mode (Esc back to normal mode) |
 | `x, D, dd, cc` | Delete a character / to the end of the line / the line; change the line |
 | `V then d / y` | Select lines, then delete or yank them |
@@ -120,7 +120,7 @@ Enter on a conflicted file: a small Vim-like editor (:help shows this).
 | `:w, Ctrl+S` | Write; with no conflict left it is staged and the next conflicted file opens |
 | `:wq, :x, ZZ` | Write and close |
 | `:q, :q!, Esc` | Close (:q! discards unwritten changes) |
-| `]q / [q` | Next / previous conflicted file (after :w) |
+| `} / {` | Next / previous conflicted file (after :w; also :next / :prev) |
 | `:noh` | Hide search highlights |
 | `:edit / :mergetool` | Open the file in your editor / git mergetool |
 

@@ -1,5 +1,5 @@
-//! A blame view: who last changed each line of a file, with the selected
-//! line's commit on the right. Enter blames the line's previous version
+//! A blame view: who last changed each line of a file, with a short
+//! summary of the selected line's commit below. Enter blames the line's previous version
 //! (stepping back through history), Esc steps forward again, then closes.
 
 use std::{
@@ -249,15 +249,21 @@ impl Blame {
             &self.root,
             [
                 "show",
-                "--stat",
+                "--shortstat",
                 "--no-color",
                 "--no-show-signature",
-                "--format=fuller",
+                "--date=format:%Y-%m-%d %H:%M",
+                "--format=%h · %an · %ad%n%n%B",
                 commit,
                 "--",
             ],
         )
         .unwrap_or_else(|error| error.to_string());
+        // One blank line at most between the header, message, and stats.
+        let mut text = text.trim_end().to_owned();
+        while text.contains("\n\n\n") {
+            text = text.replace("\n\n\n", "\n\n");
+        }
         self.preview.insert(commit.to_owned(), text.clone());
         text
     }
@@ -266,11 +272,11 @@ impl Blame {
         let theme = crate::theme::get();
         let [body, footer] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
-        let [list_area, preview_area] = if body.width >= 100 {
-            Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(body)
-        } else {
-            Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)]).areas(body)
-        };
+        // The code gets the full width; the commit is a short summary below
+        // (a few lines, at most a third of the height).
+        let summary = (body.height / 3).clamp(3, 9);
+        let [list_area, preview_area] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(summary)]).areas(body);
         let query = self
             .search
             .as_ref()
@@ -283,26 +289,39 @@ impl Blame {
             .map(|commit| commit.author.width())
             .max()
             .unwrap_or(0)
-            .min(16);
+            .min(14);
         let mut last_commit = None;
+        // The first line on screen names its commit too.
+        // (Where the list will scroll to, as ratatui's List does it.)
+        let rows = usize::from(list_area.height.saturating_sub(2)).max(1);
+        let selected = version.nav.state.selected().unwrap_or(0);
+        let previous = version.nav.state.offset();
+        let top = if selected < previous {
+            selected
+        } else if selected >= previous + rows {
+            selected + 1 - rows
+        } else {
+            previous
+        };
         let items: Vec<_> = version
             .rows
             .iter()
-            .map(|row| {
-                let first = last_commit != Some(&row.commit);
+            .enumerate()
+            .map(|(index, row)| {
+                let first = last_commit != Some(&row.commit) || index == top;
                 last_commit = Some(&row.commit);
                 let gutter = if row.commit == UNCOMMITTED {
-                    format!("{:<8} {:<author_width$} {:<10}", "-", "Not committed", "")
+                    format!("{:<7} {:<author_width$} {:<10}", "-", "Not committed", "")
                 } else if let Some(commit) = version.commits.get(&row.commit).filter(|_| first) {
                     let author: String = commit.author.chars().take(author_width).collect();
                     format!(
                         "{} {:<author_width$} {}",
-                        &row.commit[..8],
+                        &row.commit[..7],
                         author,
                         date(commit.time)
                     )
                 } else {
-                    " ".repeat(8 + 1 + author_width + 1 + 10)
+                    " ".repeat(7 + 1 + author_width + 1 + 10)
                 };
                 let color = if row.commit == UNCOMMITTED {
                     Color::Yellow
@@ -359,12 +378,22 @@ impl Blame {
                     .collect::<Vec<_>>(),
             )
             .scroll((self.offset, 0))
-            .block(theme.block().title("Commit")),
+            .wrap(ratatui::widgets::Wrap { trim: false })
+            .block(theme.block().title("Commit · J/K scroll")),
             preview_area,
         );
         frame.render_widget(
             Line::styled(
-                " j/k line · Enter blame the line's previous version · Esc forward/close · / search · J/K scroll commit",
+                crate::fit_keys(
+                    &[
+                        "j/k line",
+                        "Enter blame the line's previous version",
+                        "Esc back/close",
+                        "/ search",
+                        "J/K scroll commit",
+                    ],
+                    footer.width,
+                ),
                 theme.options_text.add_modifier(Modifier::empty()),
             ),
             footer,

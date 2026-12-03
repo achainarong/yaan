@@ -1,8 +1,8 @@
 //! The merge conflict editor: a small Vim-like editor built into yaan, in
 //! the spirit of git-conflict.nvim. The file is shown as it is on disk,
 //! markers included, with the current, base, and incoming sections tinted.
-//! Move with Vim motions, search with `/` and `?`, jump between conflicts
-//! with `]x`/`[x`, resolve the one under the cursor with `co`/`ct`/`cb`/
+//! Move with Vim motions, search with `/`, jump between conflicts
+//! with `]`/`[`, resolve the one under the cursor with `co`/`ct`/`cb`/
 //! `c0`/`cB`, edit freely in insert mode, and write with `:w`.
 
 use std::{
@@ -112,7 +112,7 @@ pub enum Action {
     Edit,
     /// `:mergetool`: run `git mergetool` on the file.
     MergeTool,
-    /// `]q`/`[q`: the next (`true`) or previous conflicted file.
+    /// `}`/`{`: the next (`true`) or previous conflicted file.
     Step(bool),
     /// `:help`: the editor's keys.
     Help,
@@ -369,7 +369,7 @@ impl Conflict {
             .position(|block| (block.start..=block.end).contains(&row))
     }
 
-    /// `]x`/`[x`: the next or previous conflict, wrapping around.
+    /// `]`/`[`: the next or previous conflict, wrapping around.
     fn jump_conflict(&mut self, forward: bool) {
         if self.blocks.is_empty() {
             self.notice = Some("No conflicts left · :w to write".into());
@@ -412,7 +412,7 @@ impl Conflict {
     /// with the chosen sections.
     fn resolve(&mut self, choice: char) {
         let Some(index) = self.block_at(self.row) else {
-            self.notice = Some("No conflict under the cursor · ]x jumps to the next one".into());
+            self.notice = Some("No conflict under the cursor · ] jumps to the next one".into());
             return;
         };
         let block = self.blocks[index].clone();
@@ -446,8 +446,8 @@ impl Conflict {
         let left = self.blocks.len();
         self.notice = Some(match left {
             0 => "No conflicts left · :w writes and stages the file".into(),
-            1 => "1 conflict left · ]x next".into(),
-            _ => format!("{left} conflicts left · ]x next"),
+            1 => "1 conflict left · ] next".into(),
+            _ => format!("{left} conflicts left · ] next"),
         });
     }
 
@@ -967,12 +967,9 @@ impl Conflict {
                     forward: true,
                 }
             }
-            (_, Some('?')) => {
-                self.mode = Mode::Search {
-                    query: String::new(),
-                    forward: false,
-                }
-            }
+            // `?` shows the keys, as everywhere in yaan; `/` then `N`
+            // searches backward.
+            (_, Some('?')) => return Action::Help,
             (_, Some('n')) => (0..count).for_each(|_| self.search_next(true)),
             (_, Some('N')) => (0..count).for_each(|_| self.search_next(false)),
             (_, Some('*')) => self.search_word(),
@@ -1065,7 +1062,16 @@ impl Conflict {
                     self.restore(true);
                 }
             }
-            (_, Some(first @ ('g' | 'd' | 'y' | 'c' | ']' | '[' | 'Z' | 'z'))) => {
+            // `]`/`[`: the next / previous conflict; `}`/`{`: the next /
+            // previous conflicted file.
+            (_, Some(']')) => (0..count).for_each(|_| self.jump_conflict(true)),
+            (_, Some('[')) => (0..count).for_each(|_| self.jump_conflict(false)),
+            (_, Some('}' | '{')) if self.dirty() => {
+                self.notice = Some("E37: No write since last change (:w first)".into());
+            }
+            (_, Some('}')) => return Action::Step(true),
+            (_, Some('{')) => return Action::Step(false),
+            (_, Some(first @ ('g' | 'd' | 'y' | 'c' | 'Z' | 'z'))) => {
                 self.pending = Some(first);
                 self.count = counted;
             }
@@ -1110,13 +1116,6 @@ impl Conflict {
                 self.reindex();
             }
             ('c', Some(choice @ ('o' | 't' | 'b' | '0' | 'B'))) => self.resolve(choice),
-            (']', Some('x')) => (0..count).for_each(|_| self.jump_conflict(true)),
-            ('[', Some('x')) => (0..count).for_each(|_| self.jump_conflict(false)),
-            (']' | '[', Some('q')) if self.dirty() => {
-                self.notice = Some("E37: No write since last change (:w first)".into());
-            }
-            (']', Some('q')) => return Action::Step(true),
-            ('[', Some('q')) => return Action::Step(false),
             ('Z', Some('Z')) => return Action::Write { close: true },
             ('Z', Some('Q')) => return Action::Close,
             ('z', Some('z')) => self.center(),
@@ -1311,19 +1310,18 @@ impl Conflict {
                 (None, Some(first), _) => Line::raw(first.to_string()),
                 (None, None, Some(count)) => Line::raw(count.to_string()),
                 (None, None, None) => Line::styled(
-                    crate::fit_keys_ending(
+                    crate::fit_keys(
                         &[
-                            "]x/[x conflict",
+                            "]/[ conflict",
                             "co/ct/cb/c0 ours/theirs/both/none",
                             ":w write",
                             "/ search",
                             "i insert",
                             "u undo",
-                            "]q next file",
+                            "}/{ next/prev file",
                             "Esc close",
                         ],
                         area.width,
-                        ":help",
                     ),
                     crate::theme::get().options_text,
                 ),
@@ -1572,7 +1570,7 @@ mod tests {
     #[test]
     fn resolves_the_conflict_under_the_cursor_and_undoes() {
         let mut conflict = conflict(TWO);
-        keys(&mut conflict, "]xct");
+        keys(&mut conflict, "]ct");
         assert_eq!(
             conflict.contents(),
             b"a\n<<<<<<< HEAD\none\n||||||| base\nzero\n=======\nuno\n>>>>>>> es\nb\ndos\nc\n"
@@ -1591,7 +1589,7 @@ mod tests {
         let mut conflict = conflict(TWO);
         keys(&mut conflict, "cB");
         assert!(conflict.contents().starts_with(b"a\nzero\nb\n"));
-        keys(&mut conflict, "]xc0");
+        keys(&mut conflict, "]c0");
         assert_eq!(conflict.contents(), b"a\nzero\nb\nc\n");
         // Outside a conflict nothing changes.
         keys(&mut conflict, "ggco");

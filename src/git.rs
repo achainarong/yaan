@@ -342,6 +342,17 @@ pub struct Change {
 }
 
 impl Change {
+    /// A file Git lists no change for, such as a conflict resolved to
+    /// exactly the current branch.
+    pub fn unchanged(path: PathBuf) -> Self {
+        Self {
+            path,
+            original: None,
+            index: '.',
+            working: '.',
+        }
+    }
+
     pub fn previous_path(&self) -> Option<&Path> {
         self.original.as_deref()
     }
@@ -379,6 +390,21 @@ impl Change {
             (self.index, self.working),
             ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D')
         )
+    }
+
+    /// What kind of merge conflict this is, in words, or `None` if the
+    /// file is not conflicted.
+    pub fn conflict_kind(&self) -> Option<&'static str> {
+        Some(match (self.index, self.working) {
+            ('U', 'U') => "both changed",
+            ('A', 'A') => "both added",
+            ('D', 'D') => "both deleted",
+            ('U', 'D') => "deleted by them",
+            ('D', 'U') => "deleted by us",
+            ('A', 'U') => "added by us",
+            ('U', 'A') => "added by them",
+            _ => return None,
+        })
     }
 
     pub fn has_staged(&self) -> bool {
@@ -513,6 +539,54 @@ impl Operation {
             Self::Merge => ("merge", "All conflicts resolved · continue merge"),
             Self::Bisect => return None,
         })
+    }
+}
+
+/// Where yaan remembers the conflicts resolved during the current merge,
+/// rebase, cherry-pick, or revert, so the files window can mark them.
+fn resolved_file(root: &Path) -> Option<PathBuf> {
+    git_dir(root).map(|dir| dir.join("yaan-resolved"))
+}
+
+/// The files yaan saw resolved during the current operation.
+pub fn resolved_conflicts(root: &Path) -> Vec<PathBuf> {
+    resolved_file(root)
+        .and_then(|file| fs::read_to_string(file).ok())
+        .map(|text| text.lines().map(PathBuf::from).collect())
+        .unwrap_or_default()
+}
+
+/// The files that conflicted when the merge, cherry-pick, or revert
+/// started: Git lists them under `# Conflicts:` in `MERGE_MSG`.
+pub fn original_conflicts(root: &Path) -> Vec<PathBuf> {
+    let Some(text) = git_dir(root).and_then(|dir| fs::read_to_string(dir.join("MERGE_MSG")).ok())
+    else {
+        return Vec::new();
+    };
+    text.lines()
+        .skip_while(|line| line.trim() != "# Conflicts:")
+        .skip(1)
+        .map_while(|line| line.strip_prefix('#'))
+        .filter_map(|line| line.strip_prefix('\t'))
+        .filter(|path| !path.starts_with('"'))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Remember the resolved files (`paths` is the whole list), or forget them
+/// all when `paths` is empty.
+pub fn set_resolved_conflicts(root: &Path, paths: &[PathBuf]) {
+    let Some(file) = resolved_file(root) else {
+        return;
+    };
+    if paths.is_empty() {
+        let _ = fs::remove_file(file);
+    } else {
+        let text: String = paths
+            .iter()
+            .map(|path| format!("{}\n", path.to_string_lossy()))
+            .collect();
+        let _ = fs::write(file, text);
     }
 }
 

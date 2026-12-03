@@ -161,9 +161,9 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Merge conflicts",
-        place: "Enter on a conflicted file: a small Vim-like editor (:help shows this)",
+        place: "Enter on a conflicted file: a small Vim-like editor (? or :help shows this)",
         keys: &[
-            ("]x / [x", "Next / previous conflict"),
+            ("] / [", "Next / previous conflict"),
             (
                 "co / ct",
                 "Keep ours (current) / theirs (incoming) for the conflict under the cursor",
@@ -180,8 +180,8 @@ pub const SECTIONS: &[Section] = &[
                 "Top / middle / bottom of the screen; scroll the cursor line",
             ),
             (
-                "/ ? n N *",
-                "Search forward / backward, next / previous match, word under the cursor",
+                "/ n N *",
+                "Search, next / previous match, the word under the cursor",
             ),
             ("i a I A o O", "Insert mode (Esc back to normal mode)"),
             (
@@ -197,7 +197,10 @@ pub const SECTIONS: &[Section] = &[
             ),
             (":wq, :x, ZZ", "Write and close"),
             (":q, :q!, Esc", "Close (:q! discards unwritten changes)"),
-            ("]q / [q", "Next / previous conflicted file (after :w)"),
+            (
+                "} / {",
+                "Next / previous conflicted file (after :w; also :next / :prev)",
+            ),
             (":noh", "Hide search highlights"),
             (
                 ":edit / :mergetool",

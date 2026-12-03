@@ -187,14 +187,14 @@ use an SSH agent or a credential helper.
   each marker labelled (`(Current change · HEAD · 1/5)`). A status line
   shows the mode, the file (`[+]` when changed), the merge, and the cursor
   position. Move with Vim motions (`hjkl`, `w`/`b`, `gg`/`G`, `42G`,
-  Ctrl+D/U, counts), search with `/`, `?`, `n`/`N`, and `*`, and jump
-  between conflicts with `]x`/`[x`. `co`, `ct`, `cb`, `c0`, and `cB` keep
+  Ctrl+D/U, counts), search with `/`, `n`/`N`, and `*`, and jump
+  between conflicts with `]`/`[`. `co`, `ct`, `cb`, `c0`, and `cB` keep
   ours, theirs, both, neither, or the base for the conflict under the
   cursor. Edit freely: `i a I A o O` insert, `x`, `D`, `dd`, `cc`, `V` with
   `d`/`y`, `yy`, `p`/`P`, and `u`/Ctrl+R undo and redo. `:w` (or Ctrl+S)
   writes; once no conflict is left the file is staged by default and the
   next conflicted file opens. `:wq`/`ZZ` write and close, `:q!` discards,
-  `]q`/`[q` move between conflicted files, and `:help` lists the keys.
+  `}`/`{` move between conflicted files, and `?` (or `:help`) lists the keys.
   `:edit` opens your editor and `:mergetool` runs `git mergetool`; when
   you return, conflicted files (both modified or both added) without
   markers are staged. Set `autoStageResolvedConflicts: false` under `git:`

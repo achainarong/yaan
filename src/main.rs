@@ -330,9 +330,24 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         .panel
         .or_else(|| args.filter.as_ref().map(|_| git_ui::View::Commits))
         .or_else(|| panel_alias.flatten());
-    let directory = target
-        .canonicalize()
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", target.display())))?;
+    let directory = match target.canonicalize() {
+        Ok(directory) => directory,
+        // The shell's folder was deleted (and maybe made again) while it
+        // stood in it: `.` is gone, but the path it had may exist again.
+        Err(error) if target == Path::new(".") && error.kind() == io::ErrorKind::NotFound => {
+            std::env::var_os("PWD")
+                .map(PathBuf::from)
+                .and_then(|pwd| pwd.canonicalize().ok())
+                .ok_or_else(|| {
+                    io::Error::other(
+                        "the current folder was deleted; cd into a folder that exists and try again",
+                    )
+                })?
+        }
+        Err(error) => {
+            return Err(io::Error::new(error.kind(), format!("{}: {error}", target.display())).into());
+        }
+    };
     if !directory.is_dir() {
         return Err(format!("{} is not a directory", directory.display()).into());
     }
@@ -729,22 +744,18 @@ fn control(key: KeyEvent, character: char) -> bool {
 /// A footer of key hints, most important first: as many as fit in `width`
 /// columns, always ending with `? help` so the rest stays one key away.
 fn fit_keys(keys: &[&str], width: u16) -> String {
-    fit_keys_ending(keys, width, "? help")
-}
-
-/// `fit_keys` with another last hint, such as `:help` where `?` searches.
-fn fit_keys_ending(keys: &[&str], width: u16, last: &str) -> String {
     use unicode_width::UnicodeWidthStr;
+    const HELP: &str = "? help";
     let width = usize::from(width);
     let mut line = String::new();
     for key in keys {
         let candidate = format!("{line} {key} ·");
-        if candidate.width() + last.width() + 1 > width {
+        if candidate.width() + HELP.len() + 1 > width {
             break;
         }
         line = candidate;
     }
-    format!("{line} {last}")
+    format!("{line} {HELP}")
 }
 
 fn typed_character(key: KeyEvent) -> Option<char> {

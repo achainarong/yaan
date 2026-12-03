@@ -138,6 +138,9 @@ pub struct Repository {
     /// A conflicted file was just resolved from the editor: once the status
     /// refreshes, open the next conflicted file.
     conflict_flow: bool,
+    /// Files whose merge conflict was resolved during the current Git
+    /// operation (kept in `.git/yaan-resolved`), marked `✓ resolved`.
+    resolved: Vec<PathBuf>,
     /// Tab from the files list: the diff on the right has the keys (`j`/`k`
     /// scroll, `]`/`[` next file); the next Tab goes to window 3.
     diff_focus: bool,
@@ -310,6 +313,7 @@ impl Repository {
             patch: None,
             conflict: None,
             conflict_flow: false,
+            resolved: Vec::new(),
             diff_focus: false,
             last_resolution: None,
             pager_index: 0,
@@ -571,7 +575,8 @@ impl Repository {
             .and_then(|row| row.change)
             .unwrap_or_default();
         match snapshot.status {
-            Ok(status) => {
+            Ok(mut status) => {
+                self.track_resolved(&mut status, snapshot.operation.is_some());
                 let still_listed = path
                     .as_ref()
                     .and_then(|path| status.changes.iter().position(|file| &file.path == path));
@@ -3706,7 +3711,7 @@ impl Repository {
                     self.help = Some(crate::keys::Help::new(Some("Merge conflicts")));
                 }
                 conflicts::Action::Step(forward) => {
-                    // The editor refuses `]q` with unwritten changes.
+                    // The editor refuses `}` with unwritten changes.
                     let current = conflict.path.clone();
                     self.conflict_flow = false;
                     self.step_conflict(&current, forward);
@@ -4410,7 +4415,7 @@ impl Repository {
         if self.config.auto_stage_conflicts {
             let result = git::literal_command(&self.root)
                 .args(["add", "--"])
-                .arg(path)
+                .arg(&path)
                 .output()
                 .and_then(git::checked)
                 .map(|_| ())
@@ -4418,7 +4423,20 @@ impl Repository {
                     io::Error::other(format!("Resolution saved; staging failed: {error}"))
                 });
             self.conflict_flow = result.is_ok() && !close;
-            self.finish(result, "✓ Resolved and staged · d to undo");
+            let unchanged = result.is_ok()
+                && git::literal_command(&self.root)
+                    .args(["diff", "--quiet", "HEAD", "--"])
+                    .arg(&path)
+                    .status()
+                    .is_ok_and(|status| status.success());
+            self.finish(
+                result,
+                if unchanged {
+                    "✓ Resolved and staged · same as your branch, so nothing changes in it · d to undo"
+                } else {
+                    "✓ Resolved and staged · d to undo"
+                },
+            );
         } else {
             self.finish(
                 Ok(()),
@@ -4507,6 +4525,60 @@ impl Repository {
                 false
             }
         }
+    }
+
+    /// Note conflicts resolved since the last status (by any means: the
+    /// editor, staging, a merge tool, or Git itself), and keep resolved
+    /// files in the list even when they now match the current branch.
+    fn track_resolved(&mut self, status: &mut git::Status, operation: bool) {
+        if !operation {
+            if !self.resolved.is_empty() || self.status.is_none() {
+                git::set_resolved_conflicts(&self.root, &[]);
+            }
+            self.resolved.clear();
+            return;
+        }
+        let mut resolved = if self.status.is_none() {
+            git::resolved_conflicts(&self.root)
+        } else {
+            self.resolved.clone()
+        };
+        // Files that conflicted before: in the last status, or, on opening,
+        // the ones Git noted when the operation started.
+        let was_conflicted = match &self.status {
+            Some(old) => old
+                .changes
+                .iter()
+                .filter(|change| change.conflicted())
+                .map(|change| change.path.clone())
+                .collect(),
+            None => git::original_conflicts(&self.root),
+        };
+        for path in was_conflicted {
+            let conflicted = status
+                .changes
+                .iter()
+                .any(|change| change.path == path && change.conflicted());
+            if !conflicted && !resolved.contains(&path) {
+                resolved.push(path);
+            }
+        }
+        for path in &resolved {
+            if !status.changes.iter().any(|change| &change.path == path) {
+                let at = status
+                    .changes
+                    .iter()
+                    .position(|change| change.path > *path)
+                    .unwrap_or(status.changes.len());
+                status
+                    .changes
+                    .insert(at, git::Change::unchanged(path.clone()));
+            }
+        }
+        if resolved != self.resolved {
+            git::set_resolved_conflicts(&self.root, &resolved);
+        }
+        self.resolved = resolved;
     }
 
     /// The conflicted files, in status order.
@@ -5296,12 +5368,27 @@ impl Repository {
                     change.name()
                 };
                 let (index, working, name_color) = change_colors(change);
-                Line::from(vec![
+                let mut spans = vec![
                     Span::raw(indent),
                     Span::styled(change.index.to_string(), index),
                     Span::styled(format!("{} ", change.working), working),
                     Span::styled(name, name_color),
-                ])
+                ];
+                if let Some(kind) = change.conflict_kind() {
+                    spans.push(Span::styled(
+                        format!("  ⚠ {kind}"),
+                        Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ));
+                } else if self.resolved.contains(&change.path) {
+                    spans.push(Span::styled(
+                        "  ✓ resolved",
+                        Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+                    ));
+                    if change.index == '.' && change.working == '.' {
+                        spans.push(Span::styled(" · same as your branch", Color::DarkGray));
+                    }
+                }
+                Line::from(spans)
             } else {
                 let arrow = if self.files.collapsed(&row.path) {
                     '▶'
