@@ -119,6 +119,8 @@ pub struct Actions {
     pending: Option<(Spec, String)>,
     confirming: bool,
     force_push: Option<Box<Command>>,
+    /// A prompt opened on its own, not from the menu: Esc closes it.
+    standalone: bool,
     /// Where the last frame drew the popup, for the mouse.
     popup: Rect,
     /// Known authors for author prompts, loaded on first need, and the
@@ -1088,6 +1090,22 @@ impl Actions {
         menu
     }
 
+    /// `P` on a branch without an upstream: ask where to push it, prefilled
+    /// with `remote branch`, then push and set the upstream, like LazyGit.
+    pub fn push_set_upstream(suggestion: String, config: Rc<Config>) -> Self {
+        let spec = special(
+            "Push and set upstream",
+            Operation::PushSetUpstream,
+            Some("No upstream yet. Push to remote and branch, e.g. origin main"),
+            false,
+        );
+        let mut menu = Self::new(None, None, config);
+        menu.menu.specs = vec![spec];
+        menu.pending = Some((spec, suggestion));
+        menu.standalone = true;
+        menu
+    }
+
     pub fn continue_after_conflicts(operation: git::Operation, config: Rc<Config>) -> Option<Self> {
         let (_, label) = operation.continuation()?;
         let spec = special(
@@ -1313,6 +1331,7 @@ impl Actions {
             pending: None,
             confirming: false,
             force_push: None,
+            standalone: false,
             popup: Rect::default(),
             authors: None,
             suggestion: 0,
@@ -1504,6 +1523,7 @@ impl Actions {
                 self.suggestion = 0;
             }
             match key.code {
+                KeyCode::Esc if self.standalone => return Action::Close,
                 KeyCode::Esc => self.pending = None,
                 KeyCode::Enter if !value.trim().is_empty() => {
                     if spec.confirm {

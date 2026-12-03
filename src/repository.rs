@@ -1790,6 +1790,13 @@ impl Repository {
             }
             Operation::Push => {
                 let branch = rebase::branch(&self.root)?;
+                if let Some(suggestion) = git::suggested_upstream(&self.root, &branch)? {
+                    self.actions = Some(Actions::push_set_upstream(
+                        suggestion,
+                        Rc::clone(&self.config),
+                    ));
+                    return Ok(None);
+                }
                 if let Some((destination, command)) = git::upstream_push_lease(&self.root, &branch)?
                 {
                     if self.config.disable_force_pushing {

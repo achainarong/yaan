@@ -1293,6 +1293,32 @@ pub fn push_upstream_command(
     Ok(command)
 }
 
+/// For a branch without an upstream, the `remote branch` to suggest when
+/// pushing it: `None` when the branch already has an upstream remote.
+/// The remote is the branch's pushRemote, then remote.pushDefault, then
+/// `origin`, then the first remote.
+pub fn suggested_upstream(path: &Path, branch: &str) -> Result<Option<String>> {
+    if branch == "(detached)" || branch.is_empty() {
+        return Err(io::Error::other("Switch to a branch before pushing"));
+    }
+    let config = |key: &str| text(path, ["config", "--get", key]).ok();
+    if config(&format!("branch.{branch}.remote")).is_some() {
+        return Ok(None);
+    }
+    let remotes: Vec<String> = text(path, ["remote"])?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let remote = config(&format!("branch.{branch}.pushRemote"))
+        .or_else(|| config("remote.pushDefault"))
+        .filter(|remote| remotes.contains(remote))
+        .or_else(|| remotes.iter().find(|remote| *remote == "origin").cloned())
+        // Several remotes and none preferred: suggest the first; it stays editable.
+        .or_else(|| remotes.first().cloned())
+        .ok_or_else(|| io::Error::other("No remotes configured; add one first"))?;
+    Ok(Some(format!("{remote} {branch}")))
+}
+
 fn push_destination(path: &Path, branch: &str) -> Result<(String, String)> {
     if branch == "(detached)" || branch.is_empty() {
         return Err(io::Error::other("Switch to a branch before pushing"));
@@ -1505,6 +1531,31 @@ mod tests {
         git(path, &["config", "commit.gpgsign", "false"]);
         git(path, &["config", "core.hooksPath", ".git/hooks"]);
         git(path, &["config", "status.renames", "true"]);
+    }
+
+    #[test]
+    fn suggests_an_upstream_only_for_a_branch_without_one() {
+        let repo = tempdir().unwrap();
+        let root = repo.path();
+        init(root);
+        assert!(suggested_upstream(root, "feature").is_err(), "no remotes");
+        git(root, &["remote", "add", "fork", "https://example.invalid/fork"]);
+        assert_eq!(
+            suggested_upstream(root, "feature").unwrap().as_deref(),
+            Some("fork feature")
+        );
+        git(root, &["remote", "add", "origin", "https://example.invalid/o"]);
+        assert_eq!(
+            suggested_upstream(root, "feature").unwrap().as_deref(),
+            Some("origin feature")
+        );
+        git(root, &["config", "remote.pushDefault", "fork"]);
+        assert_eq!(
+            suggested_upstream(root, "feature").unwrap().as_deref(),
+            Some("fork feature")
+        );
+        git(root, &["config", "branch.feature.remote", "origin"]);
+        assert_eq!(suggested_upstream(root, "feature").unwrap(), None);
     }
 
     #[test]
