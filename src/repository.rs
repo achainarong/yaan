@@ -32,7 +32,7 @@ use crate::{
 };
 use git::{DiffSide, Status};
 
-#[derive(Clone, Copy, Default, clap::ValueEnum)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum ScreenMode {
     #[default]
     Normal,
@@ -85,6 +85,9 @@ pub struct Repository {
     root: PathBuf,
     config: Rc<Config>,
     screen: ScreenMode,
+    /// The screen mode yaan started in (flag or `gui.screenMode`); Esc
+    /// returns to it.
+    start_screen: ScreenMode,
     active_operation: Option<git::Operation>,
     status: Option<Status>,
     files: Files,
@@ -266,6 +269,7 @@ impl Repository {
             files: Files::new(config.show_file_tree),
             config,
             screen,
+            start_screen: screen,
             active_operation: None,
             status: None,
             overview: [None, None, None],
@@ -1601,6 +1605,22 @@ impl Repository {
                 };
                 if let Some(panel) = panel {
                     panel.toggle_remote(&root);
+                }
+                return true;
+            }
+            // LazyGit's `d`: delete the local branch (never a remote one).
+            (View::Branches, 'd') => {
+                let Some(item) = self.active_panel().and_then(Panel::selected).cloned() else {
+                    return true;
+                };
+                if item.head {
+                    self.message = Some((
+                        "You can't delete the checked-out branch; switch to another one first"
+                            .into(),
+                        Color::Yellow,
+                    ));
+                } else {
+                    self.actions = Some(Actions::delete_branch(Rc::clone(&self.config), item));
                 }
                 return true;
             }
@@ -3714,6 +3734,12 @@ impl Repository {
                 self.run_action(request);
                 return false;
             }
+        }
+        // Esc leaves a larger right pane (`+`/`_`) before it clears a
+        // filter, closes a panel, or leaves the repository.
+        if key.code == KeyCode::Esc && self.screen != self.start_screen && !self.editing() {
+            self.screen = self.start_screen;
+            return false;
         }
         if let Some(panel) = &self.panel
             && !panel.editing()

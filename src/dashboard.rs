@@ -646,6 +646,8 @@ impl Dashboard {
             (KeyCode::Left | KeyCode::Tab | KeyCode::BackTab, _) | (_, Some('h')) => {
                 self.preview_focus = false
             }
+            // Esc unzooms the preview before it closes it.
+            (KeyCode::Esc, _) if self.preview_zoom => self.preview_zoom = false,
             (KeyCode::Esc, _) | (_, Some('q')) => self.hide_changes(),
             (_, Some('+')) => self.preview_zoom = !self.preview_zoom,
             (_, Some('J')) => self.diff_offset = self.diff_offset.saturating_add(step),
@@ -788,6 +790,8 @@ impl Dashboard {
         if key.code == KeyCode::Esc {
             if self.searching {
                 self.searching = false;
+            } else if self.preview_zoom {
+                self.preview_zoom = false;
             } else if self.changes_shown {
                 self.hide_changes();
             } else if self.query.is_empty() {

@@ -406,6 +406,9 @@ const GENERAL: &[Spec] = &[
 /// LazyGit's `n`: a new branch starting at the selection, checked out.
 pub const NEW_BRANCH: &str = "New branch from here and switch to it";
 
+/// The local-branch entries `d` offers.
+const DELETE_BRANCH: [&str; 2] = ["Delete branch (merged only)", "Force-delete branch"];
+
 const LOCAL_BRANCH: &[Spec] = &[
     git_op("Switch to branch", &["switch", "--", "$name"], None, false),
     git_op(
@@ -1059,6 +1062,19 @@ impl Actions {
                 confirm,
             ),
         ];
+        menu.reset_selection();
+        menu
+    }
+
+    /// LazyGit's `d` on a local branch: delete it locally, merged only or
+    /// forced. Never on a remote (see `no_action_deletes_a_remote_branch`).
+    pub fn delete_branch(config: Rc<Config>, target: Item) -> Self {
+        let mut menu = Self::new(None, Some(target), config);
+        menu.menu.specs = LOCAL_BRANCH
+            .iter()
+            .filter(|spec| DELETE_BRANCH.contains(&spec.label))
+            .copied()
+            .collect();
         menu.reset_selection();
         menu
     }

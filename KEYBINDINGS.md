@@ -18,7 +18,7 @@ Any window, unless a popup or a text field has the keys.
 | `[ / ]` | Previous / next tab of the window |
 | `Ctrl+W h/l/j/k` | Vim window moves: list, right pane, next or previous window |
 | `Ctrl+W w / W / p` | Cycle forward / backward, return to the last window |
-| `+ / _` | Larger / smaller right pane (in a side window, + opens it full screen) |
+| `+ / _` | Larger / smaller right pane (in a side window, + opens it full screen); Esc returns to the normal size first |
 | `m` | Actions menu for the selection (type / to search it) |
 | `p / P` | Pull / push the current branch |
 | `X` | During a merge: abort it, or abort and reset to the remote branch (? explains) |
@@ -129,6 +129,7 @@ Window 3 (Alt+3): Local, one tab per remote, Remotes, Tags.
 | `/` | Filter the tab's list as you type; Enter keeps it, Esc clears it |
 | `Space` | Check out the branch (a remote branch you have locally switches to yours; a tag as detached HEAD); on a remote in Remotes, show or hide its branches under it |
 | `n` | New branch from the selected one, and switch to it |
+| `d` | Delete the local branch: merged only or forced (never on a remote) |
 | `Enter` | The branch's commits, or a remote's branches |
 | `o` | The branch's commits (full screen) |
 | `M` | Merge into the current branch: merge, --no-ff, fast-forward only, squash, or rebase onto it; ? in that menu explains each |

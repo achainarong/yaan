@@ -45,7 +45,7 @@ pub const SECTIONS: &[Section] = &[
             ),
             (
                 "+ / _",
-                "Larger / smaller right pane (in a side window, + opens it full screen)",
+                "Larger / smaller right pane (in a side window, + opens it full screen); Esc returns to the normal size first",
             ),
             ("m", "Actions menu for the selection (type / to search it)"),
             ("p / P", "Pull / push the current branch"),
@@ -199,6 +199,10 @@ pub const SECTIONS: &[Section] = &[
                 "Check out the branch (a remote branch you have locally switches to yours; a tag as detached HEAD); on a remote in Remotes, show or hide its branches under it",
             ),
             ("n", "New branch from the selected one, and switch to it"),
+            (
+                "d",
+                "Delete the local branch: merged only or forced (never on a remote)",
+            ),
             ("Enter", "The branch's commits, or a remote's branches"),
             ("o", "The branch's commits (full screen)"),
             (
