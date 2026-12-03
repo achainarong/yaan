@@ -331,7 +331,15 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         return Err("an interactive terminal is required".into());
     }
 
-    git::check()?;
+    // `git --version` only proves Git runs; check it alongside the first
+    // repository lookup instead of before it.
+    let git_check = std::thread::spawn(git::check);
+    let checked_git = move || -> Result<(), Box<dyn Error>> {
+        git_check
+            .join()
+            .map_err(|_| "cannot run git")?
+            .map_err(Into::into)
+    };
     if let Some(git_dir) = &args.git_dir {
         git::use_explicit_repo(directory.clone(), git_dir.canonicalize()?)?;
     }
@@ -340,11 +348,11 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         .or_else(|| (config.recursive && args.git_dir.is_none()).then_some(None))
         .map(|depth| depth.unwrap_or(config.max_depth));
     let dirty = args.dirty || (config.dirty && args.git_dir.is_none());
-    let mut root = if args.overview || dirty || recursive.is_some() {
-        None
-    } else {
-        git::worktree(&directory)?
-    };
+    let lookup =
+        (!(args.overview || dirty || recursive.is_some())).then(|| git::worktree(&directory));
+    // A missing Git explains a failed lookup better than the lookup does.
+    checked_git()?;
+    let mut root = lookup.transpose()?.flatten();
     // A workspace holding a single repository opens it directly; the
     // overview only helps when there is something to choose between.
     if root.is_none() && !args.overview && !args.dirty && args.git_dir.is_none() {

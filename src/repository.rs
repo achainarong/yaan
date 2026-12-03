@@ -156,6 +156,32 @@ pub struct Repository {
     blame: Option<crate::blame::Blame>,
     /// The recent repositories popup (LazyGit's Enter on the status window).
     recent: Option<(Vec<PathBuf>, crate::Navigation)>,
+    /// Side window lists being read on background threads, with the tab
+    /// each read is for.
+    slot_jobs: [Option<SlotJob>; 3],
+    /// `git remote`, read once per refresh instead of on every draw.
+    remotes: std::cell::RefCell<Option<Vec<String>>>,
+    /// A stage or unstage running on a background thread; the file list
+    /// already shows its expected result.
+    stage_job: Option<StageJob>,
+    /// A refresh reading Git on a background thread after an action, a
+    /// timer, or regained focus; the screen keeps the last state meanwhile.
+    /// With whether its result reloads the side windows.
+    refresh_job: Option<(std::sync::mpsc::Receiver<Snapshot>, bool)>,
+    /// Diffs of the files window read on background threads: the cache by
+    /// selection, the read in flight with the cache generation it belongs
+    /// to, the selection wanted, and the one shown.
+    diff_cache: HashMap<DiffKey, Vec<String>>,
+    diff_job: Option<(DiffKey, u64, std::sync::mpsc::Receiver<Vec<String>>)>,
+    diff_generation: u64,
+    diff_wanted: Option<DiffKey>,
+    diff_shown: Option<DiffKey>,
+    /// Bumped whenever `diff` changes, for `diff_render`.
+    diff_version: u64,
+    diff_render: git::RenderedDiff,
+    /// The diff pane's inner width at the last draw, so a search counts
+    /// the same (wrapped) rows that are shown.
+    diff_width: u16,
 }
 
 impl Repository {
@@ -284,11 +310,26 @@ impl Repository {
             rebase_progress: None,
             blame: None,
             recent: None,
+            slot_jobs: [None, None, None],
+            remotes: std::cell::RefCell::new(None),
+            stage_job: None,
+            refresh_job: None,
+            diff_cache: HashMap::new(),
+            diff_job: None,
+            diff_generation: 0,
+            diff_wanted: None,
+            diff_shown: None,
+            diff_version: 0,
+            diff_render: git::RenderedDiff::default(),
+            diff_width: 1,
         };
         repository.status_view = usize::from(repository.config.status_all_branches_log);
         let restore = view.is_none();
         repository.restore_state(restore);
-        repository.refresh();
+        // Draw at once; the status fills in from a background read, and keys
+        // that act on it wait for it (`settle_pending`).
+        // The side windows load themselves as they are first drawn.
+        repository.refresh_in_background(false);
         if let Some(view) = view {
             repository.open_panel(view);
         }
@@ -329,7 +370,8 @@ impl Repository {
             let tab = (view, scope.clone());
             // A remote may have been removed since.
             if self.window_tabs(window).contains(&tab) {
-                self.overview[slot] = Some(self.tab_panel(&tab));
+                self.overview[slot] = Some(self.pending_panel(&tab));
+                self.load_slot_in_background(slot);
             }
         }
         if let Some(window) = repo.window {
@@ -430,7 +472,62 @@ impl Repository {
             .get(self.files.selected()?.change?)
     }
 
+    /// Read Git now and show the result.
     fn refresh(&mut self) {
+        self.settle_stage();
+        self.refresh_job = None;
+        let snapshot = Snapshot::read(&self.root, true);
+        self.apply_status(snapshot, true);
+    }
+
+    /// Read Git on a background thread and show the result when it
+    /// arrives; keys that act on the status wait for it (`settle_pending`).
+    fn refresh_in_background(&mut self, panels: bool) {
+        self.settle_stage();
+        let root = self.root.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(Snapshot::read(&root, true));
+        });
+        self.refresh_job = Some((receiver, panels));
+    }
+
+    fn tick_refresh(&mut self) {
+        if let Some((receiver, panels)) = &self.refresh_job {
+            let panels = *panels;
+            match receiver.try_recv() {
+                Ok(snapshot) => {
+                    self.refresh_job = None;
+                    self.apply_status(snapshot, panels);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.refresh_job = None,
+            }
+        }
+    }
+
+    fn settle_refresh(&mut self) {
+        if let Some((receiver, panels)) = self.refresh_job.take()
+            && let Ok(snapshot) = receiver.recv()
+        {
+            self.apply_status(snapshot, panels);
+        }
+    }
+
+    /// Wait for background work whose result a key may act on: a stage,
+    /// a refresh, and the selected file's diff.
+    fn settle_pending(&mut self) {
+        self.settle_stage();
+        self.settle_refresh();
+        self.settle_diff();
+    }
+
+    /// Show a freshly read status, and with `panels` reload the side
+    /// windows too.
+    fn apply_status(&mut self, snapshot: Snapshot, panels: bool) {
+        if let Some(remotes) = snapshot.remotes {
+            self.remotes.replace(Some(remotes));
+        }
         let previous_operation = self.active_operation;
         let had_conflicts = self
             .status
@@ -443,7 +540,7 @@ impl Repository {
             .selected()
             .and_then(|row| row.change)
             .unwrap_or_default();
-        match git::status(&self.root, true) {
+        match snapshot.status {
             Ok(status) => {
                 let still_listed = path
                     .as_ref()
@@ -469,10 +566,8 @@ impl Repository {
                 };
                 self.files.rebuild(&status.changes, next_conflict);
                 self.status = Some(status);
-                self.active_operation = git::operation(&self.root);
-                self.rebase_progress = self
-                    .active_operation
-                    .and_then(|_| git::rebase_progress(&self.root));
+                self.active_operation = snapshot.operation;
+                self.rebase_progress = snapshot.rebase_progress;
             }
             Err(error) => {
                 self.status = None;
@@ -486,13 +581,16 @@ impl Repository {
         {
             self.choose_diff_side();
         }
+        self.invalidate_diffs();
         self.show_diff();
         self.status_main = None;
         if let Some(panel) = &mut self.panel {
             panel.refresh(&self.root, self.history_filter.as_ref());
         }
-        for slot in self.overview.iter_mut().flatten() {
-            slot.refresh(&self.root, self.history_filter.as_ref());
+        if panels {
+            for slot in 0..self.overview.len() {
+                self.load_slot_in_background(slot);
+            }
         }
         if had_conflicts
             && let Some(operation) = self.active_operation
@@ -560,15 +658,28 @@ impl Repository {
     /// The tabs of an overview window, LazyGit style. Branches split into
     /// local branches, one tab per remote, the remotes themselves, and tags.
     fn window_tabs(&self, window: usize) -> Vec<Tab> {
+        self.tabs_of(window, true)
+    }
+
+    /// The tabs of `window`. Without `read`, remotes not yet read in the
+    /// background are left out instead of read now, for drawing.
+    fn tabs_of(&self, window: usize, read: bool) -> Vec<Tab> {
         match window.checked_sub(FIRST_SIDE) {
             Some(0) => {
                 let mut tabs = vec![(View::Branches, None)];
-                let remotes = git::text(&self.root, ["remote"]).unwrap_or_default();
+                let mut cached = self.remotes.borrow_mut();
+                let remotes = if read {
+                    cached
+                        .get_or_insert_with(|| git::remotes(&self.root))
+                        .clone()
+                } else {
+                    cached.clone().unwrap_or_default()
+                };
+                drop(cached);
                 tabs.extend(
                     remotes
-                        .lines()
-                        .filter(|remote| !remote.is_empty())
-                        .map(|remote| (View::RemoteBranches, Some(remote.to_owned()))),
+                        .into_iter()
+                        .map(|remote| (View::RemoteBranches, Some(remote))),
                 );
                 tabs.extend([(View::Remotes, None), (View::Tags, None)]);
                 tabs
@@ -587,7 +698,8 @@ impl Repository {
     fn slot_tab(&self, slot: usize) -> Tab {
         self.overview[slot].as_ref().map_or_else(
             || {
-                self.window_tabs(slot + FIRST_SIDE)
+                // The first tab never depends on the remotes.
+                self.tabs_of(slot + FIRST_SIDE, false)
                     .into_iter()
                     .next()
                     .unwrap_or((View::Commits, None))
@@ -596,26 +708,76 @@ impl Repository {
         )
     }
 
-    fn tab_panel(&self, (view, scope): &Tab) -> Panel {
-        let mut panel = Panel::new(
-            &self.root,
-            *view,
-            self.history_filter.as_ref(),
-            Rc::clone(&self.config),
-            self.diff_options,
-        );
-        if let Some(scope) = scope {
-            panel.set_scope(&self.root, scope, self.history_filter.as_ref());
+    fn ensure_slot(&mut self, slot: usize) -> &mut Panel {
+        if self.overview[slot].is_none() {
+            let panel = self.pending_panel(&self.slot_tab(slot));
+            self.overview[slot] = Some(panel);
+            self.load_slot_in_background(slot);
         }
+        self.overview[slot].as_mut().expect("slot was just filled")
+    }
+
+    /// An empty side window list for `tab`; `load_slot_in_background` fills it.
+    fn pending_panel(&self, (view, scope): &Tab) -> Panel {
+        let mut panel = Panel::pending(*view, Rc::clone(&self.config), self.diff_options);
+        panel.set_pending_scope(scope.clone());
         panel
     }
 
-    fn ensure_slot(&mut self, slot: usize) -> &mut Panel {
-        if self.overview[slot].is_none() {
-            let panel = self.tab_panel(&self.slot_tab(slot));
-            self.overview[slot] = Some(panel);
+    /// Read a side window's list on a background thread, so opening the
+    /// repository and refreshing after an action draw without waiting for
+    /// the branch, commit, and stash lists. The window keeps its rows
+    /// until the new ones arrive.
+    fn load_slot_in_background(&mut self, slot: usize) {
+        let Some(panel) = self.overview[slot].as_mut() else {
+            return;
+        };
+        let Some(request) = panel.load_request(&self.root, self.history_filter.as_ref()) else {
+            panel.refresh(&self.root, self.history_filter.as_ref());
+            return;
+        };
+        let tab = tab_of(panel);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(request.run());
+        });
+        self.slot_jobs[slot] = Some((tab, receiver));
+    }
+
+    /// Show side window lists that finished loading.
+    fn tick_slots(&mut self) {
+        for slot in 0..self.slot_jobs.len() {
+            let Some((_, receiver)) = &self.slot_jobs[slot] else {
+                continue;
+            };
+            match receiver.try_recv() {
+                Ok(items) => self.apply_slot(slot, items),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.slot_jobs[slot] = None,
+            }
         }
-        self.overview[slot].as_mut().expect("slot was just filled")
+    }
+
+    /// Wait for a side window's list, before keys act on its rows.
+    fn settle_slot(&mut self, slot: usize) {
+        if let Some((_, receiver)) = &self.slot_jobs[slot] {
+            match receiver.recv() {
+                Ok(items) => self.apply_slot(slot, items),
+                Err(_) => self.slot_jobs[slot] = None,
+            }
+        }
+    }
+
+    fn apply_slot(&mut self, slot: usize, items: io::Result<Vec<Item>>) {
+        let Some((tab, _)) = self.slot_jobs[slot].take() else {
+            return;
+        };
+        // The window may show another tab by now.
+        if let Some(panel) = self.overview[slot].as_mut()
+            && tab_of(panel) == tab
+        {
+            panel.apply_items(items);
+        }
     }
 
     /// LazyGit-style window keys: Alt+1-5 focus a window and h/l or ←/→
@@ -682,7 +844,8 @@ impl Repository {
                 .as_ref()
                 .is_none_or(|panel| tab_of(panel) != tab)
         {
-            self.overview[slot] = Some(self.tab_panel(&tab));
+            self.overview[slot] = Some(self.pending_panel(&tab));
+            self.load_slot_in_background(slot);
         }
     }
 
@@ -690,7 +853,7 @@ impl Repository {
     /// marked, for its box title.
     fn tab_titles(&self, window: usize, panel: &Panel) -> Vec<(String, bool)> {
         let current = tab_of(panel);
-        let tabs = self.window_tabs(window);
+        let tabs = self.tabs_of(window, false);
         if tabs.len() < 2 {
             return Vec::new();
         }
@@ -713,6 +876,7 @@ impl Repository {
             return;
         };
         self.ensure_slot(slot);
+        self.settle_slot(slot);
         self.panel = self.overview[slot].take();
         self.zoomed = Some(slot);
     }
@@ -992,6 +1156,20 @@ impl Repository {
 
     /// Load previews deferred while the selection moved.
     pub fn tick_previews(&mut self) {
+        self.tick_stage();
+        self.tick_refresh();
+        self.tick_diff();
+        self.tick_slots();
+        // Only the shown preview is computed; the others wait until their
+        // window is focused.
+        let focused = self.slot().filter(|_| self.panel.is_none());
+        if let Some(panel) = self
+            .panel
+            .as_mut()
+            .or_else(|| focused.and_then(|slot| self.overview[slot].as_mut()))
+        {
+            panel.ensure_preview(&self.root);
+        }
         for panel in self
             .panel
             .iter_mut()
@@ -1007,6 +1185,10 @@ impl Repository {
             .iter()
             .chain(self.overview.iter().flatten())
             .any(Panel::preview_pending)
+            || self.slot_jobs.iter().any(Option::is_some)
+            || self.stage_job.is_some()
+            || self.refresh_job.is_some()
+            || self.diff_job.is_some()
     }
 
     pub fn tick_command_log(&mut self) {
@@ -1016,6 +1198,7 @@ impl Repository {
                 .success
                 .unwrap_or_else(|| "Custom command finished".into());
             self.finish(completion.result, &success);
+            self.settle_refresh();
             if completion.check_for_conflicts
                 && self
                     .status
@@ -1047,10 +1230,9 @@ impl Repository {
             && self.custom.is_none()
             && self.recent.is_none()
             && self.blame.is_none()
+            && self.refresh_job.is_none()
         {
-            let offset = self.offset;
-            self.refresh();
-            self.offset = offset;
+            self.refresh_in_background(true);
         }
     }
 
@@ -1096,15 +1278,17 @@ impl Repository {
     }
 
     /// Rows of the rendered diff that contain the search query.
-    fn search_matches(&self) -> Vec<usize> {
+    fn search_matches(&mut self) -> Vec<usize> {
         let Some((query, _)) = &self.diff_search else {
             return Vec::new();
         };
         let query = query.to_lowercase();
-        git::matching_rows(
-            &git::diff_lines(self.diff.iter().map(String::as_str), 1),
-            &query,
-        )
+        let rows = self
+            .diff_render
+            .rows(self.diff_version, self.diff_width, || {
+                self.diff.iter().map(String::as_str)
+            });
+        git::matching_rows(rows, &query)
     }
 
     /// Scroll to the next (or previous) match, wrapping around. `start`
@@ -2235,21 +2419,184 @@ impl Repository {
         crate::undo::History::run(&mut self.undo, &self.root, &mut self.command_log, redo)
     }
 
+    /// The files window's selection as a diff to show.
+    fn diff_key(&self) -> Option<DiffKey> {
+        let row = self.files.selected()?;
+        Some(match self.selected() {
+            Some(change) => DiffKey {
+                path: change.path.clone(),
+                directory: false,
+                side: self.side,
+            },
+            None => DiffKey {
+                path: row.path.clone(),
+                directory: true,
+                side: self.side,
+            },
+        })
+    }
+
+    /// Show the selection's diff: from the cache at once, otherwise read on
+    /// a background thread while the last diff stays on screen.
     fn show_diff(&mut self) {
-        let diff = self.files.selected().map(|row| match self.selected() {
-            Some(change) => git::diff(&self.root, change, self.side, self.diff_options),
-            None => git::directory_diff(&self.root, &row.path, self.side, self.diff_options),
-        });
-        self.diff = match diff {
-            Some(Ok(diff)) if diff.is_empty() => vec!["No changes on this side".into()],
-            Some(Ok(diff)) => diff.lines().map(str::to_owned).collect(),
-            Some(Err(error)) => format!("Cannot read diff: {error}")
-                .lines()
-                .map(git::label)
-                .collect(),
-            None => Vec::new(),
+        let key = self.diff_key();
+        self.diff_wanted = key.clone();
+        let Some(key) = key else {
+            self.set_diff(None, Vec::new());
+            return;
         };
-        self.offset = 0;
+        if let Some(lines) = self.diff_cache.get(&key).cloned() {
+            self.set_diff(Some(key), lines);
+        } else if self.diff_job.is_none() && !self.spawn_diff(key.clone()) {
+            self.set_diff(Some(key), Vec::new());
+        }
+    }
+
+    fn set_diff(&mut self, key: Option<DiffKey>, lines: Vec<String>) {
+        // A new selection starts at the top; the same one, refreshed, keeps
+        // its scroll position.
+        if key != self.diff_shown {
+            self.offset = 0;
+        }
+        if key != self.diff_shown || lines != self.diff {
+            self.diff = lines;
+            self.diff_version += 1;
+        }
+        self.diff_shown = key;
+    }
+
+    /// Cached diffs are stale after a refresh or new diff options.
+    fn invalidate_diffs(&mut self) {
+        self.diff_cache.clear();
+        self.diff_generation += 1;
+    }
+
+    /// Read `key`'s diff on a background thread; false when the file is no
+    /// longer listed.
+    fn spawn_diff(&mut self, key: DiffKey) -> bool {
+        let change = if key.directory {
+            None
+        } else {
+            match self.status.as_ref().and_then(|status| {
+                status
+                    .changes
+                    .iter()
+                    .find(|change| change.path == key.path)
+                    .cloned()
+            }) {
+                Some(change) => Some(change),
+                None => return false,
+            }
+        };
+        let root = self.root.clone();
+        let options = self.diff_options;
+        let (path, side) = (key.path.clone(), key.side);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let diff = match &change {
+                Some(change) => git::diff(&root, change, side, options),
+                None => git::directory_diff(&root, &path, side, options),
+            };
+            let _ = sender.send(diff_text(diff));
+        });
+        self.diff_job = Some((key, self.diff_generation, receiver));
+        true
+    }
+
+    /// Take a finished diff read: cache it, show it if it is still wanted,
+    /// then read the wanted diff or prefetch a neighbor's.
+    fn finish_diff(&mut self, key: DiffKey, generation: u64, lines: Vec<String>) {
+        if generation == self.diff_generation {
+            if self.diff_cache.len() >= 64 {
+                self.diff_cache.clear();
+            }
+            self.diff_cache.insert(key.clone(), lines.clone());
+            if self.diff_wanted.as_ref() == Some(&key) {
+                self.set_diff(Some(key), lines);
+            }
+        }
+        if let Some(wanted) = self.diff_wanted.clone()
+            && self.diff_shown.as_ref() != Some(&wanted)
+        {
+            match self.diff_cache.get(&wanted).cloned() {
+                Some(lines) => self.set_diff(Some(wanted), lines),
+                None => {
+                    if !self.spawn_diff(wanted.clone()) {
+                        self.set_diff(Some(wanted), Vec::new());
+                    }
+                }
+            }
+            return;
+        }
+        // Read the next and previous files ahead, so `j`/`k` find them
+        // cached.
+        let selected = self.files.nav.state.selected().unwrap_or_default();
+        for index in [selected + 1, selected.wrapping_sub(1)] {
+            if let Some(key) = self.file_diff_key(index)
+                && !self.diff_cache.contains_key(&key)
+                && self.spawn_diff(key)
+            {
+                return;
+            }
+        }
+    }
+
+    /// The diff a file row would show when selected (directories are not
+    /// read ahead).
+    fn file_diff_key(&self, index: usize) -> Option<DiffKey> {
+        let change = self
+            .status
+            .as_ref()?
+            .changes
+            .get(self.files.rows.get(index)?.change?)?;
+        let side = if change.has_staged() && change.working == '.' {
+            DiffSide::Staged
+        } else {
+            DiffSide::Unstaged
+        };
+        Some(DiffKey {
+            path: change.path.clone(),
+            directory: false,
+            side,
+        })
+    }
+
+    fn tick_diff(&mut self) {
+        let Some((key, generation, receiver)) = &self.diff_job else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(lines) => {
+                let (key, generation) = (key.clone(), *generation);
+                self.diff_job = None;
+                self.finish_diff(key, generation, lines);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.diff_job = None,
+        }
+    }
+
+    /// Wait until the wanted diff is shown, for keys that act on it.
+    fn settle_diff(&mut self) {
+        while let Some(wanted) = self.diff_wanted.clone()
+            && self.diff_shown.as_ref() != Some(&wanted)
+        {
+            if let Some(lines) = self.diff_cache.get(&wanted).cloned() {
+                self.set_diff(Some(wanted), lines);
+                return;
+            }
+            if self.diff_job.is_none() && !self.spawn_diff(wanted.clone()) {
+                self.set_diff(Some(wanted), Vec::new());
+                return;
+            }
+            let Some((key, generation, receiver)) = self.diff_job.take() else {
+                return;
+            };
+            match receiver.recv() {
+                Ok(lines) => self.finish_diff(key, generation, lines),
+                Err(_) => return,
+            }
+        }
     }
 
     fn choose_diff_side(&mut self) {
@@ -2314,16 +2661,74 @@ impl Repository {
             (DiffSide::Unstaged, false) => ("Stage selected files", "Staged selected files"),
             (DiffSide::Staged, false) => ("Unstage selected files", "Unstaged selected files"),
         };
-        let result = git::stage_command(&self.root, &targets, side)
-            .and_then(|mut command| self.command_log.run_git(&mut command, action))
-            .map(|_| ());
+        let mut command = match git::stage_command(&self.root, &targets, side) {
+            Ok(command) => command,
+            Err(error) => return self.finish(Err(error), success),
+        };
+        let paths: Vec<PathBuf> = targets.iter().map(|change| change.path.clone()).collect();
+        // Show the expected result now; Git's answer replaces it when the
+        // command and the status read after it finish.
+        if let Some(status) = &mut self.status {
+            for change in &mut status.changes {
+                if paths.contains(&change.path) {
+                    change.assume_staged(side == DiffSide::Unstaged);
+                }
+            }
+            self.files.rebuild(&status.changes, None);
+        }
+        let root = self.root.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let output = command.output();
+            let _ = sender.send((output, Snapshot::read(&root, false)));
+        });
+        self.stage_job = Some(StageJob {
+            receiver,
+            action,
+            success,
+            side,
+        });
+    }
+
+    /// Finish a background stage or unstage that has completed.
+    fn tick_stage(&mut self) {
+        if let Some(job) = &self.stage_job {
+            match job.receiver.try_recv() {
+                Ok(result) => self.apply_stage(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.stage_job = None,
+            }
+        }
+    }
+
+    /// Wait for a background stage or unstage, before anything reads the
+    /// status or runs another command.
+    fn settle_stage(&mut self) {
+        if let Some(job) = &self.stage_job {
+            match job.receiver.recv() {
+                Ok(result) => self.apply_stage(result),
+                Err(_) => self.stage_job = None,
+            }
+        }
+    }
+
+    fn apply_stage(&mut self, (output, snapshot): (io::Result<std::process::Output>, Snapshot)) {
+        let Some(job) = self.stage_job.take() else {
+            return;
+        };
+        let result = self.command_log.record(job.action, output).map(|_| ());
         if result.is_ok() {
-            self.side = match side {
+            self.side = match job.side {
                 DiffSide::Staged => DiffSide::Unstaged,
                 DiffSide::Unstaged => DiffSide::Staged,
             };
         }
-        self.finish(result, success);
+        self.message = Some(match result {
+            Ok(()) => (job.success.into(), Color::Green),
+            Err(error) => (error.to_string(), Color::Red),
+        });
+        // Staging changes no branch, commit, or stash.
+        self.apply_status(snapshot, false);
     }
 
     fn open_patch(&mut self) {
@@ -2442,6 +2847,18 @@ impl Repository {
         // macOS, Option+W types `∑`).
         let whitespace = (key.code == KeyCode::Char('w') && key.modifiers == KeyModifiers::ALT)
             || typed_character(key) == Some('∑');
+        // Alt+Z wraps long lines, as in VS Code (Option+Z types `Ω`).
+        let wrap = (key.code == KeyCode::Char('z') && key.modifiers == KeyModifiers::ALT)
+            || typed_character(key) == Some('Ω');
+        if wrap {
+            let label = if git::toggle_wrap_diffs() {
+                "Wrapping long diff lines"
+            } else {
+                "Not wrapping diff lines"
+            };
+            self.message = Some((label.into(), Color::Cyan));
+            return true;
+        }
         let label = if whitespace {
             options.ignore_whitespace = !options.ignore_whitespace;
             if options.ignore_whitespace {
@@ -2466,6 +2883,7 @@ impl Repository {
         if let Some(panel) = &mut self.panel {
             panel.set_diff_options(&self.root, self.diff_options);
         } else {
+            self.invalidate_diffs();
             self.show_diff();
         }
         true
@@ -2669,6 +3087,24 @@ impl Repository {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> bool {
+        // Moving through the files may go on while a stage, a refresh, or a
+        // diff is read; anything else waits for the result first.
+        let moving = matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End
+        ) || typed_character(key).is_some_and(|ch| {
+            matches!(
+                ch,
+                'j' | 'k' | 'g' | 'G' | '0'..='9' | ',' | '.' | '<' | '>'
+            )
+        });
+        if !moving || self.focus != FILES {
+            self.settle_pending();
+        }
+        // Keys in a side window act on its current rows.
+        if let Some(slot) = self.slot() {
+            self.settle_slot(slot);
+        }
         if let Some((_, _, offset)) = &mut self.custom_output {
             match key.code {
                 KeyCode::Esc | KeyCode::Enter => self.custom_output = None,
@@ -3345,13 +3781,17 @@ impl Repository {
             Ok(()) => (success.into(), Color::Green),
             Err(error) => (error.to_string(), Color::Red),
         });
-        self.refresh();
+        self.refresh_in_background(true);
     }
 
     /// Handle a mouse event. Clicks and wheel turns move focus, selection,
     /// and preview scrolling directly; a click that should act like a key
     /// (switching windows, zooming in) returns that key for `handle`.
     pub fn mouse(&mut self, event: MouseEvent) -> Option<KeyEvent> {
+        self.settle_pending();
+        for slot in 0..self.slot_jobs.len() {
+            self.settle_slot(slot);
+        }
         let wheel_lines = match event.kind {
             MouseEventKind::ScrollDown => 3,
             MouseEventKind::ScrollUp => -3,
@@ -3910,7 +4350,9 @@ impl Repository {
                 .border_style(theme.border_style(focused, false))
                 .title(format!(
                     "[2] {}",
-                    if files.is_empty() {
+                    if files.is_empty() && self.status.is_none() && self.refresh_job.is_some() {
+                        "Loading…".to_owned()
+                    } else if files.is_empty() {
                         "No changed files".to_owned()
                     } else if let Some(filter) = self.files.filter.name() {
                         format!("Changed files ({filter} only · Ctrl+B)")
@@ -3940,10 +4382,12 @@ impl Repository {
             None => side.to_owned(),
         };
         self.page = usize::from(area.height.saturating_sub(2)).max(1);
-        let rows = git::diff_lines(
-            self.diff.iter().map(String::as_str),
-            area.width.saturating_sub(2),
-        );
+        self.diff_width = area.width.saturating_sub(2);
+        let rows = self
+            .diff_render
+            .rows(self.diff_version, self.diff_width, || {
+                self.diff.iter().map(String::as_str)
+            });
         self.diff_rows = rows.len();
         // Let the last match scroll to the top third, like the jump does.
         let slack = if self.diff_search.is_some() {
@@ -3960,9 +4404,10 @@ impl Repository {
             .map(|(query, _)| query.to_lowercase())
             .filter(|query| !query.is_empty());
         let lines: Vec<_> = rows
-            .into_iter()
+            .iter()
             .skip(self.offset)
             .take(self.page)
+            .cloned()
             .map(|line| match &query {
                 Some(query) => git::highlight(line, query),
                 None => line,
@@ -4350,6 +4795,57 @@ fn key(code: KeyCode) -> KeyEvent {
 
 /// An overview window tab: a view and, for a remote's branches, its remote.
 type Tab = (View, Option<String>);
+
+struct StageJob {
+    receiver: std::sync::mpsc::Receiver<(io::Result<std::process::Output>, Snapshot)>,
+    action: &'static str,
+    success: &'static str,
+    side: DiffSide,
+}
+
+/// What a refresh reads from Git, on any thread.
+struct Snapshot {
+    status: io::Result<Status>,
+    operation: Option<git::Operation>,
+    rebase_progress: Option<(usize, usize)>,
+    /// `git remote`, read along for refreshes that reload the side windows.
+    remotes: Option<Vec<String>>,
+}
+
+impl Snapshot {
+    fn read(root: &Path, remotes: bool) -> Self {
+        let status = git::status(root, true);
+        let operation = status.as_ref().ok().and_then(|_| git::operation(root));
+        Self {
+            status,
+            operation,
+            rebase_progress: operation.and_then(|_| git::rebase_progress(root)),
+            remotes: remotes.then(|| git::remotes(root)),
+        }
+    }
+}
+
+/// A diff the files window shows: a file or a directory, on one side.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct DiffKey {
+    path: PathBuf,
+    directory: bool,
+    side: DiffSide,
+}
+
+/// A diff read's text as the files window shows it.
+fn diff_text(diff: io::Result<String>) -> Vec<String> {
+    match diff {
+        Ok(diff) if diff.is_empty() => vec!["No changes on this side".into()],
+        Ok(diff) => diff.lines().map(str::to_owned).collect(),
+        Err(error) => format!("Cannot read diff: {error}")
+            .lines()
+            .map(git::label)
+            .collect(),
+    }
+}
+
+type SlotJob = (Tab, std::sync::mpsc::Receiver<io::Result<Vec<Item>>>);
 
 fn tab_of(panel: &Panel) -> Tab {
     (panel.view, panel.scope().map(str::to_owned))

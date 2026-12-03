@@ -270,6 +270,38 @@ pub struct Panel {
     /// When a deferred preview should load, and previews already shown.
     preview_due: Option<Instant>,
     preview_cache: HashMap<String, String>,
+    /// Items arrived from a background load; the preview is computed when
+    /// the panel is next shown (`ensure_preview`).
+    preview_stale: bool,
+    /// The preview's inner width at the last draw, for searches over the
+    /// same (wrapped) rows.
+    preview_width: u16,
+    /// Bumped whenever `preview` changes, for `preview_render`.
+    preview_version: u64,
+    preview_render: git::RenderedDiff,
+}
+
+/// Everything a background thread needs to read a panel's items.
+pub struct LoadRequest {
+    pub path: PathBuf,
+    pub view: View,
+    pub filter: Option<HistoryFilter>,
+    pub limit: usize,
+    pub config: Config,
+    pub scope: Option<String>,
+}
+
+impl LoadRequest {
+    pub fn run(&self) -> io::Result<Vec<Item>> {
+        load(
+            &self.path,
+            self.view,
+            self.filter.as_ref(),
+            self.limit,
+            &self.config,
+            self.scope.as_deref(),
+        )
+    }
 }
 
 pub enum Action {
@@ -287,7 +319,15 @@ impl Panel {
         config: Rc<Config>,
         diff_options: git::DiffOptions,
     ) -> Self {
-        let mut panel = Self {
+        let mut panel = Self::pending(view, config, diff_options);
+        panel.refresh(path, history_filter);
+        panel
+    }
+
+    /// A panel without items yet: they come from a background `LoadRequest`
+    /// through `apply_items`.
+    pub fn pending(view: View, config: Rc<Config>, diff_options: git::DiffOptions) -> Self {
+        Self {
             view,
             diff_options,
             config,
@@ -312,9 +352,11 @@ impl Panel {
             preview_count: None,
             preview_due: None,
             preview_cache: HashMap::new(),
-        };
-        panel.refresh(path, history_filter);
-        panel
+            preview_stale: false,
+            preview_width: 1,
+            preview_version: 0,
+            preview_render: git::RenderedDiff::default(),
+        }
     }
 
     pub fn files(&self, path: &Path, filter: Option<&Path>) -> Option<Self> {
@@ -385,10 +427,48 @@ impl Panel {
             .map(|&index| &self.items[index])
     }
 
-    /// Show the items under `scope`, such as one remote's branches.
-    pub fn set_scope(&mut self, path: &Path, scope: &str, filter: Option<&HistoryFilter>) {
-        self.scope = Some(scope.to_owned());
-        self.refresh(path, filter);
+    /// Set the scope without reading the items, for a background load.
+    pub fn set_pending_scope(&mut self, scope: Option<String>) {
+        self.scope = scope;
+    }
+
+    /// What reading this panel's items takes, or `None` for lists that are
+    /// not plain views (a commit's files, divergent commits).
+    pub fn load_request(
+        &mut self,
+        path: &Path,
+        history_filter: Option<&HistoryFilter>,
+    ) -> Option<LoadRequest> {
+        if self.commit.is_some() || self.divergence.is_some() {
+            return None;
+        }
+        self.history_filter = history_filter.cloned();
+        Some(LoadRequest {
+            path: path.to_owned(),
+            view: self.view,
+            filter: self.history_filter.clone(),
+            limit: self.limit,
+            config: (*self.config).clone(),
+            scope: self.scope.clone(),
+        })
+    }
+
+    /// Show items read in the background. The preview waits until the
+    /// panel is shown.
+    pub fn apply_items(&mut self, items: io::Result<Vec<Item>>) {
+        self.preview_cache.clear();
+        if self.apply(items) {
+            self.offset = 0;
+            self.preview_due = None;
+            self.preview_stale = true;
+        }
+    }
+
+    /// Compute a preview left stale by `apply_items`.
+    pub fn ensure_preview(&mut self, path: &Path) {
+        if self.preview_stale {
+            self.load_preview(path);
+        }
     }
 
     pub fn scope(&self) -> Option<&str> {
@@ -580,13 +660,19 @@ impl Panel {
     /// Scroll to the next (or previous) preview match, wrapping around,
     /// with it a third of the way down the pane.
     fn jump_to_match(&mut self, forward: bool, start: bool) {
-        let Some((query, _, current)) = &mut self.preview_search else {
+        let Some((query, _, _)) = &self.preview_search else {
             return;
         };
-        let matches = git::matching_rows(
-            &git::diff_lines(self.preview.lines(), 1),
-            &query.to_lowercase(),
-        );
+        let query = query.to_lowercase();
+        let rows = self
+            .preview_render
+            .rows(self.preview_version, self.preview_width, || {
+                self.preview.lines()
+            });
+        let matches = git::matching_rows(rows, &query);
+        let Some((_, _, current)) = &mut self.preview_search else {
+            return;
+        };
         if matches.is_empty() {
             *current = Some((0, 0));
             return;
@@ -720,12 +806,6 @@ impl Panel {
         self.history_filter = history_filter
             .cloned()
             .filter(|_| self.divergence.is_none());
-        // A selection on the first row follows new items (such as a fresh
-        // commit) instead of the item that was there.
-        let previous = self
-            .selected()
-            .filter(|_| self.nav.state.selected() != Some(0))
-            .map(|item| item.name.clone());
         let items = match &self.commit {
             Some(commit) => (|| {
                 let mut files = commit_files(path, &commit.revision, commit.base.as_deref())?;
@@ -747,6 +827,20 @@ impl Panel {
                 ),
             },
         };
+        if self.apply(items) {
+            self.load_preview(path);
+        }
+    }
+
+    /// Put freshly read items in place, keeping the selection; false when
+    /// reading failed (the preview then shows the error).
+    fn apply(&mut self, items: io::Result<Vec<Item>>) -> bool {
+        // A selection on the first row follows new items (such as a fresh
+        // commit) instead of the item that was there.
+        let previous = self
+            .selected()
+            .filter(|_| self.nav.state.selected() != Some(0))
+            .map(|item| item.name.clone());
         match items {
             Ok(items) => {
                 let row = self.nav.state.selected();
@@ -758,12 +852,15 @@ impl Panel {
                 {
                     self.nav.select(row, self.visible.len());
                 }
-                self.load_preview(path);
+                true
             }
             Err(error) => {
                 self.items.clear();
                 self.filter(None);
+                self.preview_stale = false;
                 self.preview = format!("Cannot read {}: {error}", self.view.title().to_lowercase());
+                self.preview_version += 1;
+                false
             }
         }
     }
@@ -791,6 +888,7 @@ impl Panel {
     /// Load the selection's preview now, from the cache when this
     /// selection was shown before.
     fn load_preview(&mut self, path: &Path) {
+        self.preview_stale = false;
         self.offset = 0;
         self.preview_due = None;
         let key = self
@@ -798,9 +896,11 @@ impl Panel {
             .map(|item| format!("{}\0{:?}\0{:?}", item.id, self.mark, self.range_start));
         if let Some(text) = key.as_ref().and_then(|key| self.preview_cache.get(key)) {
             self.preview = text.clone();
+            self.preview_version += 1;
             return;
         }
         self.preview = self.compute_preview(path);
+        self.preview_version += 1;
         if let Some(key) = key {
             if self.preview_cache.len() >= 256 {
                 self.preview_cache.clear();
@@ -1318,7 +1418,12 @@ impl Panel {
 
     pub fn draw_preview(&mut self, frame: &mut Frame, preview: Rect) {
         self.preview_page = usize::from(preview.height.saturating_sub(2)).max(1);
-        let lines = git::diff_lines(self.preview.lines(), preview.width.saturating_sub(2));
+        self.preview_width = preview.width.saturating_sub(2);
+        let lines = self
+            .preview_render
+            .rows(self.preview_version, self.preview_width, || {
+                self.preview.lines()
+            });
         // While searching, the last match may sit a third of the way down.
         let slack = if self.preview_search.is_some() {
             self.preview_page / 3
@@ -1352,9 +1457,10 @@ impl Panel {
             .map(|(query, _, _)| query.to_lowercase())
             .filter(|query| !query.is_empty());
         let lines: Vec<_> = lines
-            .into_iter()
+            .iter()
             .skip(usize::from(self.offset))
             .take(self.preview_page)
+            .cloned()
             .map(|line| match &query {
                 Some(query) => git::highlight(line, query),
                 None => line,

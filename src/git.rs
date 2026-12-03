@@ -155,12 +155,33 @@ pub fn git_path(root: &Path, name: &str) -> Result<PathBuf> {
 }
 
 pub fn config_paths(root: &Path) -> Result<(PathBuf, PathBuf)> {
-    let rev_path = |option| {
-        let output = output(root, ["rev-parse", "--path-format=absolute", option])?;
-        path_from_bytes(output.strip_suffix(b"\n").unwrap_or(&output))
+    // One `rev-parse` answers both, a line each.
+    let paths = output(
+        root,
+        [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--absolute-git-dir",
+        ],
+    )?;
+    let mut lines = paths
+        .strip_suffix(b"\n")
+        .unwrap_or(&paths)
+        .split(|byte| *byte == b'\n');
+    let mut next = || {
+        path_from_bytes(
+            lines
+                .next()
+                .ok_or_else(|| io::Error::other("rev-parse printed too few paths"))?,
+        )
     };
-    let common = rev_path("--git-common-dir")?;
-    let worktree = if common == rev_path("--absolute-git-dir")? {
+    let common = next()?;
+    let git_dir = next()?;
+    if let Ok(mut dirs) = git_dirs().lock() {
+        dirs.insert(root.to_owned(), git_dir.clone());
+    }
+    let worktree = if common == git_dir {
         root.to_owned()
     } else {
         let output = output(root, ["worktree", "list", "--porcelain", "-z"])?;
@@ -303,12 +324,13 @@ pub fn preview(path: &Path) -> Result<String> {
     Ok(preview)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DiffSide {
     Unstaged,
     Staged,
 }
 
+#[derive(Clone)]
 pub struct Change {
     pub path: PathBuf,
     original: Option<PathBuf>,
@@ -323,6 +345,30 @@ impl Change {
 
     pub fn untracked(&self) -> bool {
         self.index == '?'
+    }
+
+    /// Show what staging (`stage`) or unstaging the whole file leaves,
+    /// before Git has done it. Renames and conflicts keep their state
+    /// until Git reports it.
+    pub fn assume_staged(&mut self, stage: bool) {
+        if self.original.is_some() || self.conflicted() {
+            return;
+        }
+        if stage {
+            self.index = match (self.index, self.working) {
+                ('?', _) => 'A',
+                (_, 'D') => 'D',
+                ('.', working) => working,
+                (index, _) => index,
+            };
+            self.working = '.';
+        } else {
+            (self.index, self.working) = match (self.index, self.working) {
+                ('A', _) => ('?', '?'),
+                (index, '.') => ('.', index),
+                (_, working) => ('.', working),
+            };
+        }
     }
 
     pub fn conflicted(&self) -> bool {
@@ -464,9 +510,25 @@ impl Operation {
     }
 }
 
-fn git_dir(path: &Path) -> Option<PathBuf> {
+/// Git directories already looked up, by the path they were asked for;
+/// a repository's never moves while yaan runs.
+fn git_dirs() -> &'static Mutex<HashMap<PathBuf, PathBuf>> {
+    static DIRS: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    DIRS.get_or_init(Mutex::default)
+}
+
+/// The repository's Git directory (`rev-parse --absolute-git-dir`), read
+/// once per path.
+pub fn git_dir(path: &Path) -> Option<PathBuf> {
+    if let Some(dir) = git_dirs().lock().ok()?.get(path) {
+        return Some(dir.clone());
+    }
     let git_dir = output(path, ["rev-parse", "--absolute-git-dir"]).ok()?;
-    path_from_bytes(git_dir.strip_suffix(b"\n").unwrap_or(&git_dir)).ok()
+    let git_dir = path_from_bytes(git_dir.strip_suffix(b"\n").unwrap_or(&git_dir)).ok()?;
+    if let Ok(mut dirs) = git_dirs().lock() {
+        dirs.insert(path.to_owned(), git_dir.clone());
+    }
+    Some(git_dir)
 }
 
 /// A rebase's progress, done and total steps, from Git's sequencer state;
@@ -562,9 +624,18 @@ pub fn authors(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The repository's remotes, by name.
+pub fn remotes(root: &Path) -> Vec<String> {
+    text(root, ["remote"])
+        .unwrap_or_default()
+        .lines()
+        .filter(|remote| !remote.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 pub fn operation(path: &Path) -> Option<Operation> {
-    let git_dir = output(path, ["rev-parse", "--absolute-git-dir"]).ok()?;
-    let git_dir = path_from_bytes(git_dir.strip_suffix(b"\n").unwrap_or(&git_dir)).ok()?;
+    let git_dir = git_dir(path)?;
     [
         ("rebase-merge", Operation::Rebase),
         ("rebase-apply/applying", Operation::ApplyMail),
@@ -936,16 +1007,23 @@ fn for_repos<T: Send>(
 ) -> Vec<(PathBuf, T)> {
     let mut paths = discover(path, scan.recursive, scan.max_depth, issues);
     paths.sort_unstable();
-    thread::scope(|scope| {
-        let handles: Vec<_> = paths
-            .chunks(paths.len().div_ceil(scan.jobs.max(1)).max(1))
-            .map(|chunk| {
-                let operation = &operation;
+    // Workers take the next repository as they finish one, so a slow
+    // repository does not hold up a fixed share of the others.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = scan.jobs.max(1).min(paths.len().max(1));
+    let mut results = thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let (operation, next, paths) = (&operation, &next, &paths);
                 scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|path| (path.clone(), operation(path)))
-                        .collect::<Vec<_>>()
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(path) = paths.get(index) else {
+                            break done;
+                        };
+                        done.push((index, path.clone(), operation(path)));
+                    }
                 })
             })
             .collect();
@@ -953,7 +1031,12 @@ fn for_repos<T: Send>(
             .into_iter()
             .flat_map(|handle| handle.join().expect("Git worker panicked"))
             .collect::<Vec<_>>()
-    })
+    });
+    results.sort_unstable_by_key(|(index, _, _)| *index);
+    results
+        .into_iter()
+        .map(|(_, path, result)| (path, result))
+        .collect()
 }
 
 pub fn scan(path: &Path, scan: Scan) -> (Vec<Summary>, Vec<String>) {
@@ -1225,6 +1308,85 @@ fn push_destination(path: &Path, branch: &str) -> Result<(String, String)> {
 
 /// Style diff text for the right pane: colored changes, dimmed metadata,
 /// bold file headers, and a padded rule across `width` between files.
+/// Whether diff panes wrap long lines (Alt+Z); off until toggled.
+static WRAP_DIFFS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn wrap_diffs() -> bool {
+    WRAP_DIFFS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turn wrapping of long diff lines on or off; returns the new setting.
+pub fn toggle_wrap_diffs() -> bool {
+    !WRAP_DIFFS.fetch_xor(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Split `line` into rows at most `width` columns wide, keeping each
+/// span's style.
+fn wrap_line(
+    line: ratatui::text::Line<'static>,
+    width: usize,
+) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::text::{Line, Span};
+    use unicode_width::UnicodeWidthChar;
+    if line.width() <= width {
+        return vec![line];
+    }
+    let mut rows = Vec::new();
+    let mut row: Vec<Span<'static>> = Vec::new();
+    let mut column = 0;
+    for span in line.spans {
+        let mut text = String::new();
+        for ch in span.content.chars() {
+            let ch_width = ch.width().unwrap_or(0);
+            if column + ch_width > width && column > 0 {
+                if !text.is_empty() {
+                    row.push(Span::styled(std::mem::take(&mut text), span.style));
+                }
+                rows.push(Line::from(std::mem::take(&mut row)).style(line.style));
+                column = 0;
+            }
+            text.push(ch);
+            column += ch_width;
+        }
+        if !text.is_empty() {
+            row.push(Span::styled(text, span.style));
+        }
+    }
+    if !row.is_empty() {
+        rows.push(Line::from(row).style(line.style));
+    }
+    rows
+}
+
+/// Rendered diff rows, kept until the text, the width, or wrapping changes,
+/// so scrolling a large diff does not color and wrap it on every frame.
+#[derive(Default)]
+pub struct RenderedDiff {
+    key: Option<(u64, u16, bool)>,
+    rows: Vec<ratatui::text::Line<'static>>,
+}
+
+impl RenderedDiff {
+    /// The rows of the text with `version`, rendering them only when the
+    /// version, the width, or wrapping differ from the last call.
+    pub fn rows<'a, I>(
+        &mut self,
+        version: u64,
+        width: u16,
+        text: impl FnOnce() -> I,
+    ) -> &[ratatui::text::Line<'static>]
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let key = (version, width, wrap_diffs());
+        if self.key != Some(key) {
+            self.rows = diff_lines(text(), width);
+            self.key = Some(key);
+        }
+        &self.rows
+    }
+}
+
 pub fn diff_lines<'a>(
     lines: impl IntoIterator<Item = &'a str>,
     width: u16,
@@ -1265,6 +1427,12 @@ pub fn diff_lines<'a>(
                 }
             };
         output.push(Line::styled(text, style));
+    }
+    if wrap_diffs() && width > 1 {
+        return output
+            .into_iter()
+            .flat_map(|line| wrap_line(line, usize::from(width)))
+            .collect();
     }
     output
 }

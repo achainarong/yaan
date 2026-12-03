@@ -81,6 +81,9 @@ pub struct Dashboard {
     changes: Vec<(String, String, bool)>,
     change_nav: Navigation,
     change_diff: Vec<String>,
+    /// Bumped whenever `change_diff` changes, for `change_render`.
+    change_diff_version: u64,
+    change_render: git::RenderedDiff,
     diff_offset: usize,
     diff_page: usize,
 }
@@ -134,6 +137,8 @@ impl Dashboard {
             changes: Vec::new(),
             change_nav: Navigation::default(),
             change_diff: Vec::new(),
+            change_diff_version: 0,
+            change_render: git::RenderedDiff::default(),
             diff_offset: 0,
             diff_page: 1,
         };
@@ -524,6 +529,7 @@ impl Dashboard {
         self.change_nav = Navigation::default();
         self.diff_offset = 0;
         let Some(path) = path else {
+            self.change_diff_version += 1;
             self.change_diff = vec!["Select a repository".into()];
             return;
         };
@@ -542,6 +548,7 @@ impl Dashboard {
                     .collect();
             }
             Err(error) => {
+                self.change_diff_version += 1;
                 self.change_diff = vec![format!("Cannot read changes: {error}")];
                 return;
             }
@@ -588,10 +595,12 @@ impl Dashboard {
                 .selected()
                 .and_then(|index| self.changes.get(index)),
         ) else {
+            self.change_diff_version += 1;
             self.change_diff = vec!["No changes".into()];
             return;
         };
         if file == "/" {
+            self.change_diff_version += 1;
             self.change_diff = whole_diff(&repo, &self.changes[1..]);
             return;
         }
@@ -601,6 +610,7 @@ impl Dashboard {
         } else {
             command.args(["diff", "--no-color", "HEAD", "--", file]);
         }
+        self.change_diff_version += 1;
         self.change_diff = match command.output() {
             Ok(output) => String::from_utf8_lossy(&output.stdout)
                 .lines()
@@ -609,6 +619,7 @@ impl Dashboard {
             Err(error) => vec![format!("Cannot read diff: {error}")],
         };
         if self.change_diff.is_empty() {
+            self.change_diff_version += 1;
             self.change_diff = vec!["No textual changes".into()];
         }
     }
@@ -1083,17 +1094,19 @@ impl Dashboard {
         self.change_nav.set_page(files.height);
         frame.render_stateful_widget(list, files, &mut self.change_nav.state);
         self.diff_page = usize::from(diff.height.saturating_sub(2)).max(1);
-        let rows = git::diff_lines(
-            self.change_diff.iter().map(String::as_str),
+        let rows = self.change_render.rows(
+            self.change_diff_version,
             diff.width.saturating_sub(2),
+            || self.change_diff.iter().map(String::as_str),
         );
         self.diff_offset = self
             .diff_offset
             .min(rows.len().saturating_sub(self.diff_page));
         let lines: Vec<_> = rows
-            .into_iter()
+            .iter()
             .skip(self.diff_offset)
             .take(self.diff_page)
+            .cloned()
             .collect();
         frame.render_widget(
             Paragraph::new(lines).block(Block::bordered().title("Diff · J/K PgUp/PgDn scroll")),

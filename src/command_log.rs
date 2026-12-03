@@ -1,6 +1,6 @@
 use std::{
     io::{self, Read},
-    process::{Child, Command, ExitStatus},
+    process::{Child, Command, ExitStatus, Output},
     time::{Duration, Instant},
 };
 
@@ -160,8 +160,15 @@ impl Log {
     }
 
     pub fn run_git(&mut self, command: &mut Command, label: &str) -> io::Result<Vec<u8>> {
+        let output = command.output();
+        self.record(label, output)
+    }
+
+    /// Log a Git command that ran elsewhere, such as on a background
+    /// thread, and check its result.
+    pub fn record(&mut self, label: &str, output: io::Result<Output>) -> io::Result<Vec<u8>> {
         self.append(format!("\n$ {}\n", crate::git::label(label)).as_bytes());
-        match command.output() {
+        match output {
             Ok(output) => {
                 for bytes in [&output.stdout, &output.stderr] {
                     if !bytes.is_empty() {

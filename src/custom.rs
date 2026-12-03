@@ -601,7 +601,9 @@ fn worktree_data(root: &Path, selected: &str) -> Option<Values> {
             (if missing {
                 String::new()
             } else {
-                git::text(path, ["rev-parse", "--absolute-git-dir"]).unwrap_or_default()
+                git::git_dir(path)
+                    .map(|dir| dir.to_string_lossy().into_owned())
+                    .unwrap_or_default()
             })
             .into(),
         ),

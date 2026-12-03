@@ -187,7 +187,7 @@ use an SSH agent or a credential helper.
   stash's file list, including any files saved with `git stash
   --include-untracked`. The commit list loads more history when you reach its
   end. In a full-screen panel, `+`/`_` resize the detail pane. In diff previews, Alt+W toggles whitespace
-  changes (LazyGit uses Ctrl+W, which yaan keeps for Vim window commands) and `{`/`}` decrease or increase context.
+  changes (LazyGit uses Ctrl+W, which yaan keeps for Vim window commands) and `{`/`}` decrease or increase context. Alt+Z (Option+Z) wraps long diff lines; it is off at start and stays as set until you quit.
 - **Actions:** Press `m`, then `/` to find Git actions for the current
   selection. That includes branch switching, merge, stash, fetch/pull/push,
   worktrees, bisect, conflict resolution, commit editing, reset, and undo/redo.
