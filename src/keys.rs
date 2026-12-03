@@ -32,7 +32,7 @@ pub const SECTIONS: &[Section] = &[
                 "Alt+1 … Alt+5",
                 "Jump to window 1 status, 2 files, 3 branches, 4 commits, 5 stash (Option+digit on macOS)",
             ),
-            ("h / l, ← / →", "Previous / next window"),
+            ("← / →", "Previous / next window"),
             (
                 "Tab / Shift+Tab",
                 "Next / previous list or right pane (full screen: list ⇄ right pane)",
@@ -51,8 +51,8 @@ pub const SECTIONS: &[Section] = &[
                 "Bigger / smaller diff or preview: normal → half → full, shown in the title bar; Esc returns to normal first",
             ),
             (
-                "j / k, ] / [ (bigger diff)",
-                "While the diff is bigger: scroll it / show the next or previous file (or commit, branch); gg/G top or bottom",
+                "j / k, ] / [ (full size)",
+                "At full size (list hidden): scroll it / show the next or previous file (or commit, branch); gg/G top or bottom",
             ),
             ("m", "Actions menu for the selection (type / to search it)"),
             ("p / P", "Pull / push the current branch"),

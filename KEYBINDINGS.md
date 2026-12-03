@@ -13,13 +13,13 @@ Any window, unless a popup or a text field has the keys.
 |---|---|
 | `?` | This list |
 | `Alt+1 … Alt+5` | Jump to window 1 status, 2 files, 3 branches, 4 commits, 5 stash (Option+digit on macOS) |
-| `h / l, ← / →` | Previous / next window |
+| `← / →` | Previous / next window |
 | `Tab / Shift+Tab` | Next / previous list or right pane (full screen: list ⇄ right pane) |
 | `[ / ]` | Previous / next tab of the window |
 | `Ctrl+W h/l/j/k` | Vim window moves: list, right pane, next or previous window |
 | `Ctrl+W w / W / p` | Cycle forward / backward, return to the last window |
 | `+ / _` | Bigger / smaller diff or preview: normal → half → full, shown in the title bar; Esc returns to normal first |
-| `j / k, ] / [ (bigger diff)` | While the diff is bigger: scroll it / show the next or previous file (or commit, branch); gg/G top or bottom |
+| `j / k, ] / [ (full size)` | At full size (list hidden): scroll it / show the next or previous file (or commit, branch); gg/G top or bottom |
 | `m` | Actions menu for the selection (type / to search it) |
 | `p / P` | Pull / push the current branch |
 | `X` | During a merge: abort it, or abort and reset to the remote branch (? explains) |

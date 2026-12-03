@@ -82,14 +82,15 @@ upstream without force, skips divergent branches, and reports each result.
 The repository opens on a LazyGit-style overview. The left column stacks
 five windows: **[1] status**, **[2] changed files**, **[3] branches**, **[4]
 recent commits**, and **[5] stash**. The focused window grows and the right pane
-previews its selection. `h`/`l` or ←/→ move between windows, Alt+1–5 jump to
+previews its selection. ←/→ move between windows, Alt+1–5 jump to
 one, and `[`/`]` (or the window's Alt+number again) cycle its tabs: branches,
 remotes, and tags, or commits and the reflog. `j`/`k` move inside the focused
 window, Enter opens the selection's child list (a commit or stash's files, a
 branch's commits, a remote's branches), and Esc goes back to the overview.
 `+` makes the diff or preview on the right bigger (normal → half → full)
-and `_` makes it smaller again, the same in every view. While it is bigger
-you read the diff: `j`/`k` scroll it, `g`/`G` go to its top or bottom, and
+and `_` makes it smaller again, the same in every view. At half size the
+list keeps its keys; at full size the list is hidden and you read the diff:
+`j`/`k` scroll it, `g`/`G` go to its top or bottom, and
 `]`/`[` show the next or previous file (or commit, branch, stash). The title bar shows `⤢ half` or `⤢ full` while it is larger,
 and Esc returns to the normal size before it does anything else.
 The title bar also shows the views stacked over the overview (`› Branches ›

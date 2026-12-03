@@ -32,6 +32,11 @@ use crate::{
 };
 use git::{DiffSide, Status};
 
+/// DEPRECATED: `h`/`l` used to move to the previous/next overview window
+/// (like ←/→). Off because it got in the way; the code is kept until we
+/// decide whether to remove it. Set to `true` to bring it back.
+const HL_SWITCHES_WINDOWS: bool = false;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum ScreenMode {
     #[default]
@@ -920,8 +925,8 @@ impl Repository {
         let right = match (key.code, typed_character(key)) {
             (KeyCode::Right, _) if key.modifiers.is_empty() => true,
             (KeyCode::Left, _) if key.modifiers.is_empty() => false,
-            (_, Some('l')) => true,
-            (_, Some('h')) => false,
+            (_, Some('l')) if HL_SWITCHES_WINDOWS => true,
+            (_, Some('h')) if HL_SWITCHES_WINDOWS => false,
             _ => return None,
         };
         let count = git_ui::WINDOWS.len();
@@ -3341,12 +3346,14 @@ impl Repository {
         true
     }
 
-    /// While the diff is bigger (`+`), you read it rather than the list:
+    /// At full size (`+` twice) the list is hidden, so you read the diff:
     /// `j`/`k` scroll it, `gg`/`G` go to its top or bottom, and `]`/`[`
-    /// show the next or previous file (or commit, branch, stash).
+    /// show the next or previous file (or commit, branch, stash). At half
+    /// size the list is still on screen and keeps its keys: `+` only makes
+    /// the diff bigger.
     fn zoomed_key(&mut self, key: KeyEvent) -> bool {
         let diff_focus = self.files_diff_focused();
-        if self.screen == ScreenMode::Normal && !diff_focus {
+        if self.screen != ScreenMode::Full && !diff_focus {
             return false;
         }
         // Esc leaves the diff viewer for the list (after a search or a
@@ -3981,6 +3988,11 @@ impl Repository {
             }
             if let Some(window) = self.window_for_key(key) {
                 self.open_window(window.0, window.1);
+                return false;
+            }
+            // `h`/`l` no longer move between windows (see
+            // `HL_SWITCHES_WINDOWS`); swallow them so they do nothing.
+            if !HL_SWITCHES_WINDOWS && matches!(typed_character(key), Some('h' | 'l')) {
                 return false;
             }
             // `X` during a merge: abort it, or abort and reset to the upstream.
@@ -5194,7 +5206,7 @@ impl Repository {
                 "+/_ size",
                 "W wrap",
             ]);
-        } else if self.screen != ScreenMode::Normal
+        } else if self.screen == ScreenMode::Full
             && !self.active_panel().is_some_and(Panel::preview_focused)
         {
             let next = if self.panel.is_none() && self.focus == FILES {
@@ -5229,7 +5241,7 @@ impl Repository {
                 "e/o config",
             ]);
             push(&operation_keys);
-            push(&["h/l windows", "m actions"]);
+            push(&["←/→ windows", "m actions"]);
         } else if self.panel.is_none() && self.focus == FILES {
             let conflicts = self.conflicted_paths().len();
             let resolve = format!("Enter resolve ({conflicts} conflicted)");
@@ -5247,7 +5259,7 @@ impl Repository {
                 "a all",
                 "J/K diff",
                 "/ search",
-                "h/l windows",
+                "←/→ windows",
                 "+/_ size",
                 "m actions",
                 "` tree",
@@ -5262,7 +5274,7 @@ impl Repository {
             push(&specific);
             push(&operation_keys);
             if self.panel.is_none() {
-                push(&["[/] tabs", "h/l windows"]);
+                push(&["[/] tabs", "←/→ windows"]);
             }
             push(&["Tab details", "/ filter", "+/_ size", "m actions"]);
         }
@@ -6086,6 +6098,27 @@ mod tests {
     }
 
     #[test]
+    fn half_size_keeps_the_list_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        let selected = |repo: &Repository| {
+            repo.active_panel()
+                .and_then(|panel| panel.selected())
+                .map(|item| item.id.clone())
+        };
+        press(&mut repo, KeyCode::Char('j'), KeyModifiers::NONE);
+        press(&mut repo, KeyCode::Char('k'), KeyModifiers::NONE);
+        let first = selected(&repo);
+        assert!(first.is_some());
+        press(&mut repo, KeyCode::Char('+'), KeyModifiers::NONE);
+        assert!(repo.screen == ScreenMode::Half);
+        assert_eq!(selected(&repo), first, "+ changed the selection");
+        assert!(!repo.main_focused(), "+ moved focus to the diff");
+        press(&mut repo, KeyCode::Char('j'), KeyModifiers::NONE);
+        assert_ne!(selected(&repo), first, "j at half size did not move the list");
+    }
+
+    #[test]
     fn tab_at_full_size_stays_in_the_visible_main_view() {
         let temp = tempfile::tempdir().unwrap();
         let mut repo = commits_window(temp.path());
@@ -6165,3 +6198,4 @@ mod tests {
         assert_ne!(repo.focus, window, "then the next window");
     }
 }
+
