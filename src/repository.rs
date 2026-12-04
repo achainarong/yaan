@@ -159,6 +159,8 @@ pub struct Repository {
     custom_output: Option<(String, String, u16)>,
     command_log: Log,
     foreground: Option<(Command, String)>,
+    /// Option+S was pressed where it is a shortcut: `main` opens settings.
+    settings_requested: bool,
     forward_after_fetch: bool,
     foreground_commit: Option<crate::commit_form::Form>,
     history_filter: Option<HistoryFilter>,
@@ -334,6 +336,7 @@ impl Repository {
             custom_output: None,
             command_log: Log::default(),
             foreground: None,
+            settings_requested: false,
             forward_after_fetch: false,
             foreground_commit: None,
             history_filter: history_filter.map(HistoryFilter::Path),
@@ -1232,6 +1235,11 @@ impl Repository {
 
     pub fn take_foreground(&mut self) -> Option<(Command, String)> {
         self.foreground.take()
+    }
+
+    /// Whether the last key asked for settings (macOS Option+S).
+    pub fn take_settings_request(&mut self) -> bool {
+        std::mem::take(&mut self.settings_requested)
     }
 
     pub fn finish_foreground(&mut self, result: io::Result<()>, success: &str) {
@@ -3954,6 +3962,10 @@ impl Repository {
             return false;
         }
         if !self.editing() {
+            if crate::settings::is_option_key(key) {
+                self.settings_requested = true;
+                return false;
+            }
             if control(key, 's') {
                 self.open_history_filter();
                 return false;

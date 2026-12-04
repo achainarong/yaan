@@ -71,7 +71,7 @@ pub const SECTIONS: &[Section] = &[
             ("{ / }", "Less / more diff context"),
             ("Ctrl+R", "Refresh"),
             (
-                "Alt+S",
+                "Alt+S, Option+S",
                 "Settings: app and syntax themes, shown as you move over them",
             ),
             ("Esc", "Back, clear, or close"),
@@ -394,7 +394,7 @@ pub const SECTIONS: &[Section] = &[
             ("Ctrl+U", "Fetch and prune every repository"),
             ("Ctrl+S", "Sync every repository"),
             (
-                "Alt+S",
+                "Alt+S, Option+S",
                 "Settings: app and syntax themes, shown as you move over them",
             ),
             ("q", "Quit"),

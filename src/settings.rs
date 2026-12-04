@@ -56,6 +56,16 @@ pub fn is_open_key(key: KeyEvent) -> bool {
     key.code == KeyCode::Char('s') && key.modifiers == KeyModifiers::ALT
 }
 
+/// Option+S on macOS, when the terminal does not send Option as Meta: it
+/// types `ß` (US layout) or `‚` (German layout) instead of Alt+S. Those are
+/// ordinary characters, so this counts only where no text is being typed.
+pub fn is_option_key(key: KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('ß' | '‚'))
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
 impl Settings {
     pub fn open() -> Self {
         let mut rows = vec![Row::Header("App theme")];
@@ -347,6 +357,16 @@ fn draw_sample(frame: &mut Frame, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn option_s_opens_settings_on_us_and_german_macs() {
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        assert!(is_open_key(key(KeyCode::Char('s'), KeyModifiers::ALT)));
+        assert!(is_option_key(key(KeyCode::Char('ß'), KeyModifiers::NONE)));
+        assert!(is_option_key(key(KeyCode::Char('‚'), KeyModifiers::NONE)));
+        assert!(!is_option_key(key(KeyCode::Char('s'), KeyModifiers::NONE)));
+        assert!(!is_option_key(key(KeyCode::Char('ß'), KeyModifiers::CONTROL)));
+    }
 
     #[test]
     fn rows_skip_headers_and_sections_jump() {

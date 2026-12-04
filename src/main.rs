@@ -663,11 +663,17 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                     }
                 } else if current.root() != previous_root {
                     current.reload_config(&config, true);
+                } else if current.take_settings_request() {
+                    settings = Some(settings::Settings::open());
                 } else if let Some((command, success)) = current.take_foreground() {
                     let result = run_foreground(&mut terminal, command)?;
                     current.finish_foreground(result, &success);
                 }
             } else if let Some(dashboard) = &mut dashboard {
+                if !editing && settings::is_option_key(key) {
+                    settings = Some(settings::Settings::open());
+                    continue;
+                }
                 match dashboard.handle(key) {
                     dashboard::Action::Open(path) => {
                         repository = Some(repository::Repository::new(
