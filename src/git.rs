@@ -1652,6 +1652,8 @@ pub struct RenderedDiff {
     /// Text version, width, wrapping, and syntax theme.
     key: Option<(u64, u16, bool, usize)>,
     rows: Vec<ratatui::text::Line<'static>>,
+    /// Whether each row continues the line above (a wrapped long line).
+    continued: Vec<bool>,
 }
 
 impl RenderedDiff {
@@ -1668,11 +1670,84 @@ impl RenderedDiff {
     {
         let key = (version, width, wrap_diffs(), crate::syntax::palette_index());
         if self.key != Some(key) {
-            self.rows = diff_lines(text(), width);
+            let lines = styled_diff_lines(text(), width);
+            self.rows.clear();
+            self.continued.clear();
+            for line in lines {
+                let rows = if wrap_diffs() && width > 1 {
+                    wrap_line(line, usize::from(width))
+                } else {
+                    vec![line]
+                };
+                for (index, row) in rows.into_iter().enumerate() {
+                    self.rows.push(row);
+                    self.continued.push(index > 0);
+                }
+            }
             self.key = Some(key);
         }
         &self.rows
     }
+
+    /// The text of rows `from..=to` (as last rendered) for the clipboard:
+    /// wrapped rows are joined back into their line, and inside a hunk the
+    /// `+`/`-`/space column is dropped so the code pastes as code.
+    pub fn copy_text(&self, from: usize, to: usize) -> String {
+        let text = |row: &ratatui::text::Line<'_>| {
+            row.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+        let to = to.min(self.rows.len().saturating_sub(1));
+        if self.rows.is_empty() || from > to {
+            return String::new();
+        }
+        // Whether `from` is inside a hunk: the nearest header above decides.
+        let mut in_hunk = false;
+        for row in self.rows[..from].iter().rev() {
+            let line = text(row);
+            if line.starts_with("@@") {
+                in_hunk = true;
+                break;
+            }
+            if hunk_ends(&line) {
+                break;
+            }
+        }
+        let mut lines: Vec<String> = Vec::new();
+        for index in from..=to {
+            let row = text(&self.rows[index]);
+            if self.continued.get(index) == Some(&true) && !lines.is_empty() {
+                if let Some(last) = lines.last_mut() {
+                    last.push_str(&row);
+                }
+                continue;
+            }
+            if row.starts_with("@@") {
+                in_hunk = true;
+                lines.push(row);
+                continue;
+            }
+            if hunk_ends(&row) {
+                in_hunk = false;
+            }
+            let row = match row.chars().next() {
+                Some('+' | '-' | ' ') if in_hunk => row[1..].to_owned(),
+                // Git's "\ No newline at end of file" is not code.
+                Some('\\') if in_hunk => continue,
+                _ => row,
+            };
+            lines.push(row);
+        }
+        let lines: Vec<&str> = lines.iter().map(|line| line.trim_end()).collect();
+        lines.join("\n")
+    }
+}
+
+/// A row that ends a hunk: the next file's header or the rule between files.
+fn hunk_ends(row: &str) -> bool {
+    row.starts_with("diff --git ") || row.starts_with("diff --cc ") || row.starts_with('─')
 }
 
 /// The file a `diff --git a/… b/…` or `diff --cc …` header is about.
@@ -1825,6 +1900,22 @@ pub fn diff_lines<'a>(
     lines: impl IntoIterator<Item = &'a str>,
     width: u16,
 ) -> Vec<ratatui::text::Line<'static>> {
+    let output = styled_diff_lines(lines, width);
+    if wrap_diffs() && width > 1 {
+        return output
+            .into_iter()
+            .flat_map(|line| wrap_line(line, usize::from(width)))
+            .collect();
+    }
+    output
+}
+
+/// `diff_lines` before wrapping: one styled line per line of text (plus the
+/// rule between files).
+fn styled_diff_lines<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    width: u16,
+) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::{
         style::{Color, Modifier, Style},
         text::Line,
@@ -1911,12 +2002,6 @@ pub fn diff_lines<'a>(
         };
         output.push(Line::styled(text, style));
     }
-    if wrap_diffs() && width > 1 {
-        return output
-            .into_iter()
-            .flat_map(|line| wrap_line(line, usize::from(width)))
-            .collect();
-    }
     output
 }
 
@@ -1974,6 +2059,28 @@ pub fn matching_rows(lines: &[ratatui::text::Line<'_>], query: &str) -> Vec<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_diff_rows_drop_the_markers_inside_hunks() {
+        let diff = [
+            "diff --git a/x.rs b/x.rs",
+            "--- a/x.rs",
+            "+++ b/x.rs",
+            "@@ -1,3 +1,3 @@",
+            " fn main() {",
+            "-    old();",
+            "+    new();",
+            "\\ No newline at end of file",
+        ];
+        let mut rendered = RenderedDiff::default();
+        let rows = rendered.rows(1, 80, || diff).len();
+        assert_eq!(
+            rendered.copy_text(4, rows - 1),
+            "fn main() {\n    old();\n    new();"
+        );
+        // Headers outside a hunk keep their text.
+        assert_eq!(rendered.copy_text(1, 2), "--- a/x.rs\n+++ b/x.rs");
+    }
     use tempfile::tempdir;
 
     fn git(path: &Path, args: &[&str]) {

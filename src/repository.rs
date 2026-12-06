@@ -106,6 +106,13 @@ pub struct Repository {
     /// The screen mode yaan started in (flag or `gui.screenMode`); Esc
     /// returns to it.
     start_screen: ScreenMode,
+    /// The list's share of the width (percent) after dragging the divider
+    /// with the mouse; `None` keeps `gui.sidePanelWidth`.
+    side_width: Option<u16>,
+    /// A drag of the divider between the list and the right pane is under way.
+    resizing: bool,
+    /// Lines picked with the mouse in the right pane, copied on release.
+    text_selection: Option<TextSelection>,
     active_operation: Option<git::Operation>,
     status: Option<Status>,
     files: Files,
@@ -299,6 +306,9 @@ impl Repository {
             config,
             screen,
             start_screen: screen,
+            side_width: None,
+            resizing: false,
+            text_selection: None,
             active_operation: None,
             status: None,
             overview: [None, None, None],
@@ -1383,7 +1393,10 @@ impl Repository {
             || self.stage_job.is_some()
             || self.refresh_job.is_some()
             || self.diff_job.is_some()
-            || self.blame.as_ref().is_some_and(crate::blame::Blame::pending)
+            || self
+                .blame
+                .as_ref()
+                .is_some_and(crate::blame::Blame::pending)
     }
 
     pub fn tick_command_log(&mut self) {
@@ -3510,12 +3523,33 @@ impl Repository {
             git::checked(crate::custom::shell(&self.root, &script).output()?)?;
             return Ok(());
         }
-        let program = if cfg!(target_os = "macos") {
-            "pbcopy"
+        // Tests never touch the real clipboard.
+        #[cfg(test)]
+        {
+            tests::CLIPBOARD.with(|clipboard| *clipboard.borrow_mut() = Some(text.to_owned()));
+            return Ok(());
+        }
+        #[cfg_attr(test, allow(unreachable_code))]
+        let mut command = if cfg!(target_os = "macos") {
+            Command::new("pbcopy")
+        } else if env::var_os("WAYLAND_DISPLAY").is_some() || env::var_os("DISPLAY").is_none() {
+            Command::new("wl-copy")
         } else {
-            "wl-copy"
+            let mut xclip = Command::new("xclip");
+            xclip.args(["-selection", "clipboard"]);
+            xclip
         };
-        let mut child = Command::new(program).stdin(Stdio::piped()).spawn()?;
+        // Without a clipboard tool (over SSH, say), ask the terminal to copy.
+        let mut child = match command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return osc52_copy(text),
+            Err(error) => return Err(error),
+        };
         let result = child
             .stdin
             .take()
@@ -3673,6 +3707,8 @@ impl Repository {
     /// Handle a key; `true` leaves the repository (back to the workspace
     /// dashboard, or out of yaan when it was opened on its own).
     pub fn handle(&mut self, key: KeyEvent) -> bool {
+        // A key ends the mouse selection's highlight.
+        self.text_selection = None;
         let leave = self.handle_key(key);
         if !leave || !self.standalone || self.quit_confirmed {
             return leave;
@@ -3985,7 +4021,10 @@ impl Repository {
                 _ => None,
             } && self.panel.is_none()
                 && self.focus == FILES
-                && self.files.selected().is_some_and(|row| row.change.is_none())
+                && self
+                    .files
+                    .selected()
+                    .is_some_and(|row| row.change.is_none())
             {
                 let count = self.files.nav.count.take().unwrap_or(1).min(1000);
                 for _ in 0..count {
@@ -4749,6 +4788,198 @@ impl Repository {
         self.refresh_in_background(true);
     }
 
+    /// The list's share of the width, in percent: dragged, or from config.
+    fn side_width(&self) -> Option<u16> {
+        self.side_width.or(self.config.side_panel_width)
+    }
+
+    /// The right pane's text area (inside its border) and its first row on
+    /// screen, when it shows a diff or details the mouse can select from.
+    fn selectable_pane(&self) -> Option<(Rect, usize)> {
+        let (area, top) = if let (Some((_, preview)), Some(panel)) = (self.hits.panel, &self.panel) {
+            (preview, panel.preview_top())
+        } else {
+            let (_, main) = self.hits.overview?;
+            match self.slot() {
+                Some(slot) => (main, self.overview[slot].as_ref()?.preview_top()),
+                None if self.focus == FILES => (main, self.offset),
+                None => return None,
+            }
+        };
+        let inner = Rect::new(
+            area.x + 1,
+            area.y + 1,
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(2),
+        );
+        (inner.height > 0).then_some((inner, top))
+    }
+
+    /// Scroll the selectable pane by `lines` rows.
+    fn scroll_selectable(&mut self, lines: i32) {
+        if let Some(panel) = self.panel.as_mut() {
+            panel.scroll_preview(lines);
+        } else if let Some(slot) = self.slot() {
+            if let Some(panel) = self.overview[slot].as_mut() {
+                panel.scroll_preview(lines);
+            }
+        } else {
+            self.offset = self.offset.saturating_add_signed(lines as isize);
+        }
+    }
+
+    /// The selectable pane's rows `from..=to` as text.
+    fn selectable_text(&self, from: usize, to: usize) -> String {
+        if let Some(panel) = &self.panel {
+            panel.preview_copy(from, to)
+        } else if let Some(slot) = self.slot() {
+            self.overview[slot]
+                .as_ref()
+                .map(|panel| panel.preview_copy(from, to))
+                .unwrap_or_default()
+        } else {
+            self.diff_render.copy_text(from, to)
+        }
+    }
+
+    /// Select lines in the diff or details on the right with the mouse:
+    /// press, drag (past the edge to scroll), and release to copy them. A
+    /// press that does not drag stays a plain click.
+    fn select_with_mouse(&mut self, event: MouseEvent) -> bool {
+        let Some((area, top)) = self.selectable_pane() else {
+            self.text_selection = None;
+            return false;
+        };
+        let row = |y: u16| {
+            let y = y.clamp(area.y, area.bottom() - 1);
+            top + usize::from(y - area.y)
+        };
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                // Start a selection here; the click still focuses the pane.
+                self.text_selection = contains(area, event.column, event.row).then(|| {
+                    let at = row(event.row);
+                    TextSelection {
+                        anchor: at,
+                        cursor: at,
+                        dragging: true,
+                    }
+                });
+                false
+            }
+            MouseEventKind::Drag(MouseButton::Left)
+                if self.text_selection.is_some_and(|selection| selection.dragging) =>
+            {
+                // Past the top or bottom edge, scroll and keep selecting.
+                let scroll = if event.row < area.y {
+                    -1
+                } else if event.row >= area.bottom() {
+                    1
+                } else {
+                    0
+                };
+                let mut top = top;
+                if scroll != 0 {
+                    self.scroll_selectable(scroll);
+                    top = top.saturating_add_signed(scroll as isize);
+                }
+                let at = if event.row < area.y {
+                    top
+                } else if event.row >= area.bottom() {
+                    top + usize::from(area.height) - 1
+                } else {
+                    top + usize::from(event.row - area.y)
+                };
+                if let Some(selection) = &mut self.text_selection {
+                    selection.cursor = at;
+                }
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left)
+                if self.text_selection.is_some_and(|selection| selection.dragging) =>
+            {
+                let selection = self.text_selection.take().unwrap_or_default();
+                if selection.anchor == selection.cursor {
+                    return true;
+                }
+                let (from, to) = selection.range();
+                let text = self.selectable_text(from, to);
+                let lines = text.lines().count();
+                self.message = Some(match self.copy_to_clipboard(&text) {
+                    Ok(()) => (
+                        format!("Copied {lines} line{}", if lines == 1 { "" } else { "s" }),
+                        Color::Green,
+                    ),
+                    Err(error) => (format!("Could not copy: {error}"), Color::Red),
+                });
+                // Keep it lit until the next key or click.
+                self.text_selection = Some(TextSelection {
+                    dragging: false,
+                    ..selection
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Light up the rows picked with the mouse.
+    fn draw_text_selection(&self, frame: &mut Frame) {
+        let (Some(selection), Some((area, top))) = (self.text_selection, self.selectable_pane())
+        else {
+            return;
+        };
+        let (from, to) = selection.range();
+        let style = crate::theme::get().selection(true);
+        for y in area.y..area.bottom() {
+            let row = top + usize::from(y - area.y);
+            if (from..=to).contains(&row) {
+                frame
+                    .buffer_mut()
+                    .set_style(Rect::new(area.x, y, area.width, 1), style);
+            }
+        }
+    }
+
+    /// Drag the border between the list and the right pane to resize them.
+    /// Pressing on the border starts a drag, moving resizes (returning to
+    /// normal size if the diff was bigger), and releasing ends it.
+    fn resize_with_mouse(&mut self, event: MouseEvent) -> bool {
+        let Some((body, list)) = self.hits.divider else {
+            self.resizing = false;
+            return false;
+        };
+        // Wide screens split side by side, narrow ones stack (see `layout`).
+        let side_by_side = body.width >= 90;
+        let (at, start, size, edge) = if side_by_side {
+            (event.column, body.x, body.width, list.right())
+        } else {
+            (event.row, body.y, body.height, list.bottom())
+        };
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left)
+                if self.screen != ScreenMode::Full
+                    && list.width > 0
+                    && (edge.saturating_sub(1)..=edge).contains(&at)
+                    && contains(body, event.column, event.row) =>
+            {
+                self.resizing = true;
+                true
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.resizing && size > 0 => {
+                let percent = (u32::from(at.saturating_sub(start)) * 100 / u32::from(size)) as u16;
+                self.side_width = Some(percent.clamp(10, 90));
+                self.screen = ScreenMode::Normal;
+                true
+            }
+            MouseEventKind::Up(_) if self.resizing => {
+                self.resizing = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Handle a mouse event. Clicks and wheel turns move focus, selection,
     /// and preview scrolling directly; a click that should act like a key
     /// (switching windows, zooming in) returns that key for `handle`.
@@ -4808,11 +5039,46 @@ impl Repository {
             || self.patch.is_some()
             || self.conflict.is_some()
             || self.shell_input.is_some()
-            || self.editing();
+            // Typing owns the mouse too; a focused right side does not.
+            || self.typing();
         if modal {
             return None;
         }
+        // Right-click selects what is under the pointer, like a left click
+        // but never opening it, then opens its actions menu (`m`): every
+        // action is there, with its key, for whoever does not know the keys.
+        if event.kind == MouseEventKind::Down(MouseButton::Right) {
+            let inside = |area: Rect| contains(area, event.column, event.row);
+            let on_screen = self
+                .hits
+                .overview
+                .is_some_and(|(windows, main)| windows.into_iter().chain([main]).any(inside))
+                || self
+                    .hits
+                    .panel
+                    .is_some_and(|(list, preview)| inside(list) || inside(preview));
+            if !on_screen {
+                return None;
+            }
+            // On the right side the menu is for what the list has selected:
+            // focus goes back to the list, since a focused right side keeps
+            // `m` for itself.
+            let on_right = self.hits.overview.is_some_and(|(_, main)| inside(main))
+                || self.hits.panel.is_some_and(|(_, preview)| inside(preview));
+            if on_right {
+                self.focus_main(false);
+            } else {
+                let _ = self.mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    ..event
+                });
+            }
+            return Some(key(KeyCode::Char('m')));
+        }
         let (x, y) = (event.column, event.row);
+        if self.resize_with_mouse(event) || self.select_with_mouse(event) {
+            return None;
+        }
         let wheel = match event.kind {
             MouseEventKind::ScrollDown => Some(3),
             MouseEventKind::ScrollUp => Some(-3),
@@ -4820,6 +5086,18 @@ impl Repository {
         };
         let click = matches!(event.kind, MouseEventKind::Down(MouseButton::Left));
         if !click && wheel.is_none() {
+            return None;
+        }
+        // A tab name in a window's title shows that tab.
+        if click
+            && let Some((_, window, tab)) = self
+                .hits
+                .window_tabs
+                .iter()
+                .find(|(area, _, _)| contains(*area, x, y))
+                .cloned()
+        {
+            self.open_window(window, Some(tab));
             return None;
         }
         if click
@@ -4840,13 +5118,20 @@ impl Repository {
         if let Some((list, preview)) = self.hits.panel {
             let panel = self.panel.as_mut()?;
             if contains(preview, x, y) {
+                // Clicking the right side focuses it, as Tab does.
+                if click {
+                    panel.set_preview_focus(true);
+                    return None;
+                }
                 panel.scroll_preview(wheel?);
             } else if contains(list, x, y) {
                 if let Some(lines) = wheel {
                     panel.scroll_list(lines);
                     return None;
                 }
-                if panel.click_row(&self.root, row_at(list, y)?) {
+                let from_preview = panel.preview_focused();
+                panel.set_preview_focus(false);
+                if panel.click_row(&self.root, row_at(list, y)?) && !from_preview {
                     return Some(key(KeyCode::Enter));
                 }
             }
@@ -4854,9 +5139,9 @@ impl Repository {
         }
         let (windows, main) = self.hits.overview?;
         if contains(main, x, y) {
-            if click && self.focus == FILES {
-                // Clicking the diff focuses it, as Tab does.
-                self.diff_focus = true;
+            if click {
+                // Clicking the right side focuses it, as Tab does.
+                self.focus_main(true);
                 return None;
             }
             let lines = wheel?;
@@ -4878,11 +5163,15 @@ impl Repository {
             return None;
         }
         let window = windows.iter().position(|area| contains(*area, x, y))?;
-        let was_focused = self.focus == window;
-        self.focus = window;
+        // With the right side focused, a click on the list only brings
+        // focus back; it does not open the selected row.
+        let was_focused = self.focus == window && !self.main_focused();
         if click {
+            // Clicking a list takes focus back from the right side.
+            self.focus_main(false);
             self.diff_focus = false;
         }
+        self.focus = window;
         if window == STATUS {
             // Clicking the focused status window lists recent repositories.
             return (click && was_focused).then(|| key(KeyCode::Enter));
@@ -5031,17 +5320,18 @@ impl Repository {
         } else if let Some(blame) = &mut self.blame {
             blame.draw(frame, body);
         } else if let Some(panel) = &mut self.panel {
-            let layout = self.screen.layout(body, self.config.side_panel_width);
+            let layout = self
+                .screen
+                .layout(body, self.side_width.or(self.config.side_panel_width));
             if panel.view != View::Help {
                 let [list, preview] = layout.areas(body);
                 self.hits.panel = Some((list, preview));
+                self.hits.divider = Some((body, list));
             }
             panel.draw(frame, body, layout);
         } else {
-            let [sidebar, main] = self
-                .screen
-                .layout(body, self.config.side_panel_width)
-                .areas(body);
+            let [sidebar, main] = self.screen.layout(body, self.side_width()).areas(body);
+            self.hits.divider = Some((body, sidebar));
             // LazyGit's accordion: the focused window takes the free space;
             // the status window is always one line.
             let small = (sidebar.height / 6).clamp(3, 8);
@@ -5072,6 +5362,13 @@ impl Repository {
                     .as_ref()
                     .map(|panel| self.tab_titles(window, panel))
                     .unwrap_or_default();
+                self.hits.window_tabs.extend(tab_areas(
+                    areas[window],
+                    key,
+                    &tabs,
+                    self.tabs_of(window, false),
+                    window,
+                ));
                 if let Some(panel) = self.overview[slot].as_mut() {
                     panel.draw_list(frame, areas[window], Some(key), focused, &tabs);
                 }
@@ -5083,6 +5380,7 @@ impl Repository {
             }
         }
 
+        self.draw_text_selection(frame);
         if self.shell_input.is_some() || self.commit_form.is_some() {
         } else if let Some((text, color)) = &self.message {
             frame.render_widget(
@@ -5264,7 +5562,11 @@ impl Repository {
             }
             push(&["Space stage", "c commit", "d discard"]);
             push(&operation_keys);
-            if self.files.selected().is_some_and(|row| row.change.is_none()) {
+            if self
+                .files
+                .selected()
+                .is_some_and(|row| row.change.is_none())
+            {
                 push(&["]/[ next/prev file"]);
             }
             push(&[
@@ -5930,6 +6232,22 @@ fn directory_color<'a>(changes: impl Iterator<Item = &'a git::Change>) -> Color 
     }
 }
 
+/// Rows of the right pane picked with the mouse, by rendered row.
+#[derive(Clone, Copy, Default)]
+struct TextSelection {
+    /// Where the press started and where the pointer is now.
+    anchor: usize,
+    cursor: usize,
+    /// The button is still held.
+    dragging: bool,
+}
+
+impl TextSelection {
+    fn range(self) -> (usize, usize) {
+        (self.anchor.min(self.cursor), self.anchor.max(self.cursor))
+    }
+}
+
 /// Screen areas from the last frame that respond to the mouse.
 #[derive(Default)]
 struct Hits {
@@ -5941,6 +6259,59 @@ struct Hits {
     recent: Option<Rect>,
     /// A full-screen panel's list and preview.
     panel: Option<(Rect, Rect)>,
+    /// The tab names in the overview windows' titles: where each is drawn,
+    /// its window, and the tab it shows.
+    window_tabs: Vec<(Rect, usize, Tab)>,
+    /// The area the list and right pane share, and the list's part of it:
+    /// the border between them can be dragged.
+    divider: Option<(Rect, Rect)>,
+}
+
+/// Where each tab name sits in a window's title (`[3] Local · origin ·
+/// Remotes`), as `Panel::draw_list` writes it after the top-left corner.
+fn tab_areas(
+    area: Rect,
+    key: char,
+    titles: &[(String, bool)],
+    tabs: Vec<Tab>,
+    window: usize,
+) -> Vec<(Rect, usize, Tab)> {
+    if titles.is_empty() || titles.len() != tabs.len() {
+        return Vec::new();
+    }
+    let end = area.right().saturating_sub(1);
+    let mut x = area.x + 1 + format!("[{key}] ").width() as u16;
+    let mut out = Vec::new();
+    for ((name, _), tab) in titles.iter().zip(tabs) {
+        let width = (name.width() as u16).min(end.saturating_sub(x));
+        if width == 0 {
+            break;
+        }
+        out.push((Rect::new(x, area.y, width, 1), window, tab));
+        x = x.saturating_add(width + 3);
+    }
+    out
+}
+
+/// Copy `text` through the terminal (OSC 52), which most terminals put on
+/// the system clipboard, even over SSH.
+fn osc52_copy(text: &str) -> io::Result<()> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(text.len().div_ceil(3) * 4);
+    for chunk in text.as_bytes().chunks(3) {
+        let bytes = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let value = u32::from(bytes[0]) << 16 | u32::from(bytes[1]) << 8 | u32::from(bytes[2]);
+        for index in 0..4 {
+            if index <= chunk.len() {
+                encoded.push(char::from(ALPHABET[(value >> (18 - 6 * index) & 63) as usize]));
+            } else {
+                encoded.push('=');
+            }
+        }
+    }
+    let mut out = io::stdout();
+    write!(out, "\x1b]52;c;{encoded}\x07")?;
+    out.flush()
 }
 
 fn contains(area: Rect, x: u16, y: u16) -> bool {
@@ -6058,6 +6429,49 @@ fn discard_subject(
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// What `copy_to_clipboard` copied last in this test thread.
+        pub static CLIPBOARD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn dragging_over_details_copies_those_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        press(&mut repo, KeyCode::Char('j'), KeyModifiers::NONE);
+        press(&mut repo, KeyCode::Char('k'), KeyModifiers::NONE);
+        // Details fill in shortly after the selection settles.
+        let mut screen = render(&mut repo, 120, 40);
+        for _ in 0..100 {
+            if screen.contains("+two") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            repo.tick_previews();
+            screen = render(&mut repo, 120, 40);
+        }
+        let (_, main) = repo.hits.overview.unwrap();
+        // Find the `+two` line of the newest commit's diff on screen.
+        let row = screen
+            .lines()
+            .position(|line| line.chars().skip(usize::from(main.x)).collect::<String>().contains("+two"))
+            .unwrap_or_else(|| panic!("the diff is not on screen:\n{screen}")) as u16;
+        let x = main.x + 3;
+        mouse(&mut repo, MouseEventKind::Down(MouseButton::Left), x, row - 1);
+        mouse(&mut repo, MouseEventKind::Drag(MouseButton::Left), x, row);
+        mouse(&mut repo, MouseEventKind::Up(MouseButton::Left), x, row);
+        let copied = CLIPBOARD.with(|clipboard| clipboard.borrow().clone());
+        // The hunk header and the added line, without its `+`.
+        assert_eq!(copied.as_deref(), Some("@@ -0,0 +1 @@\ntwo"));
+        assert!(repo.message.as_ref().is_some_and(|(text, _)| text == "Copied 2 lines"));
+        assert!(repo.text_selection.is_some(), "the copied lines stay lit");
+        // A plain click copies nothing.
+        CLIPBOARD.with(|clipboard| *clipboard.borrow_mut() = None);
+        mouse(&mut repo, MouseEventKind::Down(MouseButton::Left), x, row);
+        mouse(&mut repo, MouseEventKind::Up(MouseButton::Left), x, row);
+        assert!(CLIPBOARD.with(|clipboard| clipboard.borrow().is_none()));
+    }
+
     fn press(repo: &mut Repository, code: KeyCode, modifiers: KeyModifiers) {
         repo.handle(KeyEvent::new(code, modifiers));
         repo.settle_pending();
@@ -6104,7 +6518,10 @@ mod tests {
             (KeyCode::BackTab, false),
         ] {
             press(&mut repo, code, KeyModifiers::NONE);
-            assert!(view(&repo) == Some(View::CommitFiles), "{code:?} left the files");
+            assert!(
+                view(&repo) == Some(View::CommitFiles),
+                "{code:?} left the files"
+            );
             assert_eq!(repo.main_focused(), main, "after {code:?}");
         }
     }
@@ -6127,7 +6544,185 @@ mod tests {
         assert_eq!(selected(&repo), first, "+ changed the selection");
         assert!(!repo.main_focused(), "+ moved focus to the diff");
         press(&mut repo, KeyCode::Char('j'), KeyModifiers::NONE);
-        assert_ne!(selected(&repo), first, "j at half size did not move the list");
+        assert_ne!(
+            selected(&repo),
+            first,
+            "j at half size did not move the list"
+        );
+    }
+
+    fn render(repo: &mut Repository, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| repo.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn mouse(repo: &mut Repository, kind: MouseEventKind, column: u16, row: u16) {
+        let event = MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        if let Some(key) = repo.mouse(event) {
+            repo.handle(key);
+        }
+        repo.settle_pending();
+    }
+
+    #[test]
+    fn clicking_a_tab_name_shows_that_tab() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        let screen = render(&mut repo, 120, 30);
+        let (row, line) = screen
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("Reflog"))
+            .expect("the commits window lists its Reflog tab");
+        let column = line.chars().collect::<Vec<_>>();
+        let start = line.find("Reflog").unwrap();
+        // `find` gives a byte index; count the characters before it.
+        let x = line[..start].chars().count() + 2;
+        assert!(x < column.len());
+        mouse(
+            &mut repo,
+            MouseEventKind::Down(MouseButton::Left),
+            x as u16,
+            row as u16,
+        );
+        let view = repo.overview[repo.focus - FIRST_SIDE]
+            .as_ref()
+            .map(|panel| panel.view);
+        assert!(view == Some(View::Reflog), "the click did not open Reflog");
+    }
+
+    #[test]
+    fn right_click_selects_the_row_and_opens_its_actions() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        render(&mut repo, 120, 30);
+        let (windows, _) = repo.hits.overview.unwrap();
+        let commits = windows[repo.focus];
+        let selected = |repo: &Repository| {
+            repo.active_panel()
+                .and_then(|panel| panel.selected())
+                .map(|item| item.id.clone())
+        };
+        press(&mut repo, KeyCode::Char('j'), KeyModifiers::NONE);
+        press(&mut repo, KeyCode::Char('k'), KeyModifiers::NONE);
+        let before = selected(&repo);
+        assert!(before.is_some());
+        // The second commit row, below the box's top border.
+        mouse(
+            &mut repo,
+            MouseEventKind::Down(MouseButton::Right),
+            commits.x + 4,
+            commits.y + 2,
+        );
+        assert!(
+            repo.actions.is_some(),
+            "right-click did not open the actions menu"
+        );
+        assert_ne!(
+            selected(&repo),
+            before,
+            "right-click did not select the row"
+        );
+        assert!(
+            repo.panel.is_none() || repo.zoomed.is_some(),
+            "right-click opened the row"
+        );
+
+        // In a full-screen list (a commit's files) and in the files window.
+        press(&mut repo, KeyCode::Esc, KeyModifiers::NONE);
+        press(&mut repo, KeyCode::Enter, KeyModifiers::NONE);
+        render(&mut repo, 120, 30);
+        let (list, _) = repo.hits.panel.expect("a commit's files are open");
+        mouse(
+            &mut repo,
+            MouseEventKind::Down(MouseButton::Right),
+            list.x + 4,
+            list.y + 1,
+        );
+        assert!(repo.actions.is_some(), "no menu in a full-screen list");
+        assert!(
+            repo.panel
+                .as_ref()
+                .is_some_and(|panel| panel.view == View::CommitFiles)
+        );
+        press(&mut repo, KeyCode::Esc, KeyModifiers::NONE);
+        std::fs::write(temp.path().join("a"), "changed\n").unwrap();
+        repo.refresh();
+        repo.settle_pending();
+        while repo.panel.is_some() {
+            press(&mut repo, KeyCode::Esc, KeyModifiers::NONE);
+        }
+        press(&mut repo, KeyCode::Char('2'), KeyModifiers::ALT);
+        render(&mut repo, 120, 30);
+        let (windows, _) = repo.hits.overview.unwrap();
+        let files = windows[FILES];
+        mouse(
+            &mut repo,
+            MouseEventKind::Down(MouseButton::Right),
+            files.x + 4,
+            files.y + 1,
+        );
+        assert!(repo.actions.is_some(), "no menu in the files window");
+        assert!(repo.patch.is_none(), "right-click opened line staging");
+    }
+
+    #[test]
+    fn clicking_the_right_side_focuses_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        render(&mut repo, 120, 30);
+        let (windows, main) = repo.hits.overview.unwrap();
+        mouse(&mut repo, MouseEventKind::Down(MouseButton::Left), main.x + 5, main.y + 3);
+        assert!(repo.main_focused(), "a click on the right side did not focus it");
+        let commits = windows[repo.focus];
+        mouse(&mut repo, MouseEventKind::Down(MouseButton::Left), commits.x + 4, commits.y + 1);
+        assert!(!repo.main_focused(), "a click on the list did not take focus back");
+        // Right-click on the right side still opens the actions menu.
+        mouse(&mut repo, MouseEventKind::Down(MouseButton::Right), main.x + 5, main.y + 3);
+        assert!(repo.actions.is_some(), "no menu from the right side");
+        press(&mut repo, KeyCode::Esc, KeyModifiers::NONE);
+        // In a full-screen list too.
+        press(&mut repo, KeyCode::Enter, KeyModifiers::NONE);
+        render(&mut repo, 120, 30);
+        let (list, preview) = repo.hits.panel.expect("a commit's files are open");
+        mouse(&mut repo, MouseEventKind::Down(MouseButton::Left), preview.x + 5, preview.y + 3);
+        assert!(repo.main_focused());
+        mouse(&mut repo, MouseEventKind::Down(MouseButton::Left), list.x + 4, list.y + 1);
+        assert!(!repo.main_focused());
+    }
+
+    #[test]
+    fn dragging_the_divider_resizes_the_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        render(&mut repo, 100, 30);
+        let (_, list) = repo.hits.divider.expect("the overview has a divider");
+        let edge = list.right() - 1;
+        mouse(&mut repo, MouseEventKind::Down(MouseButton::Left), edge, 10);
+        mouse(&mut repo, MouseEventKind::Drag(MouseButton::Left), 70, 10);
+        mouse(&mut repo, MouseEventKind::Up(MouseButton::Left), 70, 10);
+        assert_eq!(repo.side_width, Some(70));
+        render(&mut repo, 100, 30);
+        let (_, list) = repo.hits.divider.unwrap();
+        assert_eq!(list.width, 70);
+        // Moving afterwards, without a press on the border, changes nothing.
+        mouse(&mut repo, MouseEventKind::Drag(MouseButton::Left), 30, 10);
+        assert_eq!(repo.side_width, Some(70));
     }
 
     #[test]
@@ -6177,7 +6772,11 @@ mod tests {
         repo.refresh();
         press(&mut repo, KeyCode::Char('2'), KeyModifiers::ALT);
         press(&mut repo, KeyCode::Char('g'), KeyModifiers::NONE);
-        assert!(repo.files.selected().is_some_and(|row| row.change.is_none()));
+        assert!(
+            repo.files
+                .selected()
+                .is_some_and(|row| row.change.is_none())
+        );
         repo.page = 3;
         let top = |repo: &mut Repository| {
             let offset = repo.offset;
@@ -6186,15 +6785,33 @@ mod tests {
                 .rows(repo.diff_version, repo.diff_width, || {
                     repo.diff.iter().map(String::as_str)
                 });
-            rows[offset].spans.iter().map(|span| span.content.to_string()).collect::<String>()
+            rows[offset]
+                .spans
+                .iter()
+                .map(|span| span.content.to_string())
+                .collect::<String>()
         };
-        assert!(top(&mut repo).starts_with("diff --git a/a"), "{}", top(&mut repo));
-        press(&mut repo, KeyCode::Char(']'), KeyModifiers::NONE);
-        assert!(top(&mut repo).starts_with("diff --git a/b"), "{}", top(&mut repo));
-        press(&mut repo, KeyCode::Char('['), KeyModifiers::NONE);
-        assert!(top(&mut repo).starts_with("diff --git a/a"), "{}", top(&mut repo));
         assert!(
-            repo.files.selected().is_some_and(|row| row.change.is_none()),
+            top(&mut repo).starts_with("diff --git a/a"),
+            "{}",
+            top(&mut repo)
+        );
+        press(&mut repo, KeyCode::Char(']'), KeyModifiers::NONE);
+        assert!(
+            top(&mut repo).starts_with("diff --git a/b"),
+            "{}",
+            top(&mut repo)
+        );
+        press(&mut repo, KeyCode::Char('['), KeyModifiers::NONE);
+        assert!(
+            top(&mut repo).starts_with("diff --git a/a"),
+            "{}",
+            top(&mut repo)
+        );
+        assert!(
+            repo.files
+                .selected()
+                .is_some_and(|row| row.change.is_none()),
             "the folder stays selected"
         );
     }
@@ -6210,4 +6827,3 @@ mod tests {
         assert_ne!(repo.focus, window, "then the next window");
     }
 }
-

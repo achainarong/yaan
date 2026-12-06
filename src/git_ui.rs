@@ -684,6 +684,16 @@ impl Panel {
             .saturating_add_signed(lines.clamp(-1000, 1000) as i16);
     }
 
+    /// The first preview row on screen.
+    pub fn preview_top(&self) -> usize {
+        usize::from(self.offset)
+    }
+
+    /// The preview's rows `from..=to` as text for the clipboard.
+    pub fn preview_copy(&self, from: usize, to: usize) -> String {
+        self.preview_render.copy_text(from, to)
+    }
+
     /// Visible rows whose hash, subject, or refs contain the search query.
     fn find_matches(&self) -> Vec<usize> {
         let Some((query, _)) = &self.find else {

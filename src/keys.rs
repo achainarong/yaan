@@ -93,7 +93,7 @@ pub const SECTIONS: &[Section] = &[
             ("PgDn / PgUp", "Scroll the right pane a page"),
             (
                 "Mouse",
-                "Click focuses and selects, click again opens, wheel scrolls",
+                "Click focuses and selects, click again opens, right-click shows every action for it, wheel scrolls; click a tab name to show it; drag the list/right-pane border to resize; drag over a diff or details to copy those lines",
             ),
         ],
     },

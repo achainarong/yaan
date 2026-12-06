@@ -117,8 +117,18 @@ windows 1–4 (German Option+5 is `[`). `J`/`K`, Ctrl+D/U, and Page Up/Down scro
 pane.
 
 The mouse works as in LazyGit: click a window or the window bar to focus it,
-click a row to select it, click the selected row to open it, and use the
-wheel over a list or the right pane to scroll. Set `gui.mouseEvents: false`
+click a row to select it, click the selected row to open it, right-click
+anything to open its actions menu (everything you can do with it, each with
+its key, so you can work without knowing the keys), and use the
+wheel over a list or the right pane to scroll. Click a tab name in a
+window's title (`Local · origin · Remotes · Tags`) to show that tab, and
+drag the border between the list and the right pane to resize them (for
+this session; `gui.sidePanelWidth` sets the starting width). Drag over lines
+of a diff or of Details to copy them: they light up and go to the clipboard
+when you let go, with the `+`/`-` column dropped inside hunks so code pastes
+as code (dragging past the top or bottom scrolls). Copying uses
+`copyToClipboardCmd` if set, else `pbcopy`, `wl-copy`, or `xclip`, and
+without those asks the terminal to copy (OSC 52, which works over SSH). Set `gui.mouseEvents: false`
 (or `mouse_events = false` in native config) to keep the terminal's own text
 selection.
 

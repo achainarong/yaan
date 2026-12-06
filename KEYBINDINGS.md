@@ -49,7 +49,7 @@ Every list: files, branches, commits, menus.
 | `J / K` | Scroll the right pane |
 | `Ctrl+D / Ctrl+U` | Scroll the right pane further |
 | `PgDn / PgUp` | Scroll the right pane a page |
-| `Mouse` | Click focuses and selects, click again opens, wheel scrolls |
+| `Mouse` | Click focuses and selects, click again opens, right-click shows every action for it, wheel scrolls; click a tab name to show it; drag the list/right-pane border to resize; drag over a diff or details to copy those lines |
 
 ## Status window
 
