@@ -2448,6 +2448,7 @@ impl Repository {
                     "Reworded commit".into(),
                 ));
             }
+            Operation::SyncMainBranch => self.sync_main_branch()?,
             Operation::HardResetAutostash => {
                 let target = target.ok_or_else(|| io::Error::other("Select a commit"))?;
                 return self.hard_reset_autostash(&target.id).map(Some);
@@ -5633,6 +5634,76 @@ impl Repository {
                 success: Some(success),
             },
             false,
+        )
+    }
+
+    /// Fast-forward the local main branch from origin. On that branch,
+    /// local changes (untracked files too) are stashed around the pull;
+    /// elsewhere the branch ref moves without a checkout.
+    fn sync_main_branch(&mut self) -> io::Result<()> {
+        let current = rebase::branch(&self.root).ok();
+        let on_remote = |name: &String| {
+            git::output(
+                &self.root,
+                [
+                    "rev-parse",
+                    "--verify",
+                    "-q",
+                    &format!("refs/remotes/origin/{name}"),
+                ],
+            )
+            .is_ok()
+        };
+        let branch = self
+            .config
+            .main_branches
+            .iter()
+            .find(|name| current.as_deref() == Some(name.as_str()) && on_remote(name))
+            .or_else(|| {
+                self.config
+                    .main_branches
+                    .iter()
+                    .find(|name| on_remote(name))
+            })
+            .cloned()
+            .ok_or_else(|| io::Error::other("origin has no main or master branch"))?;
+        let command = if current.as_deref() == Some(branch.as_str()) {
+            // One script so the stash is restored after the network step.
+            let mut command = Command::new("sh");
+            command.current_dir(&self.root);
+            git::shell_context(&mut command, &self.root);
+            command.args([
+                "-c",
+                r#"stashed=
+if [ -n "$(git status --porcelain)" ]; then
+  git stash push --include-untracked -m "yaan: autostash before syncing $1" || exit 1
+  stashed=1
+fi
+git pull --ff-only --no-edit origin "$1"
+status=$?
+if [ -n "$stashed" ] && ! git stash pop --index; then
+  echo "Local changes conflicted; they are kept in stash@{0}" >&2
+  exit 1
+fi
+exit $status"#,
+                "sh",
+                &branch,
+            ]);
+            command
+        } else {
+            let mut command = git::command(&self.root);
+            command.args([
+                "fetch",
+                "origin",
+                &format!("refs/heads/{branch}:refs/heads/{branch}"),
+            ]);
+            command
+        };
+        self.run_in_background(
+            command,
+            format!("Syncing {branch} from origin"),
+            format!("Synced {branch} with origin/{branch}"),
+            true,
         )
     }
 

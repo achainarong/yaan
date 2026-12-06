@@ -68,6 +68,7 @@ still clears the query.
 | Ctrl+T | Open in `tea` or tmux; `--session` makes this the default action |
 | Ctrl+U | Fetch and prune across the scan scope |
 | Ctrl+S | Confirm workspace sync |
+| Ctrl+B | Confirm main branch sync: fast-forward `main`/`master` from `origin` in every repository; where it is checked out, local changes (untracked files too) are stashed and restored |
 
 Repositories with a merge, rebase, cherry-pick, or revert stopped midway, or
 with conflicted files, sort first and show in red (`MERGING !3`); the header

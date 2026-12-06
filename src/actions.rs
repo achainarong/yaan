@@ -40,6 +40,7 @@ pub enum Operation {
     Push,
     PushSetUpstream,
     PullSetUpstream,
+    SyncMainBranch,
     SquashMergeCommit,
     AbortMergeToUpstream,
     RestoreHead,
@@ -268,6 +269,12 @@ const GENERAL: &[Spec] = &[
     git_op(
         "Pull (fast-forward only)",
         &["pull", "--ff-only"],
+        None,
+        true,
+    ),
+    special(
+        "Sync main/master from origin (autostash)",
+        Operation::SyncMainBranch,
         None,
         true,
     ),

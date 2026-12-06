@@ -66,7 +66,8 @@ pub struct Dashboard {
     revisit: Option<Receiver<(PathBuf, io::Result<git::Summary>)>>,
     report: Option<Vec<String>>,
     report_nav: Navigation,
-    confirm_sync: bool,
+    /// The batch waiting for y, after Ctrl+S or Ctrl+B.
+    confirm: Option<git::Batch>,
     notice: Option<String>,
     /// The repository rows and preview drawn in the last frame.
     rows_area: Rect,
@@ -146,7 +147,7 @@ impl Dashboard {
             revisit: None,
             report: None,
             report_nav: Navigation::default(),
-            confirm_sync: false,
+            confirm: None,
             notice: None,
             rows_area: Rect::default(),
             preview_area: Rect::default(),
@@ -304,11 +305,11 @@ impl Dashboard {
     }
 
     pub fn editing(&self) -> bool {
-        self.searching && !self.confirm_sync && self.report.is_none() && !self.busy()
+        self.searching && self.confirm.is_none() && self.report.is_none() && !self.busy()
     }
 
     pub fn refresh_if_idle(&mut self) {
-        if !self.busy() && self.report.is_none() && !self.confirm_sync {
+        if !self.busy() && self.report.is_none() && self.confirm.is_none() {
             self.refresh_in_background();
         }
     }
@@ -343,21 +344,22 @@ impl Dashboard {
         self.refresh();
     }
 
-    fn start_batch(&mut self, sync: bool) {
+    fn start_batch(&mut self, mode: git::Batch) {
         let (sender, receiver) = mpsc::channel();
         let root = self.root.clone();
         let scan = self.scan;
+        let main_branches = self.config.main_branches.clone();
         self.notice = Some(
-            if sync {
-                "Syncing repositories…"
-            } else {
-                "Fetching repositories…"
+            match mode {
+                git::Batch::Fetch => "Fetching repositories…",
+                git::Batch::Sync => "Syncing repositories…",
+                git::Batch::Main => "Syncing main branches…",
             }
             .into(),
         );
         self.batch = Some(receiver);
         thread::spawn(move || {
-            let _ = sender.send(git::batch(&root, scan, sync));
+            let _ = sender.send(git::batch(&root, scan, mode, &main_branches));
         });
     }
 
@@ -483,7 +485,7 @@ impl Dashboard {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if self.searching && !self.busy() && self.report.is_none() && !self.confirm_sync {
+        if self.searching && !self.busy() && self.report.is_none() && self.confirm.is_none() {
             crate::append_paste(&mut self.query, text);
             self.filter(None);
         }
@@ -493,7 +495,7 @@ impl Dashboard {
     /// click selects a repository, and clicking the selected one returns
     /// Enter to open it.
     pub fn mouse(&mut self, event: MouseEvent) -> Option<KeyEvent> {
-        if self.report.is_some() || self.confirm_sync || self.busy() {
+        if self.report.is_some() || self.confirm.is_some() || self.busy() {
             return None;
         }
         let position = Position::new(event.column, event.row);
@@ -764,12 +766,12 @@ impl Dashboard {
         if self.busy() {
             return Action::Stay;
         }
-        if self.confirm_sync {
+        if let Some(mode) = self.confirm {
             if matches!(key.code, KeyCode::Esc) || crate::typed_character(key) == Some('n') {
-                self.confirm_sync = false;
+                self.confirm = None;
             } else if crate::typed_character(key) == Some('y') {
-                self.confirm_sync = false;
-                self.start_batch(true);
+                self.confirm = None;
+                self.start_batch(mode);
             }
             return Action::Stay;
         }
@@ -790,11 +792,15 @@ impl Dashboard {
             return action;
         }
         if control(key, 's') {
-            self.confirm_sync = true;
+            self.confirm = Some(git::Batch::Sync);
+            return Action::Stay;
+        }
+        if control(key, 'b') {
+            self.confirm = Some(git::Batch::Main);
             return Action::Stay;
         }
         if control(key, 'u') {
-            self.start_batch(false);
+            self.start_batch(git::Batch::Fetch);
             return Action::Stay;
         }
         if self.changes_shown && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
@@ -983,16 +989,29 @@ impl Dashboard {
             frame.render_stateful_widget(list, contents, &mut self.report_nav.state);
             return;
         }
-        if self.confirm_sync {
+        if let Some(batch) = self.confirm {
             let mode = self.scan.recursive.map_or_else(
                 || format!("shallow (fallback depth {})", self.scan.max_depth),
                 |depth| format!("recursive depth {depth}"),
             );
+            let (summary, title) = if batch == git::Batch::Main {
+                (
+                    "Fetch origin and fast-forward main/master, stashing local changes (untracked files too) where it is checked out, under:",
+                    "Confirm main branch sync",
+                )
+            } else {
+                (
+                    "Fetch, fast-forward clean branches, and push ahead-only branches under:",
+                    "Confirm workspace sync",
+                )
+            };
             frame.render_widget(
                 Paragraph::new(format!(
-                    "Fetch, fast-forward clean branches, and push ahead-only branches under:\n{}\n\nScope: {mode}. Search and dirty filters do not limit this operation.\n\nPress y to sync or Esc to cancel.",
+                    "{summary}\n{}\n\nScope: {mode}. Search and dirty filters do not limit this operation.\n\nPress y to sync or Esc to cancel.",
                     git::label(&self.root.to_string_lossy())
-                )).block(Block::bordered().title("Confirm workspace sync")),
+                ))
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .block(Block::bordered().title(title)),
                 contents,
             );
             return;
@@ -1172,12 +1191,17 @@ impl Dashboard {
             ("^G web", 3),
             ("^O shell", 4),
             ("^S sync", 5),
+            ("^B main", 8),
             ("^U fetch", 6),
             ("^R refresh", 7),
         ]
         .into_iter()
         .map(|(name, index)| {
-            let icon = &self.config.shortcut_icons[index];
+            let icon = self
+                .config
+                .shortcut_icons
+                .get(index)
+                .map_or("", String::as_str);
             if icon.is_empty() {
                 name.to_owned()
             } else {

@@ -394,6 +394,10 @@ pub const SECTIONS: &[Section] = &[
             ("Ctrl+U", "Fetch and prune every repository"),
             ("Ctrl+S", "Sync every repository"),
             (
+                "Ctrl+B",
+                "Fast-forward main/master from origin in every repository, stashing local changes",
+            ),
+            (
                 "Alt+S, Option+S",
                 "Settings: app and syntax themes, shown as you move over them",
             ),

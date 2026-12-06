@@ -1323,7 +1323,18 @@ pub fn scan(path: &Path, scan: Scan) -> (Vec<Summary>, Vec<String>) {
     (summaries, issues)
 }
 
-pub fn batch(path: &Path, scan: Scan, sync: bool) -> Vec<String> {
+/// What a workspace batch does in each repository.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Batch {
+    /// Fetch and prune.
+    Fetch,
+    /// Fetch, then fast-forward or push the current branch.
+    Sync,
+    /// Fetch origin, then fast-forward the main branch from it.
+    Main,
+}
+
+pub fn batch(path: &Path, scan: Scan, mode: Batch, main_branches: &[String]) -> Vec<String> {
     let mut issues = Vec::new();
     let locks = Mutex::new(HashMap::new());
     let results = for_repos(path, scan, &mut issues, |repo| {
@@ -1345,34 +1356,37 @@ pub fn batch(path: &Path, scan: Scan, sync: bool) -> Vec<String> {
         let _repository = lock
             .lock()
             .map_err(|_| io::Error::other("Another operation on this Git directory failed"))?;
+        if mode == Batch::Main {
+            return sync_main(repo, main_branches);
+        }
         let names = text(repo, ["remote"])?;
         if names.is_empty() {
-            return Ok("Skipped (no remote)");
+            return Ok("Skipped (no remote)".into());
         }
         output(repo, ["fetch", "--prune"])?;
-        if !sync {
-            return Ok("Fetched");
+        if mode == Batch::Fetch {
+            return Ok("Fetched".into());
         }
         let status = status(repo, false)?;
         match (status.ahead, status.behind) {
-            (0, 0) => Ok("Fetched (no upstream changes)"),
+            (0, 0) => Ok("Fetched (no upstream changes)".into()),
             (0, _) if status.changes.is_empty() => {
                 output(repo, ["merge", "--ff-only", "@{upstream}"])?;
-                Ok("Fast-forwarded")
+                Ok("Fast-forwarded".into())
             }
-            (0, _) => Ok("Skipped fast-forward (working tree has changes)"),
+            (0, _) => Ok("Skipped fast-forward (working tree has changes)".into()),
             (_, 0) => {
                 push_upstream(repo, &status.branch)?;
-                Ok("Pushed")
+                Ok("Pushed".into())
             }
-            (_, _) => Ok("Skipped (branches diverged)"),
+            (_, _) => Ok("Skipped (branches diverged)".into()),
         }
     });
     issues.extend(
         results
             .into_iter()
-            .map(|(repo, result): (_, Result<&str>)| {
-                let result = result.map_or_else(|error| error.to_string(), str::to_owned);
+            .map(|(repo, result): (_, Result<String>)| {
+                let result = result.unwrap_or_else(|error| error.to_string());
                 format!(
                     "{}: {result}",
                     repo.strip_prefix(path)
@@ -1384,6 +1398,68 @@ pub fn batch(path: &Path, scan: Scan, sync: bool) -> Vec<String> {
             }),
     );
     issues
+}
+
+/// Fast-forward the first of `main_branches` that origin has. Checked out,
+/// local changes (untracked files too) are stashed around the merge;
+/// otherwise only the branch ref moves.
+fn sync_main(repo: &Path, main_branches: &[String]) -> Result<String> {
+    if output(repo, ["remote", "get-url", "origin"]).is_err() {
+        return Ok("Skipped (no origin)".into());
+    }
+    output(repo, ["fetch", "--prune", "origin"])?;
+    let exists = |reference: &str| output(repo, ["rev-parse", "--verify", "-q", reference]).is_ok();
+    let Some(branch) = main_branches
+        .iter()
+        .find(|name| exists(&format!("refs/remotes/origin/{name}")))
+    else {
+        return Ok("Skipped (origin has no main branch)".into());
+    };
+    let local = format!("refs/heads/{branch}");
+    let remote = format!("refs/remotes/origin/{branch}");
+    if !exists(&local) {
+        return Ok(format!("Skipped (no local {branch})"));
+    }
+    let old = text(repo, ["rev-parse", &local])?;
+    if old == text(repo, ["rev-parse", &remote])? {
+        return Ok(format!("{branch} up to date"));
+    }
+    if output(repo, ["merge-base", "--is-ancestor", &local, &remote]).is_err() {
+        return Ok(format!("Skipped ({branch} has local commits)"));
+    }
+    let current = text(repo, ["symbolic-ref", "--short", "-q", "HEAD"]).unwrap_or_default();
+    if current != *branch {
+        let worktree = text(repo, ["for-each-ref", "--format=%(worktreepath)", &local])?;
+        if !worktree.is_empty() {
+            return Ok(format!("Skipped ({branch} is checked out in {worktree})"));
+        }
+        let message = format!("yaan: fast-forward {branch} from origin");
+        output(repo, ["update-ref", "-m", &message, &local, &remote, &old])?;
+        return Ok(format!("Fast-forwarded {branch}"));
+    }
+    let dirty = !status(repo, true)?.changes.is_empty();
+    if dirty {
+        let message = format!("yaan: autostash before syncing {branch}");
+        output(
+            repo,
+            ["stash", "push", "--include-untracked", "-m", &message],
+        )?;
+    }
+    if let Err(error) = output(repo, ["merge", "--ff-only", "--no-edit", &remote]) {
+        if dirty {
+            let _ = output(repo, ["stash", "pop", "--index"]);
+        }
+        return Err(error);
+    }
+    if !dirty {
+        return Ok(format!("Fast-forwarded {branch}"));
+    }
+    match output(repo, ["stash", "pop", "--index"]) {
+        Ok(_) => Ok(format!("Fast-forwarded {branch}; local changes restored")),
+        Err(_) => Ok(format!(
+            "Fast-forwarded {branch}; local changes conflicted, kept in stash@{{0}}"
+        )),
+    }
 }
 
 pub fn push_upstream(path: &Path, branch: &str) -> Result<()> {
@@ -2400,6 +2476,75 @@ mod tests {
     }
 
     #[test]
+    fn workspace_main_batch_stashes_on_main_and_moves_main_elsewhere() {
+        let parent = tempdir().unwrap();
+        let bare = parent.path().join("remote.git");
+        let workspaces = parent.path().join("workspace");
+        let local = workspaces.join("local");
+        let peer = parent.path().join("peer");
+        fs::create_dir(&bare).unwrap();
+        git(&bare, &["init", "--bare", "--initial-branch=main"]);
+        for root in [&local, &peer] {
+            init(root);
+            git(root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        }
+        git(&local, &["commit", "--allow-empty", "-m", "origin"]);
+        git(&local, &["push", "-u", "origin", "main"]);
+        git(&peer, &["fetch", "origin"]);
+        git(&peer, &["reset", "--hard", "origin/main"]);
+        let advance = |message: &str| {
+            git(&peer, &["commit", "--allow-empty", "-m", message]);
+            git(&peer, &["push", "origin", "main"]);
+        };
+        let settings = Scan {
+            recursive: None,
+            max_depth: 3,
+            jobs: 2,
+        };
+        let mains = ["master".to_owned(), "main".to_owned()];
+        let main_subject = || text(&local, ["log", "-1", "--format=%s", "main"]).unwrap();
+
+        assert_eq!(
+            batch(&workspaces, settings, Batch::Main, &mains),
+            ["local: main up to date"]
+        );
+
+        advance("on main");
+        fs::write(local.join("untracked"), "preserve this").unwrap();
+        assert_eq!(
+            batch(&workspaces, settings, Batch::Main, &mains),
+            ["local: Fast-forwarded main; local changes restored"]
+        );
+        assert_eq!(main_subject(), "on main");
+        assert_eq!(
+            fs::read_to_string(local.join("untracked")).unwrap(),
+            "preserve this"
+        );
+        assert!(text(&local, ["stash", "list"]).unwrap().is_empty());
+
+        git(&local, &["switch", "-c", "feature"]);
+        advance("on feature");
+        assert_eq!(
+            batch(&workspaces, settings, Batch::Main, &mains),
+            ["local: Fast-forwarded main"]
+        );
+        assert_eq!(main_subject(), "on feature");
+        assert_eq!(
+            text(&local, ["symbolic-ref", "--short", "HEAD"]).unwrap(),
+            "feature"
+        );
+
+        git(&local, &["switch", "main"]);
+        git(&local, &["commit", "--allow-empty", "-m", "local only"]);
+        advance("diverged");
+        assert_eq!(
+            batch(&workspaces, settings, Batch::Main, &mains),
+            ["local: Skipped (main has local commits)"]
+        );
+        assert_eq!(main_subject(), "local only");
+    }
+
+    #[test]
     fn workspace_batch_fast_forwards_and_pushes_without_rewriting_history() {
         let parent = tempdir().unwrap();
         let bare = parent.path().join("remote.git");
@@ -2424,16 +2569,19 @@ mod tests {
             jobs: 2,
         };
 
-        assert_eq!(batch(&workspaces, settings, false), ["local: Fetched"]);
+        assert_eq!(
+            batch(&workspaces, settings, Batch::Fetch, &[]),
+            ["local: Fetched"]
+        );
         assert_eq!(status(&local, false).unwrap().behind, 1);
         fs::write(local.join("untracked"), "preserve this").unwrap();
         assert_eq!(
-            batch(&workspaces, settings, true),
+            batch(&workspaces, settings, Batch::Sync, &[]),
             ["local: Skipped fast-forward (working tree has changes)"]
         );
         fs::remove_file(local.join("untracked")).unwrap();
         assert_eq!(
-            batch(&workspaces, settings, true),
+            batch(&workspaces, settings, Batch::Sync, &[]),
             ["local: Fast-forwarded"]
         );
         assert_eq!(
@@ -2442,7 +2590,10 @@ mod tests {
         );
 
         git(&local, &["commit", "--allow-empty", "-m", "from local"]);
-        assert_eq!(batch(&workspaces, settings, true), ["local: Pushed"]);
+        assert_eq!(
+            batch(&workspaces, settings, Batch::Sync, &[]),
+            ["local: Pushed"]
+        );
         assert_eq!(
             text(&bare, ["log", "-1", "--format=%s"]).unwrap(),
             "from local"
@@ -2454,7 +2605,7 @@ mod tests {
         git(&peer, &["push", "origin", "main"]);
         git(&local, &["commit", "--allow-empty", "-m", "local changes"]);
         assert_eq!(
-            batch(&workspaces, settings, true),
+            batch(&workspaces, settings, Batch::Sync, &[]),
             ["local: Skipped (branches diverged)"]
         );
         assert_eq!(
