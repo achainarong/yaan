@@ -1785,7 +1785,8 @@ pub(crate) fn load(
                     namespace[1],
                 ],
             )?;
-            text.lines()
+            let mut items = text
+                .lines()
                 .filter_map(|line| {
                     let columns: Vec<_> = line.splitn(6, '\t').collect();
                     let [head, id, symref, upstream, track, subject] = columns.as_slice() else {
@@ -1840,7 +1841,10 @@ pub(crate) fn load(
                         spans,
                     })
                 })
-                .collect()
+                .collect::<Vec<_>>();
+            // The checked-out branch leads; the rest keep Git's order.
+            items.sort_by_key(|item| !item.head);
+            items
         }
         View::Commits | View::SubCommits | View::Reflog | View::Stash => {
             let count = format!("--max-count={limit}");
@@ -2357,6 +2361,24 @@ fn raw_text<const N: usize>(path: &Path, args: [&str; N]) -> io::Result<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_out_branch_leads_the_branch_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let run = |args: &[&str]| {
+            git::checked(git::command(repo).args(args).output().unwrap()).unwrap();
+        };
+        run(&["init", "--initial-branch=main"]);
+        run(&["config", "user.name", "Yaan Test"]);
+        run(&["config", "user.email", "test@example.invalid"]);
+        run(&["commit", "--allow-empty", "-m", "a"]);
+        run(&["branch", "alpha"]);
+        run(&["switch", "-c", "zulu"]);
+        let names = |items: Vec<Item>| items.into_iter().map(|item| item.name).collect::<Vec<_>>();
+        let branches = load(repo, View::Branches, None, 0, &Config::default(), None).unwrap();
+        assert_eq!(names(branches), ["zulu", "alpha", "main"]);
+    }
 
     #[test]
     fn date_filters_read_ranges_and_open_ends() {

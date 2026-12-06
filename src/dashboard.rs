@@ -14,7 +14,7 @@ use ratatui::{
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, List, ListItem, Paragraph},
+    widgets::{Block, BorderType, Clear, List, ListItem, Paragraph},
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -989,33 +989,6 @@ impl Dashboard {
             frame.render_stateful_widget(list, contents, &mut self.report_nav.state);
             return;
         }
-        if let Some(batch) = self.confirm {
-            let mode = self.scan.recursive.map_or_else(
-                || format!("shallow (fallback depth {})", self.scan.max_depth),
-                |depth| format!("recursive depth {depth}"),
-            );
-            let (summary, title) = if batch == git::Batch::Main {
-                (
-                    "Fetch origin and fast-forward main/master, stashing local changes (untracked files too) where it is checked out, under:",
-                    "Confirm main branch sync",
-                )
-            } else {
-                (
-                    "Fetch, fast-forward clean branches, and push ahead-only branches under:",
-                    "Confirm workspace sync",
-                )
-            };
-            frame.render_widget(
-                Paragraph::new(format!(
-                    "{summary}\n{}\n\nScope: {mode}. Search and dirty filters do not limit this operation.\n\nPress y to sync or Esc to cancel.",
-                    git::label(&self.root.to_string_lossy())
-                ))
-                .wrap(ratatui::widgets::Wrap { trim: false })
-                .block(Block::bordered().title(title)),
-                contents,
-            );
-            return;
-        }
         let [table, preview] = if self.config.preview == 0 {
             Layout::horizontal([Constraint::Fill(1), Constraint::Length(0)]).areas(contents)
         } else if self.screen != ScreenMode::Normal {
@@ -1230,6 +1203,57 @@ impl Dashboard {
             ));
         }
         frame.render_widget(Paragraph::new(lines), footer);
+        self.draw_confirm(frame);
+    }
+
+    /// The Ctrl+S / Ctrl+B confirmation, centered over the list.
+    fn draw_confirm(&self, frame: &mut Frame) {
+        let Some(batch) = self.confirm else { return };
+        let mode = self.scan.recursive.map_or_else(
+            || format!("shallow (fallback depth {})", self.scan.max_depth),
+            |depth| format!("recursive depth {depth}"),
+        );
+        let (summary, title) = if batch == git::Batch::Main {
+            (
+                "Fetch origin and fast-forward main/master, stashing local changes (untracked files too) where it is checked out, under:",
+                " Sync main branches ",
+            )
+        } else {
+            (
+                "Fetch, fast-forward clean branches, and push ahead-only branches under:",
+                " Sync workspace ",
+            )
+        };
+        let body = format!(
+            "{summary}\n{}\n\nScope: {mode}. Search and dirty filters do not limit this operation.",
+            git::label(&self.root.to_string_lossy())
+        );
+        let area = frame.area();
+        let width = area.width.saturating_sub(4).min(72);
+        // Wrapped lines inside the borders, with a row to spare for words
+        // that wrap early.
+        let inner = usize::from(width.saturating_sub(2).max(1));
+        let rows: usize = body
+            .lines()
+            .map(|line| line.chars().count().div_ceil(inner).max(1))
+            .sum();
+        let height = u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(3);
+        let popup = crate::actions::centered(area, width, height);
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(body)
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .block(
+                    Block::bordered()
+                        .border_type(BorderType::Rounded)
+                        .title(Line::styled(
+                            title,
+                            Style::new().add_modifier(Modifier::BOLD),
+                        ))
+                        .title_bottom(Line::styled(" y sync · Esc cancel ", Color::DarkGray)),
+                ),
+            popup,
+        );
     }
 }
 
