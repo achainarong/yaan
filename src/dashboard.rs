@@ -75,6 +75,9 @@ pub struct Dashboard {
     /// Keys go to the preview, which lists the selected repository's
     /// changed files with the selected file's diff below.
     preview_focus: bool,
+    /// Within the preview, keys scroll the diff (`j`/`k`/arrows) instead of
+    /// picking a file; reached by a second Tab after `preview_focus`.
+    diff_focus: bool,
     /// The preview fills the screen (`+`).
     /// `+`/`_`: make the preview/changes bigger (half, full) or smaller.
     screen: ScreenMode,
@@ -152,6 +155,7 @@ impl Dashboard {
             rows_area: Rect::default(),
             preview_area: Rect::default(),
             preview_focus: false,
+            diff_focus: false,
             screen: ScreenMode::Normal,
             attention: false,
             changes_shown: false,
@@ -549,6 +553,7 @@ impl Dashboard {
         }
         self.changes_shown = true;
         self.preview_focus = true;
+        self.diff_focus = false;
         self.sync_changes();
     }
 
@@ -556,6 +561,7 @@ impl Dashboard {
     fn hide_changes(&mut self) {
         self.changes_shown = false;
         self.preview_focus = false;
+        self.diff_focus = false;
     }
 
     /// Reload the changed files when the selected repository differs from
@@ -666,9 +672,15 @@ impl Dashboard {
             }
         };
         match command {
+            Some('l') if self.preview_focus => self.diff_focus = true,
             Some('l') => self.focus_preview(),
+            Some('h') if self.diff_focus => self.diff_focus = false,
             Some('h') => self.preview_focus = false,
-            Some('w' | 'W' | 'p') if self.preview_focus => self.preview_focus = false,
+            Some('w' | 'W' | 'p') if self.diff_focus => {
+                self.preview_focus = false;
+                self.diff_focus = false;
+            }
+            Some('w' | 'W' | 'p') if self.preview_focus => self.diff_focus = true,
             Some('w' | 'W' | 'p') => self.focus_preview(),
             Some('c' | 'q') => self.hide_changes(),
             _ => {}
@@ -696,8 +708,14 @@ impl Dashboard {
     /// Keys while the preview has focus; `None` lets the dashboard handle
     /// the key (Enter opens the repository, Ctrl shortcuts still work).
     fn handle_preview(&mut self, key: KeyEvent) -> Option<Action> {
+        // With the diff focused, `j`/`k`/arrows scroll it instead of moving
+        // the file selection.
+        let diff_nav = self.diff_focus
+            && (matches!(crate::typed_character(key), Some('j' | 'k'))
+                || matches!(key.code, KeyCode::Down | KeyCode::Up));
         // A count typed before a scroll key multiplies it (`12J`).
         let scrolls = matches!(crate::typed_character(key), Some('J' | 'K'))
+            || diff_nav
             || matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
             || control(key, 'd')
             || control(key, 'u');
@@ -709,10 +727,23 @@ impl Dashboard {
         let page = self.diff_page.max(1).saturating_mul(count);
         let step = 3usize.saturating_mul(count);
         match (key.code, crate::typed_character(key)) {
-            // At full size the list is hidden; Tab stays in the changes.
-            (KeyCode::Tab | KeyCode::BackTab, _) if self.screen == ScreenMode::Full => {}
-            (KeyCode::Left | KeyCode::Tab | KeyCode::BackTab, _) | (_, Some('h')) => {
-                self.preview_focus = false
+            // At full size the list is hidden: Tab only toggles between the
+            // file list and the diff.
+            (KeyCode::Tab | KeyCode::BackTab, _) if self.screen == ScreenMode::Full => {
+                self.diff_focus = !self.diff_focus;
+            }
+            // Tab steps forward: files → diff → the repository list. Shift+Tab
+            // steps back the same way.
+            (KeyCode::Tab, _) if !self.diff_focus => self.diff_focus = true,
+            (KeyCode::Tab, _) => {
+                self.diff_focus = false;
+                self.preview_focus = false;
+            }
+            (KeyCode::BackTab, _) if self.diff_focus => self.diff_focus = false,
+            (KeyCode::BackTab, _) => self.preview_focus = false,
+            (KeyCode::Left, _) | (_, Some('h')) => {
+                self.preview_focus = false;
+                self.diff_focus = false;
             }
             // Esc returns to the normal size before it closes the changes.
             (KeyCode::Esc, _) if self.screen != ScreenMode::Normal => {
@@ -725,6 +756,12 @@ impl Dashboard {
             }
             (_, Some('J')) => self.diff_offset = self.diff_offset.saturating_add(step),
             (_, Some('K')) => self.diff_offset = self.diff_offset.saturating_sub(step),
+            (KeyCode::Down, _) | (_, Some('j')) if self.diff_focus => {
+                self.diff_offset = self.diff_offset.saturating_add(count);
+            }
+            (KeyCode::Up, _) | (_, Some('k')) if self.diff_focus => {
+                self.diff_offset = self.diff_offset.saturating_sub(count);
+            }
             (KeyCode::PageDown, _) => self.diff_offset = self.diff_offset.saturating_add(page),
             (KeyCode::PageUp, _) => self.diff_offset = self.diff_offset.saturating_sub(page),
             _ if control(key, 'd') => self.diff_offset = self.diff_offset.saturating_add(page / 2),
@@ -1135,10 +1172,19 @@ impl Dashboard {
         };
         let mut items: Vec<&str> = if self.searching {
             vec!["type to search", "↑/↓ move", "Enter keep", "^W clear"]
+        } else if self.diff_focus {
+            vec![
+                "j/k scroll",
+                "Tab file",
+                "+/_ size",
+                "W wrap",
+                "h list",
+            ]
         } else if self.preview_focus {
             vec![
                 "j/k file",
                 "J/K scroll",
+                "Tab diff",
                 "Enter open",
                 "+/_ size",
                 "W wrap",
@@ -1261,11 +1307,14 @@ impl Dashboard {
     /// The focused preview: the repository's changed files on top and the
     /// selected file's diff below.
     fn draw_changes(&mut self, frame: &mut Frame, area: Rect) {
-        let focus = if self.preview_focus {
-            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        let active = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+        let inactive = Style::new().fg(Color::DarkGray);
+        let files_focus = if self.preview_focus && !self.diff_focus {
+            active
         } else {
-            Style::new().fg(Color::DarkGray)
+            inactive
         };
+        let diff_focus_style = if self.diff_focus { active } else { inactive };
         // Zoomed (or wide enough), files sit on the left and the diff on the
         // right, like the repository view; otherwise files stack above.
         let [files, diff] = if self.screen == ScreenMode::Full || area.width >= 140 {
@@ -1304,7 +1353,7 @@ impl Dashboard {
             })
             .collect();
         let keys = if self.preview_focus {
-            "j/k file · h list · Esc close · +/_ size · Enter open"
+            "j/k file · Tab diff · h list · Esc close · +/_ size · Enter open"
         } else {
             "l focus · Esc close"
         };
@@ -1319,7 +1368,7 @@ impl Dashboard {
             )
         };
         let list = List::new(items)
-            .block(Block::bordered().border_style(focus).title(title))
+            .block(Block::bordered().border_style(files_focus).title(title))
             .highlight_symbol("› ")
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         self.change_nav.set_page(files.height);
@@ -1339,8 +1388,17 @@ impl Dashboard {
             .take(self.diff_page)
             .cloned()
             .collect();
+        let diff_title = if self.diff_focus {
+            "Diff · j/k/J/K PgUp/PgDn scroll · Tab file"
+        } else {
+            "Diff · J/K PgUp/PgDn scroll"
+        };
         frame.render_widget(
-            Paragraph::new(lines).block(Block::bordered().title("Diff · J/K PgUp/PgDn scroll")),
+            Paragraph::new(lines).block(
+                Block::bordered()
+                    .border_style(diff_focus_style)
+                    .title(diff_title),
+            ),
             diff,
         );
     }

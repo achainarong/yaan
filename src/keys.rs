@@ -374,11 +374,15 @@ pub const SECTIONS: &[Section] = &[
             ("Esc", "Clear the filter"),
             (
                 "l, →, Tab",
-                "Its changed files: j/k pick, J/K scroll, +/_ bigger or smaller",
+                "Its changed files: j/k pick, J/K scroll, +/_ bigger or smaller; Tab again moves into the diff (j/k scroll it)",
             ),
             (
-                "h, ←, Tab",
+                "h, ←",
                 "Back to the list (Ctrl+W c closes the changes)",
+            ),
+            (
+                "Shift+Tab",
+                "Step back: diff → files → the list",
             ),
             ("Ctrl+D", "Only dirty repositories"),
             (

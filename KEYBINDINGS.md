@@ -257,8 +257,9 @@ The overview of several repositories.
 | `Enter` | Open the repository |
 | `/ or i` | Search; Ctrl+N/P or Ctrl+J/K move, Ctrl+W clears |
 | `Esc` | Clear the filter |
-| `l, →, Tab` | Its changed files: j/k pick, J/K scroll, +/_ bigger or smaller |
-| `h, ←, Tab` | Back to the list (Ctrl+W c closes the changes) |
+| `l, →, Tab` | Its changed files: j/k pick, J/K scroll, +/_ bigger or smaller; Tab again moves into the diff (j/k scroll it) |
+| `h, ←` | Back to the list (Ctrl+W c closes the changes) |
+| `Shift+Tab` | Step back: diff → files → the list |
 | `Ctrl+D` | Only dirty repositories |
 | `c` | Only repositories with conflicts or a stopped merge or rebase (they sort first, marked red) |
 | `W` | Wrap long diff lines in the changes view |
