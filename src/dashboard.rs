@@ -992,7 +992,7 @@ impl Dashboard {
         let filter = match (self.attention, self.dirty) {
             (true, _) => "conflicts",
             (false, true) => "dirty",
-            (false, false) => "all",
+            (false, false) => "repos",
         };
         let waiting = self
             .repos
