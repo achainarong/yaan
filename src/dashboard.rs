@@ -472,8 +472,9 @@ impl Dashboard {
                     repo.status,
                     repo.subject
                 );
-                let row = row.to_lowercase();
-                query.split_whitespace().all(|word| fuzzy_match(&row, word))
+                query
+                    .split_whitespace()
+                    .all(|word| self.config.filter_mode.score(&row, word).is_some())
             })
             .map(|(index, _)| index)
             .collect();
@@ -1624,13 +1625,6 @@ fn column(value: &str, width: u16) -> String {
     }
     output.extend(std::iter::repeat_n(' ', remaining));
     output
-}
-
-fn fuzzy_match(text: &str, query: &str) -> bool {
-    let mut text = text.chars();
-    query
-        .chars()
-        .all(|ch| text.any(|candidate| candidate == ch))
 }
 
 #[cfg(test)]
