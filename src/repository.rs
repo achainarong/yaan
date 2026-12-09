@@ -1909,16 +1909,20 @@ impl Repository {
             }
             None => vec!["switch", "--", &item.name],
         };
-        let result = self
-            .command_log
-            .run_git(
-                git::command(&self.root)
-                    .args(args)
-                    .env("GIT_TERMINAL_PROMPT", "0"),
-                "Switch branch",
-            )
-            .map(|_| ());
-        self.finish(result, "Switched branch");
+        let mut command = git::command(&self.root);
+        command.args(args).env("GIT_TERMINAL_PROMPT", "0");
+        // Switching rewrites the whole working tree, which can take a while
+        // on a large repository; run it off the UI thread with a spinner
+        // instead of blocking every redraw until it is done.
+        let name = item.name.clone();
+        if let Err(error) = self.run_in_background(
+            command,
+            format!("Switching to {name}"),
+            format!("Switched to {name}"),
+            false,
+        ) {
+            self.finish(Err(error), "Switched branch");
+        }
     }
 
     fn activate(&mut self, view: View, item: Item) {
@@ -2115,6 +2119,21 @@ impl Repository {
                 ) {
                     self.forward_after_fetch = tokens[0] == "fetch";
                     self.foreground = Some((command, request.label.clone()));
+                    return Ok(None);
+                }
+                // Switching branches (or to a detached commit) rewrites the
+                // whole working tree, which can take a while on a large
+                // repository; run it off the UI thread with a spinner
+                // instead of blocking every redraw until it is done.
+                if tokens[0] == "switch" || matches!(tokens, ["checkout", "--detach", "$ref"]) {
+                    let name =
+                        target.map_or_else(|| request.label.clone(), |item| item.name.clone());
+                    self.run_in_background(
+                        command,
+                        format!("Switching to {name}"),
+                        format!("Switched to {name}"),
+                        false,
+                    )?;
                     return Ok(None);
                 }
                 let output = self.command_log.run_git(&mut command, &request.label)?;
