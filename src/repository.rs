@@ -5814,12 +5814,14 @@ exit $status"#,
             let line = if let Some(file) = row.change {
                 let change = &files[file];
                 let name = if self.files.tree {
+                    // The tree already nests this row under its new folder,
+                    // so only the old filename is needed, not its whole path.
                     if let Some(original) = change.previous_path() {
-                        format!(
-                            "{} → {}",
-                            git::label(&original.to_string_lossy()),
-                            basename()
-                        )
+                        let previous = original.file_name().map_or_else(
+                            || git::label(&original.to_string_lossy()),
+                            |name| git::label(&name.to_string_lossy()),
+                        );
+                        format!("{previous} → {}", basename())
                     } else {
                         basename()
                     }
