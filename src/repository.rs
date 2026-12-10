@@ -13,10 +13,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{
-        Block, BorderType, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation,
-        ScrollbarState,
-    },
+    widgets::{Block, BorderType, List, ListItem, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -2158,6 +2155,20 @@ impl Repository {
                         format!("Switched to {name}"),
                         false,
                     )?;
+                    return Ok(None);
+                }
+                // A merge also rewrites the working tree and can conflict,
+                // so it gets the same background spinner, with a message
+                // naming both branches, and the post-merge conflict check.
+                if tokens[0] == "merge" && tokens.contains(&"$ref") {
+                    let name =
+                        target.map_or_else(|| request.label.clone(), |item| item.name.clone());
+                    let current = rebase::branch(&self.root).ok();
+                    let describe = |verb: &str| match &current {
+                        Some(current) => format!("{verb} {name} into {current}"),
+                        None => format!("{verb} {name}"),
+                    };
+                    self.run_in_background(command, describe("Merging"), describe("Merged"), true)?;
                     return Ok(None);
                 }
                 let output = self.command_log.run_git(&mut command, &request.label)?;
@@ -6057,23 +6068,45 @@ exit $status"#,
             ),
             area,
         );
-        self.hits.diff_scrollbar = (self.diff_rows > self.page).then(|| Rect {
+        let track = (self.diff_rows > self.page).then(|| Rect {
             x: area.right().saturating_sub(1),
             y: area.y + 1,
             width: 1.min(area.width),
             height: area.height.saturating_sub(2),
         });
-        if self.diff_rows > self.page {
-            // Default begin/end arrows reserve exactly the top and bottom
-            // border row, so the track lines up with `diff_scrollbar` above.
-            let mut state = ScrollbarState::new(self.diff_rows)
-                .viewport_content_length(self.page)
-                .position(self.offset);
-            frame.render_stateful_widget(
-                Scrollbar::new(ScrollbarOrientation::VerticalRight),
-                area,
-                &mut state,
-            );
+        self.hits.diff_scrollbar = track;
+        // Drawn by hand, not `ratatui::widgets::Scrollbar`: its `ScrollbarState`
+        // maps `position` against `content_length - 1 + viewport_content_length`
+        // rather than the actual scrollable range, so the thumb never quite
+        // reaches the track's end — this maps `self.offset`'s own range
+        // (`0..=diff_rows - page`) onto the track directly, so it always does.
+        if let Some(track) = track {
+            let max_offset = self.diff_rows.saturating_sub(self.page);
+            let track_height = track.height.max(1);
+            let thumb_len = ((self.page as f64 / self.diff_rows as f64) * f64::from(track_height))
+                .round()
+                .clamp(1.0, f64::from(track_height)) as u16;
+            let room = track_height.saturating_sub(thumb_len);
+            let thumb_top = if max_offset == 0 {
+                0
+            } else {
+                ((self.offset.min(max_offset) as f64 / max_offset as f64) * f64::from(room)).round()
+                    as u16
+            };
+            let thumb_color = if focused {
+                Color::Cyan
+            } else {
+                Color::DarkGray
+            };
+            let buf = frame.buffer_mut();
+            for row in 0..track_height {
+                let (symbol, color) = if row >= thumb_top && row < thumb_top + thumb_len {
+                    ("█", thumb_color)
+                } else {
+                    ("║", Color::DarkGray)
+                };
+                buf.set_string(track.x, track.y + row, symbol, Style::new().fg(color));
+            }
         }
     }
 }
@@ -6740,6 +6773,119 @@ mod tests {
             track.y,
         );
         assert_eq!(repo.offset, 0, "dragging to the very top goes to the start");
+    }
+
+    /// A diff only somewhat longer than the page, the case that first showed
+    /// the thumb stuck short of the end: ratatui's own `ScrollbarState` maps
+    /// `position` against `content_length - 1 + viewport_content_length`
+    /// rather than the real scrollable range, under-shooting badly once the
+    /// page is a meaningful fraction of the content.
+    #[test]
+    fn the_diff_scrollbar_thumb_reaches_the_bottom_at_the_end() {
+        let temp = tempfile::tempdir().unwrap();
+        for args in [
+            ["init", "-q", "-b", "main"].as_slice(),
+            &["config", "user.name", "Scroll Test"],
+            &["config", "user.email", "scroll@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git::output(temp.path(), args).unwrap();
+        }
+        let original: String = (0..60).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(temp.path().join("small"), &original).unwrap();
+        git::output(temp.path(), ["add", "small"]).unwrap();
+        git::commit(temp.path(), "small").unwrap();
+        let changed: String = (0..60).map(|n| format!("line {n} changed\n")).collect();
+        std::fs::write(temp.path().join("small"), changed).unwrap();
+        let mut repo = Repository::new(
+            temp.path().to_owned(),
+            None,
+            None,
+            Rc::new(Config::default()),
+            Some(ScreenMode::Normal),
+        );
+        repo.settle_pending();
+        let mut screen = render(&mut repo, 100, 30);
+        for _ in 0..100 {
+            if screen.contains("-line 0") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            repo.tick_previews();
+            screen = render(&mut repo, 100, 30);
+        }
+        assert!(screen.contains("-line 0"), "diff not loaded:\n{screen}");
+        let track = repo
+            .hits
+            .diff_scrollbar
+            .expect("a scrollbar for a diff longer than the page");
+        let cell = |screen: &str, x: u16, y: u16| -> char {
+            screen
+                .lines()
+                .nth(usize::from(y))
+                .and_then(|line| line.chars().nth(usize::from(x)))
+                .unwrap_or(' ')
+        };
+        assert_eq!(
+            cell(&screen, track.x, track.y),
+            '█',
+            "the thumb starts at the top when the diff just loaded"
+        );
+        repo.offset = repo.diff_rows.saturating_sub(repo.page);
+        let screen = render(&mut repo, 100, 30);
+        assert_eq!(
+            cell(&screen, track.x, track.bottom() - 1),
+            '█',
+            "the thumb reaches the very bottom at the end of the diff:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn merging_a_branch_runs_in_the_background_with_a_message() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        git::output(temp.path(), ["branch", "feature"]).unwrap();
+        git::output(temp.path(), ["checkout", "-q", "feature"]).unwrap();
+        std::fs::write(temp.path().join("c"), "three\n").unwrap();
+        git::output(temp.path(), ["add", "c"]).unwrap();
+        git::commit(temp.path(), "c").unwrap();
+        git::output(temp.path(), ["checkout", "-q", "main"]).unwrap();
+        repo.refresh();
+        press(&mut repo, KeyCode::Char('3'), KeyModifiers::ALT);
+        let name = |repo: &Repository| {
+            repo.active_panel()
+                .and_then(Panel::selected)
+                .map(|item| item.name.clone())
+        };
+        for _ in 0..10 {
+            if name(&repo).as_deref() == Some("feature") {
+                break;
+            }
+            press(&mut repo, KeyCode::Char('j'), KeyModifiers::NONE);
+        }
+        assert_eq!(name(&repo).as_deref(), Some("feature"), "feature is listed");
+        press(&mut repo, KeyCode::Char('M'), KeyModifiers::NONE);
+        press(&mut repo, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            repo.command_log.running(),
+            "the merge runs in the background instead of blocking"
+        );
+        let loading = repo.command_log.animated_loading_text().unwrap_or_default();
+        assert!(loading.contains("Merging feature into main"), "{loading:?}");
+        for _ in 0..100 {
+            if !repo.command_log.running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            repo.tick_command_log();
+        }
+        assert!(
+            repo.message
+                .as_ref()
+                .is_some_and(|(text, _)| text.contains("Merged feature into main")),
+            "{:?}",
+            repo.message
+        );
     }
 
     fn press(repo: &mut Repository, code: KeyCode, modifiers: KeyModifiers) {
