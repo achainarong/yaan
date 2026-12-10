@@ -13,7 +13,10 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, List, ListItem, Paragraph},
+    widgets::{
+        Block, BorderType, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation,
+        ScrollbarState,
+    },
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -111,6 +114,8 @@ pub struct Repository {
     side_width: Option<u16>,
     /// A drag of the divider between the list and the right pane is under way.
     resizing: bool,
+    /// A drag of the files diff's scrollbar thumb is under way.
+    scrollbar_dragging: bool,
     /// Lines picked with the mouse in the right pane, copied on release.
     text_selection: Option<TextSelection>,
     active_operation: Option<git::Operation>,
@@ -308,6 +313,7 @@ impl Repository {
             start_screen: screen,
             side_width: None,
             resizing: false,
+            scrollbar_dragging: false,
             text_selection: None,
             active_operation: None,
             status: None,
@@ -1494,6 +1500,24 @@ impl Repository {
                 self.diff.iter().map(String::as_str)
             });
         match git::file_header_row(rows, self.offset, self.page, forward) {
+            Some(row) => {
+                self.offset = row;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Scroll a single file's diff to its next or previous changed block,
+    /// such as one `F` (show the whole file) leaves scattered far apart;
+    /// false when there is none further that way.
+    fn jump_diff_change(&mut self, forward: bool) -> bool {
+        let rows = self
+            .diff_render
+            .rows(self.diff_version, self.diff_width, || {
+                self.diff.iter().map(String::as_str)
+            });
+        match git::change_row(rows, self.offset, self.page, forward) {
             Some(row) => {
                 self.offset = row;
                 true
@@ -4054,6 +4078,29 @@ impl Repository {
                 }
                 return false;
             }
+            // A single file with the whole file shown: `]`/`[` scroll to
+            // its next or previous changed block instead, since the
+            // changes can otherwise sit far apart in a large file.
+            if let Some(forward) = match typed_character(key) {
+                Some(']') => Some(true),
+                Some('[') => Some(false),
+                _ => None,
+            } && self.panel.is_none()
+                && self.focus == FILES
+                && self.diff_options.full_file
+                && self
+                    .files
+                    .selected()
+                    .is_some_and(|row| row.change.is_some())
+            {
+                let count = self.files.nav.count.take().unwrap_or(1).min(1000);
+                for _ in 0..count {
+                    if !self.jump_diff_change(forward) {
+                        break;
+                    }
+                }
+                return false;
+            }
             if self.zoomed_key(key) {
                 return false;
             }
@@ -4961,6 +5008,42 @@ impl Repository {
         }
     }
 
+    /// Drag the files diff's scrollbar thumb, or click its track to jump
+    /// there. Pressing on it starts a drag, moving scrolls, and releasing
+    /// ends it.
+    fn drag_diff_scrollbar(&mut self, event: MouseEvent) -> bool {
+        let Some(track) = self.hits.diff_scrollbar else {
+            self.scrollbar_dragging = false;
+            return false;
+        };
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) if contains(track, event.column, event.row) => {
+                self.scrollbar_dragging = true;
+                self.scroll_to_pointer(track, event.row);
+                true
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.scrollbar_dragging => {
+                self.scroll_to_pointer(track, event.row);
+                true
+            }
+            MouseEventKind::Up(_) if self.scrollbar_dragging => {
+                self.scrollbar_dragging = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Scroll the files diff so its offset matches `row`'s place in the
+    /// scrollbar `track`, approximating the thumb as the full track height.
+    fn scroll_to_pointer(&mut self, track: Rect, row: u16) {
+        let max = self.diff_rows.saturating_sub(self.page);
+        let height = f64::from(track.height.saturating_sub(1).max(1));
+        let row = row.clamp(track.y, track.bottom().saturating_sub(1));
+        let fraction = f64::from(row - track.y) / height;
+        self.offset = (fraction * max as f64).round().min(max as f64).max(0.0) as usize;
+    }
+
     /// Drag the border between the list and the right pane to resize them.
     /// Pressing on the border starts a drag, moving resizes (returning to
     /// normal size if the diff was bigger), and releasing ends it.
@@ -5062,6 +5145,9 @@ impl Repository {
             // Typing owns the mouse too; a focused right side does not.
             || self.typing();
         if modal {
+            return None;
+        }
+        if self.drag_diff_scrollbar(event) {
             return None;
         }
         // Right-click selects what is under the pointer, like a left click
@@ -5197,10 +5283,12 @@ impl Repository {
             return (click && was_focused).then(|| key(KeyCode::Enter));
         }
         if let Some(lines) = wheel {
-            // One wheel notch moves three rows, like the right pane.
+            // One wheel notch moves three rows, like the right pane; the
+            // files tree moves one row at a time instead, so a notch cannot
+            // skip past a folder row straight to the next file.
             if window == FILES {
                 let current = self.files.nav.state.selected().unwrap_or_default();
-                let next = current.saturating_add_signed(lines as isize);
+                let next = current.saturating_add_signed(lines.signum() as isize);
                 self.files.nav.select(next, self.files.rows.len());
                 if self.files.nav.state.selected() != Some(current) {
                     self.choose_diff_side();
@@ -5969,6 +6057,24 @@ exit $status"#,
             ),
             area,
         );
+        self.hits.diff_scrollbar = (self.diff_rows > self.page).then(|| Rect {
+            x: area.right().saturating_sub(1),
+            y: area.y + 1,
+            width: 1.min(area.width),
+            height: area.height.saturating_sub(2),
+        });
+        if self.diff_rows > self.page {
+            // Default begin/end arrows reserve exactly the top and bottom
+            // border row, so the track lines up with `diff_scrollbar` above.
+            let mut state = ScrollbarState::new(self.diff_rows)
+                .viewport_content_length(self.page)
+                .position(self.offset);
+            frame.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight),
+                area,
+                &mut state,
+            );
+        }
     }
 }
 
@@ -6357,6 +6463,9 @@ struct Hits {
     /// The area the list and right pane share, and the list's part of it:
     /// the border between them can be dragged.
     divider: Option<(Rect, Rect)>,
+    /// The files diff's scrollbar track (inside its border), for clicking
+    /// and dragging it.
+    diff_scrollbar: Option<Rect>,
 }
 
 /// Where each tab name sits in a window's title (`[3] Local · origin ·
@@ -6562,6 +6671,75 @@ mod tests {
         mouse(&mut repo, MouseEventKind::Down(MouseButton::Left), x, row);
         mouse(&mut repo, MouseEventKind::Up(MouseButton::Left), x, row);
         assert!(CLIPBOARD.with(|clipboard| clipboard.borrow().is_none()));
+    }
+
+    #[test]
+    fn dragging_the_diff_scrollbar_scrolls_it() {
+        let temp = tempfile::tempdir().unwrap();
+        for args in [
+            ["init", "-q", "-b", "main"].as_slice(),
+            &["config", "user.name", "Scroll Test"],
+            &["config", "user.email", "scroll@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git::output(temp.path(), args).unwrap();
+        }
+        let original: String = (0..200).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(temp.path().join("big"), &original).unwrap();
+        git::output(temp.path(), ["add", "big"]).unwrap();
+        git::commit(temp.path(), "big").unwrap();
+        let changed: String = (0..200).map(|n| format!("line {n} changed\n")).collect();
+        std::fs::write(temp.path().join("big"), changed).unwrap();
+        let mut repo = Repository::new(
+            temp.path().to_owned(),
+            None,
+            None,
+            Rc::new(Config::default()),
+            Some(ScreenMode::Normal),
+        );
+        repo.settle_pending();
+        let mut screen = render(&mut repo, 100, 30);
+        for _ in 0..100 {
+            if screen.contains("-line 0") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            repo.tick_previews();
+            screen = render(&mut repo, 100, 30);
+        }
+        assert!(screen.contains("-line 0"), "diff not loaded:\n{screen}");
+        let track = repo
+            .hits
+            .diff_scrollbar
+            .expect("a scrollbar for a diff longer than the page");
+        mouse(
+            &mut repo,
+            MouseEventKind::Down(MouseButton::Left),
+            track.x,
+            track.bottom() - 1,
+        );
+        assert!(
+            repo.offset > 0,
+            "clicking the bottom of the track did not scroll"
+        );
+        let bottom_offset = repo.offset;
+        mouse(
+            &mut repo,
+            MouseEventKind::Drag(MouseButton::Left),
+            track.x,
+            track.y,
+        );
+        assert!(
+            repo.offset < bottom_offset,
+            "dragging to the top did not scroll back"
+        );
+        mouse(
+            &mut repo,
+            MouseEventKind::Up(MouseButton::Left),
+            track.x,
+            track.y,
+        );
+        assert_eq!(repo.offset, 0, "dragging to the very top goes to the start");
     }
 
     fn press(repo: &mut Repository, code: KeyCode, modifiers: KeyModifiers) {
@@ -6905,6 +7083,50 @@ mod tests {
                 .selected()
                 .is_some_and(|row| row.change.is_none()),
             "the folder stays selected"
+        );
+    }
+
+    #[test]
+    fn wheel_scrolling_the_files_tree_stops_on_folder_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        std::fs::create_dir(temp.path().join("dir")).unwrap();
+        std::fs::write(temp.path().join("dir/a"), "one\n").unwrap();
+        std::fs::write(temp.path().join("dir/b"), "two\n").unwrap();
+        std::fs::write(temp.path().join("c"), "three\n").unwrap();
+        repo.refresh();
+        press(&mut repo, KeyCode::Char('2'), KeyModifiers::ALT);
+        press(&mut repo, KeyCode::Char('g'), KeyModifiers::NONE);
+        render(&mut repo, 100, 30);
+        // Rows: `/`, `dir` (folder), `dir/a`, `dir/b`, `c`.
+        let (windows, _) = repo.hits.overview.expect("the overview is drawn");
+        let (x, y) = (windows[FILES].x + 2, windows[FILES].y + 2);
+        assert_eq!(repo.files.nav.state.selected(), Some(0), "starts on /");
+        mouse(&mut repo, MouseEventKind::ScrollDown, x, y);
+        assert_eq!(
+            repo.files.nav.state.selected(),
+            Some(1),
+            "one notch moves to the next row, not past the folder"
+        );
+        assert!(
+            repo.files
+                .selected()
+                .is_some_and(|row| row.change.is_none()),
+            "landed on the folder"
+        );
+        mouse(&mut repo, MouseEventKind::ScrollDown, x, y);
+        assert_eq!(repo.files.nav.state.selected(), Some(2));
+        assert!(
+            repo.files
+                .selected()
+                .is_some_and(|row| row.change.is_some()),
+            "now on a file"
+        );
+        mouse(&mut repo, MouseEventKind::ScrollUp, x, y);
+        assert_eq!(
+            repo.files.nav.state.selected(),
+            Some(1),
+            "scrolling back up stops on the folder too"
         );
     }
 

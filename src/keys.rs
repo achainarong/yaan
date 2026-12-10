@@ -139,11 +139,11 @@ pub const SECTIONS: &[Section] = &[
             ("/", "Search the diff; n / N next / previous match"),
             (
                 "] / [",
-                "On a folder or /: scroll its diff to the next / previous file",
+                "On a folder or /: scroll its diff to the next / previous file; on a file with F (whole file) on: next / previous changed block",
             ),
             (
                 "Tab",
-                "Move into the diff: j/k scroll, ]/[ next / previous file, Esc back; Tab again goes to window 3",
+                "Move into the diff: j/k scroll, ]/[ next / previous file or (F on) changed block, Esc back; Tab again goes to window 3",
             ),
             ("e", "Open the file in the editor"),
             ("B", "Blame the file"),

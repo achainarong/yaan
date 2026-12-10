@@ -1929,6 +1929,47 @@ pub fn file_header_row(
     }
 }
 
+/// The row to scroll to for the next (`forward`) or previous changed block
+/// of a rendered diff: the first `+`/`-` row of a contiguous run below (or
+/// above) `current`, such as the one `F` (show the whole file) leaves
+/// scattered far apart. A block near the end can only scroll as far as the
+/// last page (`page` rows), so one already reached that way counts as
+/// passed. `None` when there is no change further that way.
+pub fn change_row(
+    rows: &[ratatui::text::Line],
+    current: usize,
+    page: usize,
+    forward: bool,
+) -> Option<usize> {
+    let max = rows.len().saturating_sub(page);
+    let mut in_hunk = false;
+    let mut was_change = false;
+    let mut starts = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let text = row.spans.first().map_or("", |span| span.content.as_ref());
+        if hunk_ends(text) {
+            in_hunk = false;
+            was_change = false;
+            continue;
+        }
+        if text.starts_with("@@") {
+            in_hunk = true;
+            was_change = false;
+            continue;
+        }
+        let is_change = in_hunk && text.starts_with(['+', '-']);
+        if is_change && !was_change {
+            starts.push(index.min(max));
+        }
+        was_change = is_change;
+    }
+    if forward {
+        starts.into_iter().find(|&row| row > current)
+    } else {
+        starts.into_iter().rev().find(|&row| row < current)
+    }
+}
+
 /// A `--stat` row (` src/a.rs | 5 ++---`, ` img.png | Bin 0 -> 12 bytes`)
 /// with its `+`/`-` bar colored, or its closing `N files changed` line.
 /// Commit messages are indented further, so they never match.
@@ -2421,6 +2462,29 @@ mod tests {
         assert!(stat_line("    1 file changed").is_none());
         assert!(stat_line(" table | 5 rows").is_none());
         assert!(stat_line("commit abc").is_none());
+    }
+
+    #[test]
+    fn change_row_jumps_between_blocks_skipping_headers() {
+        let text = "diff --git a/file b/file\n\
+             index 111..222 100644\n\
+             --- a/file\n\
+             +++ b/file\n\
+             @@ -1,7 +1,8 @@\n\
+             \u{20}unchanged1\n\
+             -old line\n\
+             +new line\n\
+             \u{20}unchanged2\n\
+             \u{20}unchanged3\n\
+             +added line\n\
+             \u{20}unchanged4";
+        let rows = styled_diff_lines(text.lines(), 80);
+        assert_eq!(change_row(&rows, 0, 0, true), Some(6));
+        assert_eq!(change_row(&rows, 6, 0, true), Some(10));
+        assert_eq!(change_row(&rows, 10, 0, true), None);
+        assert_eq!(change_row(&rows, 11, 0, false), Some(10));
+        assert_eq!(change_row(&rows, 10, 0, false), Some(6));
+        assert_eq!(change_row(&rows, 6, 0, false), None);
     }
 
     #[test]

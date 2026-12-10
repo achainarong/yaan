@@ -79,8 +79,8 @@ Window 2 (Alt+2).
 | `` ` `` | Tree or flat list |
 | `- / =` | Collapse / expand the whole tree |
 | `/` | Search the diff; n / N next / previous match |
-| `] / [` | On a folder or /: scroll its diff to the next / previous file |
-| `Tab` | Move into the diff: j/k scroll, ]/[ next / previous file, Esc back; Tab again goes to window 3 |
+| `] / [` | On a folder or /: scroll its diff to the next / previous file; on a file with F (whole file) on: next / previous changed block |
+| `Tab` | Move into the diff: j/k scroll, ]/[ next / previous file or (F on) changed block, Esc back; Tab again goes to window 3 |
 | `e` | Open the file in the editor |
 | `B` | Blame the file |
 | `O / \|` | Open the diff in the pager / switch to the next pager |
