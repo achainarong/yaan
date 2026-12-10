@@ -2168,7 +2168,22 @@ impl Repository {
                         Some(current) => format!("{verb} {name} into {current}"),
                         None => format!("{verb} {name}"),
                     };
-                    self.run_in_background(command, describe("Merging"), describe("Merged"), true)?;
+                    // Checked up front so the finish message can say there
+                    // was nothing to do, instead of claiming a merge
+                    // happened when Git's own answer would be "Already up
+                    // to date."
+                    let already_merged = target.is_some_and(|item| {
+                        git::is_ancestor(&self.root, &item.id, "HEAD").unwrap_or(false)
+                    });
+                    let success = if already_merged {
+                        match &current {
+                            Some(current) => format!("{name} is already merged into {current}"),
+                            None => format!("{name} is already merged"),
+                        }
+                    } else {
+                        describe("Merged")
+                    };
+                    self.run_in_background(command, describe("Merging"), success, true)?;
                     return Ok(None);
                 }
                 let output = self.command_log.run_git(&mut command, &request.label)?;
@@ -6883,6 +6898,43 @@ mod tests {
             repo.message
                 .as_ref()
                 .is_some_and(|(text, _)| text.contains("Merged feature into main")),
+            "{:?}",
+            repo.message
+        );
+    }
+
+    #[test]
+    fn merging_an_already_merged_branch_says_so_instead_of_claiming_a_merge() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        git::output(temp.path(), ["branch", "feature"]).unwrap();
+        repo.refresh();
+        press(&mut repo, KeyCode::Char('3'), KeyModifiers::ALT);
+        let name = |repo: &Repository| {
+            repo.active_panel()
+                .and_then(Panel::selected)
+                .map(|item| item.name.clone())
+        };
+        for _ in 0..10 {
+            if name(&repo).as_deref() == Some("feature") {
+                break;
+            }
+            press(&mut repo, KeyCode::Char('j'), KeyModifiers::NONE);
+        }
+        assert_eq!(name(&repo).as_deref(), Some("feature"), "feature is listed");
+        press(&mut repo, KeyCode::Char('M'), KeyModifiers::NONE);
+        press(&mut repo, KeyCode::Enter, KeyModifiers::NONE);
+        for _ in 0..100 {
+            if !repo.command_log.running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            repo.tick_command_log();
+        }
+        assert!(
+            repo.message
+                .as_ref()
+                .is_some_and(|(text, _)| text.contains("feature is already merged into main")),
             "{:?}",
             repo.message
         );
