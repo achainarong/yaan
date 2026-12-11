@@ -348,6 +348,9 @@ pub struct Panel {
     preview_render: git::RenderedDiff,
     /// Remotes whose branches show under them in the Remotes list (Space).
     expanded: Vec<String>,
+    /// Remote-tracking branches `Ctrl+F` found gone on the remote, without
+    /// pruning them, as `origin/name`; marked in the list instead.
+    stale: Vec<String>,
 }
 
 /// Everything a background thread needs to read a panel's items.
@@ -359,6 +362,7 @@ pub struct LoadRequest {
     pub config: Config,
     pub scope: Option<String>,
     pub expanded: Vec<String>,
+    pub stale: Vec<String>,
 }
 
 impl LoadRequest {
@@ -370,8 +374,16 @@ impl LoadRequest {
             self.limit,
             &self.config,
             self.scope.as_deref(),
+            &self.stale,
         )?;
-        remote_tree(&self.path, self.view, items, &self.expanded, &self.config)
+        remote_tree(
+            &self.path,
+            self.view,
+            items,
+            &self.expanded,
+            &self.config,
+            &self.stale,
+        )
     }
 }
 
@@ -383,6 +395,7 @@ fn remote_tree(
     items: Vec<Item>,
     expanded: &[String],
     config: &Config,
+    stale: &[String],
 ) -> io::Result<Vec<Item>> {
     if view != View::Remotes {
         return Ok(items);
@@ -396,7 +409,15 @@ fn remote_tree(
         if !open {
             continue;
         }
-        let branches = load(path, View::RemoteBranches, None, 0, config, Some(&id))?;
+        let branches = load(
+            path,
+            View::RemoteBranches,
+            None,
+            0,
+            config,
+            Some(&id),
+            stale,
+        )?;
         for mut branch in branches {
             branch.label = format!("  {}", branch.label);
             if !branch.spans.is_empty() {
@@ -461,6 +482,7 @@ impl Panel {
             preview_version: 0,
             preview_render: git::RenderedDiff::default(),
             expanded: Vec::new(),
+            stale: Vec::new(),
         }
     }
 
@@ -569,6 +591,12 @@ impl Panel {
         self.scope = scope;
     }
 
+    /// Remote-tracking branches gone on the remote (`Ctrl+F` checked
+    /// without pruning them); picked up on the next `refresh`.
+    pub fn set_stale(&mut self, stale: Vec<String>) {
+        self.stale = stale;
+    }
+
     /// What reading this panel's items takes, or `None` for lists that are
     /// not plain views (a commit's files, divergent commits).
     pub fn load_request(
@@ -588,6 +616,7 @@ impl Panel {
             config: (*self.config).clone(),
             scope: self.scope.clone(),
             expanded: self.expanded.clone(),
+            stale: self.stale.clone(),
         })
     }
 
@@ -1014,9 +1043,17 @@ impl Panel {
                     self.limit,
                     &self.config,
                     self.scope.as_deref(),
+                    &self.stale,
                 )
                 .and_then(|items| {
-                    remote_tree(path, self.view, items, &self.expanded, &self.config)
+                    remote_tree(
+                        path,
+                        self.view,
+                        items,
+                        &self.expanded,
+                        &self.config,
+                        &self.stale,
+                    )
                 }),
             },
         };
@@ -1721,8 +1758,11 @@ fn divergent_commits(
 
 /// A local branch's upstream as LazyGit shows it: `✓` when in sync,
 /// `↑ahead↓behind` otherwise, `gone` when the upstream was deleted, then
-/// the upstream's name. `None` without an upstream.
-fn tracking(upstream: &str, track: &str) -> Option<Vec<(String, Color)>> {
+/// the upstream's name. `None` without an upstream. `stale_gone` forces the
+/// same "gone" status when `Ctrl+F` found the upstream missing on the
+/// remote without pruning it, so Git's own tracking state still says
+/// otherwise.
+fn tracking(upstream: &str, track: &str, stale_gone: bool) -> Option<Vec<(String, Color)>> {
     if upstream.is_empty() {
         return None;
     }
@@ -1733,7 +1773,7 @@ fn tracking(upstream: &str, track: &str) -> Option<Vec<(String, Color)>> {
             .and_then(|number| number.trim().parse::<usize>().ok())
             .unwrap_or(0)
     };
-    let status = if track == "gone" {
+    let status = if track == "gone" || stale_gone {
         ("upstream gone".to_owned(), Color::Red)
     } else {
         let (ahead, behind) = (count("ahead "), count("behind "));
@@ -1754,6 +1794,7 @@ pub(crate) fn load(
     limit: usize,
     config: &Config,
     scope: Option<&str>,
+    stale: &[String],
 ) -> io::Result<Vec<Item>> {
     let rows = match view {
         View::Branches | View::RemoteBranches | View::Tags => {
@@ -1803,17 +1844,23 @@ pub(crate) fn load(
                     // their name starts with the remote (`origin/main`).
                     let shown = name.to_owned();
                     let subject = git::label(subject);
-                    let tracking = tracking(upstream, track);
+                    let stale_upstream = stale.iter().any(|branch| branch == upstream);
+                    let tracking = tracking(upstream, track, stale_upstream);
+                    // The remote branch itself, found gone by `Ctrl+F`
+                    // without being pruned.
+                    let gone = view == View::RemoteBranches && stale.contains(&shown);
                     let mut label = format!("{head} {shown}");
                     let mut spans = Vec::new();
                     let current = *head == "*";
-                    if tracking.is_some() || current {
+                    if tracking.is_some() || current || gone {
                         // The checked-out branch stands out in bold green.
                         spans.push(if current {
                             ratatui::text::Span::styled(
                                 label.clone(),
                                 Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
                             )
+                        } else if gone {
+                            ratatui::text::Span::styled(label.clone(), Color::Red)
                         } else {
                             ratatui::text::Span::raw(label.clone())
                         });
@@ -1825,6 +1872,14 @@ pub(crate) fn load(
                             spans.push(ratatui::text::Span::raw(" "));
                             spans.push(ratatui::text::Span::styled(text.clone(), *color));
                         }
+                    }
+                    if gone {
+                        label.push_str(" deleted upstream");
+                        spans.push(ratatui::text::Span::raw(" "));
+                        spans.push(ratatui::text::Span::styled(
+                            "deleted upstream".to_owned(),
+                            Color::Red,
+                        ));
                     }
                     if !spans.is_empty() {
                         spans.push(ratatui::text::Span::raw(format!("  {subject}")));
@@ -2376,8 +2431,88 @@ mod tests {
         run(&["branch", "alpha"]);
         run(&["switch", "-c", "zulu"]);
         let names = |items: Vec<Item>| items.into_iter().map(|item| item.name).collect::<Vec<_>>();
-        let branches = load(repo, View::Branches, None, 0, &Config::default(), None).unwrap();
+        let branches = load(repo, View::Branches, None, 0, &Config::default(), None, &[]).unwrap();
         assert_eq!(names(branches), ["zulu", "alpha", "main"]);
+    }
+
+    #[test]
+    fn gone_upstream_branches_are_marked_without_being_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("work");
+        let bare = dir.path().join("remote.git");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            git::checked(git::command(&repo).args(args).output().unwrap()).unwrap();
+        };
+        git::checked(
+            git::command(dir.path())
+                .args(["init", "--bare", "remote.git"])
+                .output()
+                .unwrap(),
+        )
+        .unwrap();
+        run(&["init", "--initial-branch=main"]);
+        run(&["config", "user.name", "Yaan Test"]);
+        run(&["config", "user.email", "test@example.invalid"]);
+        run(&["commit", "--allow-empty", "-m", "a"]);
+        run(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        run(&["push", "-u", "origin", "main"]);
+        run(&["branch", "feature"]);
+        run(&["push", "-u", "origin", "feature"]);
+
+        // `feature`'s upstream still resolves locally (nothing was pruned),
+        // so only the `stale` list says it is gone on the remote.
+        let stale = vec!["origin/feature".to_owned()];
+        let branches = load(
+            &repo,
+            View::Branches,
+            None,
+            0,
+            &Config::default(),
+            None,
+            &stale,
+        )
+        .unwrap();
+        let feature = branches.iter().find(|item| item.name == "feature").unwrap();
+        assert!(feature.label.contains("upstream gone"), "{}", feature.label);
+        assert!(
+            feature
+                .spans
+                .iter()
+                .any(|span| span.content.contains("upstream gone")
+                    && span.style.fg == Some(Color::Red)),
+            "{:?}",
+            feature.spans
+        );
+
+        let remote_branches = load(
+            &repo,
+            View::RemoteBranches,
+            None,
+            0,
+            &Config::default(),
+            Some("origin"),
+            &stale,
+        )
+        .unwrap();
+        let remote_feature = remote_branches
+            .iter()
+            .find(|item| item.name == "origin/feature")
+            .unwrap();
+        assert!(
+            remote_feature.label.contains("deleted upstream"),
+            "{}",
+            remote_feature.label
+        );
+        assert!(
+            remote_feature
+                .spans
+                .iter()
+                .any(|span| span.content.contains("deleted upstream")
+                    && span.style.fg == Some(Color::Red)),
+            "{:?}",
+            remote_feature.spans
+        );
     }
 
     #[test]

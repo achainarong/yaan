@@ -225,6 +225,10 @@ pub struct Repository {
     /// The diff pane's inner width at the last draw, so a search counts
     /// the same (wrapped) rows that are shown.
     diff_width: u16,
+    /// Remote-tracking branches `Ctrl+F` found gone on the remote, without
+    /// pruning them (`origin/name`); the branches window marks them.
+    stale_branches: Vec<String>,
+    stale_branches_job: Option<std::sync::mpsc::Receiver<Vec<String>>>,
 }
 
 impl Repository {
@@ -375,6 +379,8 @@ impl Repository {
             diff_version: 0,
             diff_render: git::RenderedDiff::default(),
             diff_width: 1,
+            stale_branches: Vec::new(),
+            stale_branches_job: None,
         };
         repository.status_view = usize::from(repository.config.status_all_branches_log);
         let restore = view.is_none();
@@ -506,6 +512,8 @@ impl Repository {
                 self.message = None;
                 self.status_main = None;
                 self.status_offset = 0;
+                self.stale_branches = Vec::new();
+                self.stale_branches_job = None;
                 self.restore_state(true);
                 self.refresh();
             }
@@ -689,6 +697,17 @@ impl Repository {
                     git::label(&path.to_string_lossy())
                 ));
             }
+        } else if first_status
+            && self.conflict.is_none()
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|status| status.changes.is_empty())
+        {
+            // Opened on a repository with nothing staged or unstaged: focus
+            // the commits window so the last commit's changed files are
+            // already in view, instead of an empty files panel.
+            self.open_window(FIRST_SIDE + 1, Some((View::Commits, None)));
         }
         if had_conflicts
             && let Some(operation) = self.active_operation
@@ -842,6 +861,7 @@ impl Repository {
     fn pending_panel(&self, (view, scope): &Tab) -> Panel {
         let mut panel = Panel::pending(*view, Rc::clone(&self.config), self.diff_options);
         panel.set_pending_scope(scope.clone());
+        panel.set_stale(self.stale_branches.clone());
         panel
     }
 
@@ -1367,6 +1387,7 @@ impl Repository {
         self.tick_refresh();
         self.tick_diff();
         self.tick_slots();
+        self.tick_stale_branches();
         // Only the shown preview is computed; the others wait until their
         // window is focused.
         let focused = self.slot().filter(|_| self.panel.is_none());
@@ -1675,7 +1696,7 @@ impl Repository {
             match typed_character(key) {
                 Some('p') => "pick",
                 Some('s') => "squash",
-                Some('f') => "fixup",
+                Some('u') => "fixup",
                 Some('e') => "edit",
                 Some('d') => "drop",
                 _ => return false,
@@ -1728,7 +1749,7 @@ impl Repository {
         let label = match (view, ch) {
             // LazyGit's commit keys.
             (View::Commits, 's') => "Squash selected commits into the commit below",
-            (View::Commits, 'f') => {
+            (View::Commits, 'u') => {
                 "Fixup selected commits into the commit below (keep its message)"
             }
             (View::Commits, 'S') => "Apply fixup commits above this commit (autosquash)",
@@ -2922,6 +2943,7 @@ impl Repository {
                     if remembered.is_some() { 250 } else { 1 },
                     &self.config,
                     remote.as_deref(),
+                    &self.stale_branches,
                 )
                 .unwrap_or_default();
             }
@@ -4158,6 +4180,12 @@ impl Repository {
                     ));
                 } else {
                     self.message = Some(("No merge in progress".into(), Color::Yellow));
+                }
+                return false;
+            }
+            if typed_character(key) == Some('f') {
+                if let Err(error) = self.fetch_in_background() {
+                    self.finish(Err(error), "Fetched");
                 }
                 return false;
             }
@@ -5840,6 +5868,60 @@ exit $status"#,
         )
     }
 
+    /// Fetch and prune every remote, without merging or pushing.
+    /// Fetch every remote's branches, not just the current branch's.
+    fn fetch_in_background(&mut self) -> io::Result<()> {
+        let mut command = git::command(&self.root);
+        command.args(["fetch", "--all"]);
+        self.check_stale_branches();
+        self.run_in_background(command, "Fetching".into(), "Fetched".into(), false)
+    }
+
+    /// Alongside `Ctrl+F`: which remote-tracking branches are gone on the
+    /// remote, without pruning them, for the branches window to mark
+    /// (`d`/`D` there still clean them up by hand).
+    fn check_stale_branches(&mut self) {
+        let root = self.root.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(git::stale_remote_branches(&root).unwrap_or_default());
+        });
+        self.stale_branches_job = Some(receiver);
+    }
+
+    fn tick_stale_branches(&mut self) {
+        let Some(receiver) = &self.stale_branches_job else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(stale) => {
+                self.stale_branches_job = None;
+                if stale != self.stale_branches {
+                    self.stale_branches = stale;
+                    self.refresh_branch_panels();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.stale_branches_job = None,
+        }
+    }
+
+    /// Show a fresh `stale_branches` in the branches window at once,
+    /// instead of waiting for its next unrelated refresh.
+    fn refresh_branch_panels(&mut self) {
+        let branch_views = [View::Branches, View::RemoteBranches, View::Remotes];
+        if let Some(panel) = &mut self.panel
+            && branch_views.contains(&panel.view)
+        {
+            panel.set_stale(self.stale_branches.clone());
+            panel.refresh(&self.root, self.history_filter.as_ref());
+        }
+        if let Some(panel) = self.overview[0].as_mut() {
+            panel.set_stale(self.stale_branches.clone());
+            panel.refresh(&self.root, self.history_filter.as_ref());
+        }
+    }
+
     /// LazyGit's `p`: pull the current branch the way Git is configured to.
     fn pull_in_background(&mut self) -> io::Result<()> {
         let branch = rebase::branch(&self.root)?;
@@ -6940,6 +7022,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn f_fetches_without_merging_or_pushing() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        press(&mut repo, KeyCode::Char('f'), KeyModifiers::NONE);
+        let loading = repo.command_log.animated_loading_text().unwrap_or_default();
+        assert!(loading.contains("Fetching"), "{loading:?}");
+        for _ in 0..100 {
+            if !repo.command_log.running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            repo.tick_command_log();
+        }
+        assert!(
+            repo.message
+                .as_ref()
+                .is_some_and(|(text, _)| text.contains("Fetched")),
+            "{:?}",
+            repo.message
+        );
+    }
+
+    #[test]
+    fn u_opens_the_fixup_confirmation_while_f_fetches_instead() {
+        // `f` used to fix up the selected commit into the one below; it
+        // now fetches, so `u` took over the fixup shortcut.
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        press(&mut repo, KeyCode::Char('u'), KeyModifiers::NONE);
+        assert!(
+            repo.actions.is_some(),
+            "u should open the fixup confirmation; message={:?}",
+            repo.message
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        press(&mut repo, KeyCode::Char('f'), KeyModifiers::NONE);
+        assert!(repo.actions.is_none(), "f must not open the fixup menu");
+        assert!(repo.command_log.running(), "f should fetch instead");
+    }
+
     fn press(repo: &mut Repository, code: KeyCode, modifiers: KeyModifiers) {
         repo.handle(KeyEvent::new(code, modifiers));
         repo.settle_pending();
@@ -6968,8 +7093,50 @@ mod tests {
             Some(ScreenMode::Normal),
         );
         repo.settle_pending();
-        press(&mut repo, KeyCode::Char('4'), KeyModifiers::ALT);
+        // A clean repo already auto-focuses the commits window (its own
+        // feature, tested separately), so this would otherwise land a
+        // second press on the same window and cycle to the Reflog tab.
+        if repo.focus != FIRST_SIDE + 1 {
+            press(&mut repo, KeyCode::Char('4'), KeyModifiers::ALT);
+        }
+        while repo.active_panel().map(|panel| panel.item_view()) != Some(View::Commits) {
+            press(&mut repo, KeyCode::Char('4'), KeyModifiers::ALT);
+        }
         repo
+    }
+
+    #[test]
+    fn a_clean_repository_opens_with_the_commits_window_focused() {
+        let temp = tempfile::tempdir().unwrap();
+        for args in [
+            ["init", "-q", "-b", "main"].as_slice(),
+            &["config", "user.name", "Tab Test"],
+            &["config", "user.email", "tab@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git::output(temp.path(), args).unwrap();
+        }
+        std::fs::write(temp.path().join("a"), "one\n").unwrap();
+        git::output(temp.path(), ["add", "a"]).unwrap();
+        git::commit(temp.path(), "a").unwrap();
+        let mut repo = Repository::new(
+            temp.path().to_owned(),
+            None,
+            None,
+            Rc::new(Config::default()),
+            Some(ScreenMode::Normal),
+        );
+        repo.settle_pending();
+        assert_eq!(
+            repo.focus,
+            FIRST_SIDE + 1,
+            "a clean working tree should focus the commits window"
+        );
+        assert!(
+            repo.active_panel()
+                .is_some_and(|panel| panel.view == View::Commits),
+            "the commits window should be showing"
+        );
     }
 
     #[test]

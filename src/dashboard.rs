@@ -288,6 +288,21 @@ impl Dashboard {
         self.filter(selected);
     }
 
+    /// Fetch and prune one repository, then re-read it in the background
+    /// the way `revisit` does for a repository just left, rather than
+    /// rescanning every repository for one fetch.
+    fn fetch_selected(&mut self, path: PathBuf) {
+        let name = git::label(&self.relative_path(&path).to_string_lossy());
+        self.notice = Some(format!("Fetching {name}…"));
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let summary = git::output(&path, ["fetch", "--all", "--prune"])
+                .and_then(|_| git::Summary::read(&path));
+            let _ = sender.send((path, summary));
+        });
+        self.revisit = Some(receiver);
+    }
+
     pub fn set_config(&mut self, config: Rc<Config>) {
         crate::theme::set(config.theme);
         self.scan.max_depth = config.max_depth;
@@ -883,6 +898,10 @@ impl Dashboard {
                     Ok(url) => return Action::Run(self.config.open_link(&path, &url)),
                     Err(error) => self.notice = Some(error.to_string()),
                 }
+                return Action::Stay;
+            }
+            if !self.searching && crate::typed_character(key) == Some('f') {
+                self.fetch_selected(path);
                 return Action::Stay;
             }
             if key.code == KeyCode::Enter {

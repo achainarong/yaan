@@ -220,6 +220,26 @@ where
     )
 }
 
+/// Remote-tracking branches `git fetch --prune` would delete: gone on the
+/// remote, but still here since nothing pruned them. A dry run, so nothing
+/// is fetched or deleted; `Ctrl+F` uses it to mark them instead.
+pub fn stale_remote_branches(path: &Path) -> Result<Vec<String>> {
+    let output = command(path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["fetch", "--all", "--dry-run", "--prune"])
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(io::Error::other(stderr.trim().to_owned()));
+    }
+    Ok(String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.contains("[deleted]"))
+        .filter_map(|line| line.rsplit_once("-> "))
+        .map(|(_, name)| name.trim().to_owned())
+        .collect())
+}
+
 pub fn text<I, S>(path: &Path, args: I) -> Result<String>
 where
     I: IntoIterator<Item = S>,
@@ -2285,6 +2305,37 @@ mod tests {
         // The remote's default branch is protected whatever its name.
         git(root, &["remote", "set-head", "origin", "shared/feature"]);
         assert!(protected("shared/feature", &[]));
+    }
+
+    #[test]
+    fn finds_branches_deleted_on_the_remote_without_pruning_them() {
+        let repo = tempdir().unwrap();
+        let root = &repo.path().join("work");
+        let bare = repo.path().join("remote.git");
+        init(root);
+        git(repo.path(), &["init", "--bare", "remote.git"]);
+        git(root, &["commit", "--allow-empty", "-m", "one"]);
+        git(root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(root, &["push", "-u", "origin", "main"]);
+        git(root, &["branch", "feature"]);
+        git(root, &["push", "-u", "origin", "feature"]);
+        assert!(stale_remote_branches(root).unwrap().is_empty());
+        // Deleted directly on the remote, as another clone would do it.
+        git(&bare, &["branch", "-D", "feature"]);
+        assert_eq!(
+            stale_remote_branches(root).unwrap(),
+            vec!["origin/feature".to_owned()]
+        );
+        // A plain fetch leaves the stale ref alone: nothing is pruned.
+        git(root, &["fetch"]);
+        assert!(
+            output(
+                root,
+                ["rev-parse", "--verify", "-q", "refs/remotes/origin/feature"],
+            )
+            .is_ok(),
+            "fetch without --prune should not remove the stale ref"
+        );
     }
 
     #[test]

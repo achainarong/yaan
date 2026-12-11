@@ -22,6 +22,7 @@ Any window, unless a popup or a text field has the keys.
 | `j / k, ] / [ (full size)` | At full size (list hidden): scroll it / show the next or previous file (or commit, branch); gg/G top or bottom |
 | `m` | Actions menu for the selection (type / to search it) |
 | `p / P` | Pull / push the current branch |
+| `f` | Fetch without merging, pushing, or pruning; branches gone on the remote are marked, not removed |
 | `X` | During a merge: abort it, or abort and reset to the remote branch (? explains) |
 | `:` | Run a shell command (↑/↓ recall earlier ones) |
 | `Ctrl+S` | Filter history by path, author, message, or date |
@@ -153,9 +154,9 @@ Window 4 (Alt+4): Commits and Reflog tabs.
 | `[ / ]` | Switch tab: Commits or Reflog (Alt+4 again does too) |
 | `Enter` | The commit's files |
 | `v` | Select a range of commits |
-| `s / f` | Squash / fix up into the commit below |
+| `s / u` | Squash / fix up into the commit below |
 | `Ctrl+J / Ctrl+K` | Move the commits down / up |
-| `s f d e p, Ctrl+J/K` | On a pending rebase step: squash, fixup, drop, edit, pick, or move it |
+| `s u d e p, Ctrl+J/K` | On a pending rebase step: squash, fixup, drop, edit, pick, or move it |
 | `S` | Apply the fixup commits above (autosquash) |
 | `r / R` | Reword / reword in the editor |
 | `d` | Drop |
@@ -268,6 +269,7 @@ The overview of several repositories.
 | `Ctrl+G` | Open the remote in the browser |
 | `Ctrl+O` | Open a shell there |
 | `Ctrl+T` | Open in tea or tmux |
+| `f` | Fetch and prune the selected repository |
 | `Ctrl+U` | Fetch and prune every repository |
 | `Ctrl+S` | Sync every repository |
 | `Ctrl+B` | Fast-forward main/master from origin in every repository, stashing local changes |
