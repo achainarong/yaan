@@ -19,7 +19,7 @@ Any window, unless a popup or a text field has the keys.
 | `Ctrl+W h/l/j/k` | Vim window moves: list, right pane, next or previous window |
 | `Ctrl+W w / W / p` | Cycle forward / backward, return to the last window |
 | `+ / _` | Bigger / smaller diff or preview: normal → half → full, shown in the title bar; Esc returns to normal first |
-| `j / k, ] / [ (full size)` | At full size (list hidden): scroll it / show the next or previous file (or commit, branch); gg/G top or bottom |
+| `j / k, ] / [ (full size)` | At full size (list hidden): scroll it / show the next or previous file (or commit, branch); gg/G top or bottom; in the branches window, ]/[ switch tabs instead |
 | `m` | Actions menu for the selection (type / to search it) |
 | `p / P` | Pull / push the current branch |
 | `f` | Fetch without merging, pushing, or pruning; branches gone on the remote are marked, not removed |

@@ -52,7 +52,7 @@ pub const SECTIONS: &[Section] = &[
             ),
             (
                 "j / k, ] / [ (full size)",
-                "At full size (list hidden): scroll it / show the next or previous file (or commit, branch); gg/G top or bottom",
+                "At full size (list hidden): scroll it / show the next or previous file (or commit, branch); gg/G top or bottom; in the branches window, ]/[ switch tabs instead",
             ),
             ("m", "Actions menu for the selection (type / to search it)"),
             ("p / P", "Pull / push the current branch"),

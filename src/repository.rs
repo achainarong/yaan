@@ -200,8 +200,6 @@ pub struct Repository {
     /// Side window lists being read on background threads, with the tab
     /// each read is for.
     slot_jobs: [Option<SlotJob>; 3],
-    /// `git remote`, read once per refresh instead of on every draw.
-    remotes: std::cell::RefCell<Option<Vec<String>>>,
     /// A stage or unstage running on a background thread; the file list
     /// already shows its expected result.
     stage_job: Option<StageJob>,
@@ -367,7 +365,6 @@ impl Repository {
             blame: None,
             recent: None,
             slot_jobs: [None, None, None],
-            remotes: std::cell::RefCell::new(None),
             stage_job: None,
             help: None,
             refresh_job: None,
@@ -428,7 +425,7 @@ impl Repository {
             };
             let tab = (view, scope.clone());
             // A remote may have been removed since.
-            if self.window_tabs(window).contains(&tab) {
+            if self.tabs_of(window).contains(&tab) {
                 self.overview[slot] = Some(self.pending_panel(&tab));
                 self.load_slot_in_background(slot);
             }
@@ -538,7 +535,7 @@ impl Repository {
     fn refresh(&mut self) {
         self.settle_stage();
         self.refresh_job = None;
-        let snapshot = Snapshot::read(&self.root, true);
+        let snapshot = Snapshot::read(&self.root);
         self.apply_status(snapshot, true);
     }
 
@@ -549,7 +546,7 @@ impl Repository {
         let root = self.root.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(Snapshot::read(&root, true));
+            let _ = sender.send(Snapshot::read(&root));
         });
         self.refresh_job = Some((receiver, panels));
     }
@@ -587,9 +584,6 @@ impl Repository {
     /// Show a freshly read status, and with `panels` reload the side
     /// windows too.
     fn apply_status(&mut self, snapshot: Snapshot, panels: bool) {
-        if let Some(remotes) = snapshot.remotes {
-            self.remotes.replace(Some(remotes));
-        }
         let previous_operation = self.active_operation;
         let first_status = self.status.is_none();
         let had_conflicts = self
@@ -775,35 +769,14 @@ impl Repository {
         }
     }
 
-    /// The tabs of an overview window, LazyGit style. Branches split into
-    /// local branches, one tab per remote, the remotes themselves, and tags.
-    fn window_tabs(&self, window: usize) -> Vec<Tab> {
-        self.tabs_of(window, true)
-    }
-
-    /// The tabs of `window`. Without `read`, remotes not yet read in the
-    /// background are left out instead of read now, for drawing.
-    fn tabs_of(&self, window: usize, read: bool) -> Vec<Tab> {
+    /// The tabs of `window`.
+    fn tabs_of(&self, window: usize) -> Vec<Tab> {
         match window.checked_sub(FIRST_SIDE) {
-            Some(0) => {
-                let mut tabs = vec![(View::Branches, None)];
-                let mut cached = self.remotes.borrow_mut();
-                let remotes = if read {
-                    cached
-                        .get_or_insert_with(|| git::remotes(&self.root))
-                        .clone()
-                } else {
-                    cached.clone().unwrap_or_default()
-                };
-                drop(cached);
-                tabs.extend(
-                    remotes
-                        .into_iter()
-                        .map(|remote| (View::RemoteBranches, Some(remote))),
-                );
-                tabs.extend([(View::Remotes, None), (View::Tags, None)]);
-                tabs
-            }
+            Some(0) => vec![
+                (View::Branches, None),
+                (View::Remotes, None),
+                (View::Tags, None),
+            ],
             Some(1) => vec![(View::Commits, None), (View::Reflog, None)],
             Some(2) => vec![(View::Stash, None)],
             _ => Vec::new(),
@@ -818,8 +791,7 @@ impl Repository {
     fn slot_tab(&self, slot: usize) -> Tab {
         self.overview[slot].as_ref().map_or_else(
             || {
-                // The first tab never depends on the remotes.
-                self.tabs_of(slot + FIRST_SIDE, false)
+                self.tabs_of(slot + FIRST_SIDE)
                     .into_iter()
                     .next()
                     .unwrap_or((View::Commits, None))
@@ -937,7 +909,7 @@ impl Repository {
                 .map(|slot| self.slot_tab(slot))
         };
         let step_tab = |forward: bool| -> Option<(usize, Option<Tab>)> {
-            let tabs = self.window_tabs(window);
+            let tabs = self.tabs_of(window);
             let index = tabs
                 .iter()
                 .position(|tab| Some(tab) == current_tab.as_ref())?;
@@ -995,7 +967,7 @@ impl Repository {
     /// marked, for its box title.
     fn tab_titles(&self, window: usize, panel: &Panel) -> Vec<(String, bool)> {
         let current = tab_of(panel);
-        let tabs = self.tabs_of(window, false);
+        let tabs = self.tabs_of(window);
         if tabs.len() < 2 {
             return Vec::new();
         }
@@ -3301,7 +3273,7 @@ impl Repository {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let output = command.output();
-            let _ = sender.send((output, Snapshot::read(&root, false)));
+            let _ = sender.send((output, Snapshot::read(&root)));
         });
         self.stage_job = Some(StageJob {
             receiver,
@@ -3523,6 +3495,19 @@ impl Repository {
             } else {
                 self.offset = self.offset.saturating_sub(count);
             }
+            return true;
+        }
+        // The branches window splits Local from Remotes and Tags; `]`/`[`
+        // switch between them here too, instead of scrolling rows one
+        // branch at a time like every other full-size window.
+        if step.is_some()
+            && matches!(
+                self.active_panel().map(|panel| panel.view),
+                Some(View::Branches | View::RemoteBranches | View::Remotes | View::Tags)
+            )
+            && let Some(target) = self.window_for_key(key)
+        {
+            self.open_window(target.0, target.1);
             return true;
         }
         let Some(panel) = self.active_panel_mut() else {
@@ -5528,7 +5513,7 @@ impl Repository {
                     areas[window],
                     key,
                     &tabs,
-                    self.tabs_of(window, false),
+                    self.tabs_of(window),
                     window,
                 ));
                 if let Some(panel) = self.overview[slot].as_mut() {
@@ -6688,19 +6673,16 @@ struct Snapshot {
     status: io::Result<Status>,
     operation: Option<git::Operation>,
     rebase_progress: Option<(usize, usize)>,
-    /// `git remote`, read along for refreshes that reload the side windows.
-    remotes: Option<Vec<String>>,
 }
 
 impl Snapshot {
-    fn read(root: &Path, remotes: bool) -> Self {
+    fn read(root: &Path) -> Self {
         let status = git::status(root, true);
         let operation = status.as_ref().ok().and_then(|_| git::operation(root));
         Self {
             status,
             operation,
             rebase_progress: operation.and_then(|_| git::rebase_progress(root)),
-            remotes: remotes.then(|| git::remotes(root)),
         }
     }
 }
@@ -7449,6 +7431,25 @@ mod tests {
                 .is_some_and(|row| row.change.is_none()),
             "the folder stays selected"
         );
+    }
+
+    #[test]
+    fn brackets_at_full_size_switch_branch_tabs_instead_of_scrolling_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repo = commits_window(temp.path());
+        press(&mut repo, KeyCode::Char('3'), KeyModifiers::ALT);
+        let view = |repo: &Repository| repo.active_panel().map(|panel| panel.view);
+        assert!(view(&repo) == Some(View::Branches));
+        press(&mut repo, KeyCode::Char('+'), KeyModifiers::NONE);
+        press(&mut repo, KeyCode::Char('+'), KeyModifiers::NONE);
+        assert!(repo.screen == ScreenMode::Full);
+        press(&mut repo, KeyCode::Char(']'), KeyModifiers::NONE);
+        assert!(
+            view(&repo) == Some(View::Remotes),
+            "] switches to the Remotes tab instead of scrolling the local list"
+        );
+        press(&mut repo, KeyCode::Char('['), KeyModifiers::NONE);
+        assert!(view(&repo) == Some(View::Branches), "[ switches back");
     }
 
     #[test]
