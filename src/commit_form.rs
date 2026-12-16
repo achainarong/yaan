@@ -5,7 +5,7 @@ use std::{
     process::Command,
 };
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -176,6 +176,10 @@ impl Form {
             _ if control(key, 'e') => return Action::Editor,
             _ if control(key, 's') && !self.summary.trim().is_empty() => return Action::Commit,
             _ if control(key, 'u') => {
+                self.active().clear();
+                self.cursor = 0;
+            }
+            KeyCode::Backspace if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.active().clear();
                 self.cursor = 0;
             }
