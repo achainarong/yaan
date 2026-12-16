@@ -6074,22 +6074,37 @@ exit $status"#,
             theme
                 .block()
                 .border_style(theme.border_style(focused, false))
-                .title(format!(
-                    "[2] {}",
-                    if files.is_empty() && self.status.is_none() && self.refresh_job.is_some() {
+                .title({
+                    let label = if files.is_empty() && self.status.is_none() && self.refresh_job.is_some()
+                    {
                         "Loading…".to_owned()
                     } else if files.is_empty() {
                         "No changed files".to_owned()
                     } else if let Some(filter) = self.files.filter.name() {
-                        format!("Changed files ({filter} only · Ctrl+B)")
+                        format!("Changes ({filter} only · Ctrl+B)")
                     } else if range.is_some() {
-                        "Changed files (range selection)".to_owned()
-                    } else if self.files.tree {
-                        "Changed files (tree)".to_owned()
+                        "Changes (range selection)".to_owned()
                     } else {
-                        "Changed files (index/worktree)".to_owned()
+                        "Changes".to_owned()
+                    };
+                    let mut spans = vec![Span::raw(format!("[2] {label}"))];
+                    if let Some(stat) = self
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.shortstat.as_ref())
+                    {
+                        spans.push(Span::raw(" · "));
+                        spans.push(Span::styled(format!("+{}", stat.insertions), Color::Green));
+                        spans.push(Span::raw(" "));
+                        spans.push(Span::styled(format!("-{}", stat.deletions), Color::Red));
+                        spans.push(Span::raw(format!(
+                            " ({} file{})",
+                            stat.files,
+                            if stat.files == 1 { "" } else { "s" }
+                        )));
                     }
-                )),
+                    Line::from(spans)
+                }),
         )
         .highlight_symbol(if focused { "› " } else { "  " })
         .highlight_style(theme.selection(focused));

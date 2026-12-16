@@ -446,6 +446,52 @@ pub struct Status {
     pub ahead: usize,
     pub behind: usize,
     pub changes: Vec<Change>,
+    /// The combined insertions/deletions of every tracked change (staged and
+    /// unstaged) against `HEAD`, for the files panel's summary. `None` when
+    /// there is no `HEAD` yet, or nothing changed.
+    pub shortstat: Option<ShortStat>,
+}
+
+/// A parsed `git diff --shortstat` line, e.g.
+/// ` 3 files changed, 10 insertions(+), 2 deletions(-)`.
+pub struct ShortStat {
+    pub files: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+}
+
+impl ShortStat {
+    fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let mut stat = Self {
+            files: 0,
+            insertions: 0,
+            deletions: 0,
+        };
+        for part in text.split(", ") {
+            let part = part.trim();
+            if let Some(count) = part
+                .strip_suffix(" file changed")
+                .or_else(|| part.strip_suffix(" files changed"))
+            {
+                stat.files = count.trim().parse().ok()?;
+            } else if let Some(count) = part
+                .strip_suffix(" insertion(+)")
+                .or_else(|| part.strip_suffix(" insertions(+)"))
+            {
+                stat.insertions = count.trim().parse().ok()?;
+            } else if let Some(count) = part
+                .strip_suffix(" deletion(-)")
+                .or_else(|| part.strip_suffix(" deletions(-)"))
+            {
+                stat.deletions = count.trim().parse().ok()?;
+            }
+        }
+        Some(stat)
+    }
 }
 
 impl Status {
@@ -456,6 +502,7 @@ impl Status {
             ahead: 0,
             behind: 0,
             changes: Vec::new(),
+            shortstat: None,
         };
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid Git status output");
         let mut records = bytes.split(|byte| *byte == 0);
@@ -522,7 +569,13 @@ pub fn status(path: &Path, individual_untracked: bool) -> Result<Status> {
             untracked,
         ])
         .output()?;
-    Status::parse(&checked(output)?)
+    let mut status = Status::parse(&checked(output)?)?;
+    if status.has_head {
+        status.shortstat = literal_text(path, ["diff", "--shortstat", "HEAD"])
+            .ok()
+            .and_then(|text| ShortStat::parse(&text));
+    }
+    Ok(status)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2513,6 +2566,17 @@ mod tests {
         assert!(stat_line("    1 file changed").is_none());
         assert!(stat_line(" table | 5 rows").is_none());
         assert!(stat_line("commit abc").is_none());
+    }
+
+    #[test]
+    fn parses_a_shortstat_line_in_any_combination() {
+        let stat = ShortStat::parse(" 3 files changed, 10 insertions(+), 2 deletions(-)").unwrap();
+        assert_eq!((stat.files, stat.insertions, stat.deletions), (3, 10, 2));
+        let stat = ShortStat::parse(" 1 file changed, 1 insertion(+)").unwrap();
+        assert_eq!((stat.files, stat.insertions, stat.deletions), (1, 1, 0));
+        let stat = ShortStat::parse(" 1 file changed, 3 deletions(-)").unwrap();
+        assert_eq!((stat.files, stat.insertions, stat.deletions), (1, 0, 3));
+        assert!(ShortStat::parse("").is_none());
     }
 
     #[test]
