@@ -378,7 +378,7 @@ impl Blame {
             frame.render_widget(
                 Paragraph::new("Loading…").block(
                     theme
-                        .block()
+                        .block(true)
                         .title(format!("Blame {what}"))
                         .border_style(theme.active_border),
                 ),
@@ -482,7 +482,7 @@ impl Blame {
             ));
         }
         let list = List::new(items)
-            .block(theme.block().title(title).border_style(theme.active_border))
+            .block(theme.block(true).title(title).border_style(theme.active_border))
             .highlight_style(theme.selected_line);
         self.area = list_area;
         let commit = self.selected().map(|row| row.commit.clone());
@@ -504,7 +504,7 @@ impl Blame {
             )
             .scroll((self.offset, 0))
             .wrap(ratatui::widgets::Wrap { trim: false })
-            .block(theme.block().title("Commit · J/K scroll")),
+            .block(theme.block(false).title("Commit · J/K scroll")),
             preview_area,
         );
         frame.render_widget(

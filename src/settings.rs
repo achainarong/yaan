@@ -257,7 +257,7 @@ impl Settings {
         let list = List::new(items)
             .block(
                 theme
-                    .block()
+                    .block(true)
                     .title(" Settings ")
                     .border_style(theme.active_border),
             )
@@ -317,7 +317,7 @@ const SAMPLE_DIFF: &[&str] = &[
 fn draw_sample(frame: &mut Frame, area: Rect) {
     let theme = theme::get();
     let block = theme
-        .block()
+        .block(false)
         .title(" Preview ")
         .border_style(theme.inactive_border);
     let inner = block.inner(area);

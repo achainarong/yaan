@@ -1635,7 +1635,12 @@ impl Panel {
             })
             .collect();
         let theme = crate::theme::get();
-        let mut block = theme.block().title(title);
+        let visually_focused = if window.is_some() {
+            focused
+        } else {
+            self.typing()
+        };
+        let mut block = theme.block(visually_focused).title(title);
         if window.is_some() {
             block = block.border_style(theme.border_style(focused, self.typing()));
         } else if self.typing() {
@@ -1700,7 +1705,7 @@ impl Panel {
             })
             .collect();
         let theme = crate::theme::get();
-        let mut block = theme.block().title(title);
+        let mut block = theme.block(self.preview_focus).title(title);
         if self.preview_focus {
             block = block.border_style(theme.active_border);
         }

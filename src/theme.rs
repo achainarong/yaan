@@ -304,9 +304,15 @@ impl Theme {
         }
     }
 
-    /// A bordered block in the theme's border style.
-    pub fn block<'a>(&self) -> ratatui::widgets::Block<'a> {
+    /// A bordered block, thicker when `focused` so the focused window reads
+    /// at a glance even where the border colors alone are hard to tell
+    /// apart. A hidden border (`gui.border: hidden`) stays hidden either
+    /// way, since there is no border to thicken.
+    pub fn block<'a>(&self, focused: bool) -> ratatui::widgets::Block<'a> {
         match self.border {
+            Some(_) if focused => {
+                ratatui::widgets::Block::bordered().border_type(BorderType::Thick)
+            }
             Some(border) => ratatui::widgets::Block::bordered().border_type(border),
             // Hidden borders keep the space so layouts and titles stay put.
             None => ratatui::widgets::Block::bordered().border_set(ratatui::symbols::border::EMPTY),

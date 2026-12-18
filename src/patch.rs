@@ -470,7 +470,7 @@ impl Patch {
         self.area = body;
         frame.render_stateful_widget(
             List::new(rows)
-                .block(crate::theme::get().block().title(title))
+                .block(crate::theme::get().block(true).title(title))
                 .highlight_symbol("› ")
                 .highlight_style(crate::theme::get().selected_line),
             body,

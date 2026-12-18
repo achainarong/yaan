@@ -6072,7 +6072,7 @@ exit $status"#,
         }))
         .block(
             theme
-                .block()
+                .block(focused)
                 .border_style(theme.border_style(focused, false))
                 .title({
                     let label = if files.is_empty() && self.status.is_none() && self.refresh_job.is_some()
@@ -6159,7 +6159,7 @@ exit $status"#,
         frame.render_widget(
             Paragraph::new(lines).block(
                 theme
-                    .block()
+                    .block(focused)
                     .border_style(theme.border_style(focused, false))
                     .title(title),
             ),
@@ -6349,7 +6349,7 @@ impl Repository {
             spans.push(Span::raw(git::label(&name)));
         }
         let block = theme
-            .block()
+            .block(focused)
             .border_style(theme.border_style(focused, false))
             .title("[1] Status");
         let style = if focused {
@@ -6389,7 +6389,7 @@ impl Repository {
         frame.render_widget(
             Paragraph::new(text)
                 .scroll((self.status_offset, 0))
-                .block(crate::theme::get().block().title(title)),
+                .block(crate::theme::get().block(false).title(title)),
             area,
         );
     }

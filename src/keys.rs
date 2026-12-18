@@ -549,7 +549,7 @@ impl Help {
             (None, false) => "Keys · a all keys · / search all · Esc close".to_owned(),
         };
         let block = theme
-            .block()
+            .block(true)
             .title(title)
             .border_style(theme.border_style(true, self.typing()));
         let inner = block.inner(area);
