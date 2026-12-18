@@ -1698,7 +1698,7 @@ dependencies = [
 
 [[package]]
 name = "yaan"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "ansi-to-tui",
  "clap",
