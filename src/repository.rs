@@ -163,6 +163,9 @@ pub struct Repository {
     panel: Option<Panel>,
     parent_panels: Vec<Panel>,
     panel_selections: HashMap<View, String>,
+    /// A remote branch being checked out: once the switch succeeds, the
+    /// branches window shows the local branches again, as in LazyGit.
+    show_local_branches: bool,
     actions: Option<Actions>,
     custom: Option<Form>,
     custom_output: Option<(String, String, u16)>,
@@ -346,6 +349,7 @@ impl Repository {
             panel: None,
             parent_panels: Vec::new(),
             panel_selections: HashMap::new(),
+            show_local_branches: false,
             actions: None,
             custom: None,
             custom_output: None,
@@ -1401,8 +1405,14 @@ impl Repository {
             let success = completion
                 .success
                 .unwrap_or_else(|| "Custom command finished".into());
+            let switched =
+                completion.result.is_ok() && std::mem::take(&mut self.show_local_branches);
+            self.show_local_branches = false;
             self.finish(completion.result, &success);
             self.settle_refresh();
+            if switched {
+                self.return_to_local_branches();
+            }
             if completion.check_for_conflicts
                 && self
                     .status
@@ -1929,14 +1939,36 @@ impl Repository {
         // on a large repository; run it off the UI thread with a spinner
         // instead of blocking every redraw until it is done.
         let name = item.name.clone();
-        if let Err(error) = self.run_in_background(
+        match self.run_in_background(
             command,
             format!("Switching to {name}"),
             format!("Switched to {name}"),
             false,
         ) {
-            self.finish(Err(error), "Switched branch");
+            Ok(()) => self.show_local_branches = item.id.starts_with("refs/remotes/"),
+            Err(error) => self.finish(Err(error), "Switched branch"),
         }
+    }
+
+    /// After a remote branch was checked out: the branches window on its
+    /// Local tab, where the checked-out branch leads the list.
+    fn return_to_local_branches(&mut self) {
+        let window = git_ui::FIRST_SIDE;
+        let on_remote = self
+            .parent_panels
+            .iter()
+            .chain(self.panel.iter())
+            .any(|panel| matches!(panel.view, View::RemoteBranches | View::Remotes))
+            || self.overview[window - git_ui::FIRST_SIDE]
+                .as_ref()
+                .is_some_and(|panel| matches!(panel.view, View::RemoteBranches | View::Remotes));
+        if !on_remote {
+            return;
+        }
+        self.panel_selections.remove(&View::Branches);
+        let message = self.message.take();
+        self.open_window(window, Some((View::Branches, None)));
+        self.message = message;
     }
 
     fn activate(&mut self, view: View, item: Item) {
