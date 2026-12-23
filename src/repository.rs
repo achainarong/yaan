@@ -166,6 +166,10 @@ pub struct Repository {
     /// A remote branch being checked out: once the switch succeeds, the
     /// branches window shows the local branches again, as in LazyGit.
     show_local_branches: bool,
+    /// What to do once the refresh after a background command arrives:
+    /// look for conflicts, and show the local branches. The refresh is not
+    /// waited for, so the screen stays responsive meanwhile.
+    after_command: Option<AfterCommand>,
     actions: Option<Actions>,
     custom: Option<Form>,
     custom_output: Option<(String, String, u16)>,
@@ -350,6 +354,7 @@ impl Repository {
             parent_panels: Vec::new(),
             panel_selections: HashMap::new(),
             show_local_branches: false,
+            after_command: None,
             actions: None,
             custom: None,
             custom_output: None,
@@ -541,6 +546,7 @@ impl Repository {
         self.refresh_job = None;
         let snapshot = Snapshot::read(&self.root);
         self.apply_status(snapshot, true);
+        self.after_refresh();
     }
 
     /// Read Git on a background thread and show the result when it
@@ -562,6 +568,7 @@ impl Repository {
                 Ok(snapshot) => {
                     self.refresh_job = None;
                     self.apply_status(snapshot, panels);
+                    self.after_refresh();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.refresh_job = None,
@@ -574,6 +581,7 @@ impl Repository {
             && let Ok(snapshot) = receiver.recv()
         {
             self.apply_status(snapshot, panels);
+            self.after_refresh();
         }
     }
 
@@ -1405,28 +1413,40 @@ impl Repository {
             let success = completion
                 .success
                 .unwrap_or_else(|| "Custom command finished".into());
-            let switched =
+            let local_branches =
                 completion.result.is_ok() && std::mem::take(&mut self.show_local_branches);
             self.show_local_branches = false;
+            // `finish` starts a refresh on another thread; its result runs
+            // the rest in `after_refresh`.
             self.finish(completion.result, &success);
-            self.settle_refresh();
-            if switched {
-                self.return_to_local_branches();
-            }
-            if completion.check_for_conflicts
-                && self
-                    .status
-                    .as_ref()
-                    .is_some_and(|status| status.changes.iter().any(git::Change::conflicted))
-            {
-                self.panel = None;
-                self.parent_panels.clear();
-                self.command_log.visible = false;
-                self.message = Some((
-                    "Resolve merge conflicts in the changed files panel".into(),
-                    Color::Yellow,
-                ));
-            }
+            self.after_command = Some(AfterCommand {
+                check_for_conflicts: completion.check_for_conflicts,
+                local_branches,
+            });
+        }
+    }
+
+    /// The steps a finished background command left for the fresh status.
+    fn after_refresh(&mut self) {
+        let Some(after) = self.after_command.take() else {
+            return;
+        };
+        if after.local_branches {
+            self.return_to_local_branches();
+        }
+        if after.check_for_conflicts
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|status| status.changes.iter().any(git::Change::conflicted))
+        {
+            self.panel = None;
+            self.parent_panels.clear();
+            self.command_log.visible = false;
+            self.message = Some((
+                "Resolve merge conflicts in the changed files panel".into(),
+                Color::Yellow,
+            ));
         }
     }
 
@@ -6699,6 +6719,12 @@ struct StageJob {
 }
 
 /// What a refresh reads from Git, on any thread.
+/// See `Repository::after_command`.
+struct AfterCommand {
+    check_for_conflicts: bool,
+    local_branches: bool,
+}
+
 struct Snapshot {
     status: io::Result<Status>,
     operation: Option<git::Operation>,
