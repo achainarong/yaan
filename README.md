@@ -78,6 +78,83 @@ Batch operations include repos hidden by the search or dirty filter. Sync
 fast-forwards clean behind-only branches, pushes ahead-only branches to their
 upstream without force, skips divergent branches, and reports each result.
 
+### Identity profiles
+
+The profiles view switches repositories between Git identities, such as a work and a personal account, each with
+its own SSH key. Alt+P (Option+P on macOS) opens it from any screen, and `yaan profiles` (or `yaan --profiles`)
+starts yaan in it. Esc returns to the screen it was opened from; opened from a repository, that repository is
+selected.
+
+It lists every repository in your home folder, up to 8 folders deep. The search runs in the background on several
+threads and skips what holds no repositories of yours but many files: caches, package and plugin stores, toolchains
+and build output (`node_modules`, `target`, `.cache`, `.cargo`, `.npm`, `.nvm`, `.rustup`, …), `~/Library` and
+`~/Applications` on macOS, `~/snap`, Flatpak's `~/.var` and Conda installs on Linux, `~/.local/share`, app bundles,
+and other filesystems mounted inside your home folder, such as network shares, sshfs and cloud drives. yaan
+remembers the repositories it found (`knownRepos` in its state file), so the list shows at once the next time while
+the search runs again. Ctrl+R searches again; the periodic refresh only rereads the listed repositories.
+
+Repositories inside another repository, such as plugins a project checks out into an ignored folder, are hidden;
+the status line counts them and `N` shows them. Those you put in a group always show. Linked worktrees (`git worktree
+add`) are not listed: they share the local configuration of their main repository, which is listed.
+
+The left pane lists your profiles. `n` creates one, `e` or Enter edits the selected one, and `d` deletes it. The form
+asks for a profile name, then `user.name`, `user.email`, an SSH key file (Ctrl+O lists the keys in `~/.ssh`), an
+optional signing key, and an optional complete SSH command that replaces the one built from the key. A profile needs
+a name and at least one setting, and its key file must exist.
+
+The right pane lists the repositories with the identity Git uses in each: the profile applied
+(marked `edited` when a setting changed since, `gone` when the profile was deleted), the email, the SSH key and the
+name. A value from outside the repository shows its level, such as `(global)`. Enter picks a profile for the
+selected repository; in the picker, `a` then `y` applies it to every repository the list shows, so search first to
+pick a group. `None` removes the identity again, so the global settings apply.
+
+Space marks repositories (`●`); Enter then sets one profile in all marked ones, and Esc unmarks them.
+
+Groups keep repositories that belong together, such as all repositories of one project. `g` puts the marked repositories
+(or the selected one) in a group, an existing one or a new one; a repository is in one group at most. In the workspace,
+`a` puts every listed repository in a group, after you confirm it. The right pane shows each group as a header row with
+its members below, then the repositories in no group. Enter on a group's header sets the group's profile in every
+member. A member you set to another profile is an exception: it keeps its own profile when the group's profile changes,
+and shows `*` after its profile (a member that differs from its group without being an exception shows `≠`). Setting it
+back to the group's profile ends the exception. `z` folds a group to its header row and unfolds it again (a search shows
+the matching members of folded groups); `-` folds every group and `=` unfolds them all. On a header, Space marks all
+members, `r` renames the group and `d` deletes it; `x` takes the marked repositories (or the selected one) out of their
+group. Repositories keep their settings when they leave a group or the group is deleted.
+
+Profiles are saved in `profiles.yml` in yaan's config directory (`~/.config/yaan/profiles.yml`):
+
+```yaml
+work:
+  name: Example User
+  email: user@work.example
+  sshKey: ~/.ssh/id_ed25519_work
+personal:
+  email: user@personal.example
+  sshKey: ~/.ssh/id_ed25519_personal
+```
+
+Groups are saved next to it in `groups.yml`, with paths in your home folder written as `~/…`:
+
+```yaml
+project-x:
+  profile: work
+  repos:
+  - ~/code/project-x-api
+  - ~/code/project-x-web
+  exceptions:
+    ~/code/project-x-web: personal
+```
+
+You can edit both files by hand; Ctrl+R in the view reloads them. If one cannot be read, the view shows why and saves
+nothing to it until it is fixed, so your file is never overwritten.
+
+Applying a profile runs `git config --local`: it sets `user.name`, `user.email`, `user.signingkey`, and
+`core.sshCommand` (`ssh -i <key> -o IdentitiesOnly=yes`), unsets those the profile leaves out, and records the
+profile name as `yaan.profile`. These settings live in `.git/config`, which Git never commits or pushes; every
+worktree of the repository shares them. The global Git configuration is never changed. Editing a profile does not
+change repositories that use it until you apply it again. Profiles do not rewrite the author of existing commits,
+and environment variables such as `GIT_SSH_COMMAND` still take precedence over them.
+
 ## Repository
 
 The repository opens on a LazyGit-style overview. The left column stacks
@@ -331,25 +408,25 @@ range with `v` and `j`/`k` to preview its combined diff.
 
 ## Configuration and compatibility
 
-Run `yaan --init-config` to create `$XDG_CONFIG_HOME/yaan/config`
-(`~/.config/yaan/config` by default). Existing files are preserved. When no
-`yaan` config exists, it tries Repowatch's config and then looks for LazyGit's
-`config.yml` in its standard config directories. A legacy
-`view_tool = lazygit` selects the native repository view. Set an explicit
-`view_tool` in `yaan`'s own config to delegate to an external viewer.
+yaan reads only its own configuration, never LazyGit's files or environment variables. It looks for
+`$XDG_CONFIG_HOME/yaan/config.yml` (`~/.config/yaan/config.yml` by default), a YAML file with the same keys as a
+LazyGit `config.yml`, then the native `~/.config/yaan/config`, then Repowatch's config. `YAAN_CONFIG_DIR` moves
+yaan's config directory. Run `yaan --init-config` to create a native `config`; existing files are preserved. A legacy
+`view_tool = lazygit` selects the native repository view. Set an explicit `view_tool` in `yaan`'s own config to
+delegate to an external viewer.
 
 Native configuration accepts `bind.workspace.KEY` and `bind.repo.KEY`
 remaps, `pager`, and `command.NAME` entries in the actions menu. Commands take
 quoted arguments and support `$repo`, `$branch`, and `$item` as whole
 arguments. `--config path.yml` imports LazyGit log and diff options, refresh
 and fetch settings, a pager, selected universal keybindings, and custom commands.
-Use `--use-config-dir` (`-ucd`) to read `config` or `config.yml` from a
-specific directory, or set `CONFIG_DIR`. Use `--use-config-file
-base.yml,local.yml` or `LG_CONFIG_FILE` to layer YAML files. Later scalar
+Use `--use-config-dir` (`-ucd`) to read `config.yml` or `config` from a
+specific directory, or set `YAAN_CONFIG_DIR`. Use `--use-config-file
+base.yml,local.yml` or `YAAN_CONFIG_FILE` to layer YAML files. Later scalar
 settings override earlier ones; custom commands accumulate and the later
 binding wins when shortcuts overlap. `--config` alone prints yaan defaults.
-Repository config layers parent directories' `.lazygit.yml` files from
-outermost to nearest, then `lazygit.yml` in the repository's common Git
+Repository config layers parent directories' `.yaan.yml` files from
+outermost to nearest, then `yaan.yml` in the repository's common Git
 directory. Linked worktrees share those settings.
 Ctrl+R or regaining terminal focus reloads config. An invalid edit displays
 an error and leaves the previous config active. Imported

@@ -11,10 +11,13 @@ mod diagnostics;
 mod files;
 mod git;
 mod git_ui;
+mod groups;
 mod hosting;
+mod identity;
 mod keys;
 mod log_colors;
 mod patch;
+mod profiles;
 mod profiling;
 mod rebase;
 mod repository;
@@ -84,6 +87,11 @@ struct Args {
     #[arg(short, long)]
     overview: bool,
 
+    /// Open the identity profiles view: every repository in the home folder
+    /// (also `yaan profiles`)
+    #[arg(long, conflicts_with_all = ["git_dir", "session"])]
+    profiles: bool,
+
     /// Open the selected repository as a terminal multiplexer session
     #[arg(short, long)]
     session: bool,
@@ -101,7 +109,7 @@ struct Args {
     )]
     config: Option<Option<PathBuf>>,
 
-    /// Read comma-separated LazyGit YAML config files in order
+    /// Read comma-separated YAML config files in order
     #[arg(long, value_name = "FILE", value_delimiter = ',', conflicts_with_all = ["use_config_dir", "init_config"])]
     use_config_file: Vec<PathBuf>,
 
@@ -274,11 +282,7 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         print!("{}", config::Config::template());
         return Ok(());
     }
-    let env_config_dir = || {
-        std::env::var_os("CONFIG_DIR")
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
-    };
+    let env_config_dir = config::env_directory;
     if args.print_config_dir {
         let path = match args.use_config_dir.or_else(env_config_dir) {
             Some(dir) => dir,
@@ -321,8 +325,13 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             _ => None,
         })
         .filter(|_| args.path.is_some() || !args.directory.exists());
+    // `yaan profiles` opens the profiles view of the current folder, as
+    // `yaan status` opens a panel.
+    let profiles_alias = args.directory == Path::new("profiles")
+        && (args.path.is_some() || !args.directory.exists());
+    let profiles_view = args.profiles || profiles_alias;
     let target = args.path.as_deref().unwrap_or_else(|| {
-        if panel_alias.is_some() {
+        if panel_alias.is_some() || profiles_alias {
             Path::new(".")
         } else {
             &args.directory
@@ -375,13 +384,15 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         .map(|depth| depth.unwrap_or(config.max_depth));
     let dirty = args.dirty || (config.dirty && args.git_dir.is_none());
     let lookup =
-        (!(args.overview || dirty || recursive.is_some())).then(|| git::worktree(&directory));
+        (!(args.overview || profiles_view || dirty || recursive.is_some()))
+            .then(|| git::worktree(&directory));
     // A missing Git explains a failed lookup better than the lookup does.
     checked_git()?;
     let mut root = lookup.transpose()?.flatten();
     // A workspace holding a single repository opens it directly; the
     // overview only helps when there is something to choose between.
-    if root.is_none() && !args.overview && !args.dirty && args.git_dir.is_none() {
+    if root.is_none() && !args.overview && !profiles_view && !args.dirty && args.git_dir.is_none()
+    {
         let scan = git::Scan {
             recursive,
             max_depth: config.max_depth,
@@ -449,6 +460,10 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         settings::apply_saved();
         // The settings modal (Alt+S), over whatever screen is open.
         let mut settings: Option<settings::Settings> = None;
+        // The profiles view (Alt+P), in place of whatever screen is open.
+        let mut profile_view = profiles_view.then(|| {
+            open_profiles(repository.as_ref(), &config)
+        });
         let mut fetch = None;
         let mut fetch_interval = 0;
         let mut refresh_interval = Duration::ZERO;
@@ -474,6 +489,9 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             if let Some(dashboard) = &mut dashboard {
                 dashboard.tick();
             }
+            if let Some(view) = &mut profile_view {
+                view.tick();
+            }
             if let Some(fetch) = &mut fetch {
                 let result = fetch.tick(repository.as_ref().map(repository::Repository::root));
                 if let Some(repo) = &mut repository {
@@ -486,7 +504,9 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             }
             if !refresh_interval.is_zero() && Instant::now() >= next_refresh {
                 next_refresh = Instant::now() + refresh_interval;
-                if let Some(repository) = &mut repository {
+                if let Some(view) = &mut profile_view {
+                    view.refresh_if_idle();
+                } else if let Some(repository) = &mut repository {
                     repository.refresh_if_idle();
                 } else if let Some(dashboard) = &mut dashboard {
                     dashboard.refresh_if_idle();
@@ -499,7 +519,9 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 && last_draw.is_some_and(|at| at.elapsed() < Duration::from_millis(50));
             if !behind {
                 terminal.draw(|frame| {
-                    if let Some(repository) = &mut repository {
+                    if let Some(view) = &mut profile_view {
+                        view.draw(frame);
+                    } else if let Some(repository) = &mut repository {
                         repository.draw(frame);
                     } else if let Some(dashboard) = &mut dashboard {
                         dashboard.draw(frame);
@@ -511,11 +533,17 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 last_draw = Some(Instant::now());
             }
 
-            let busy = dashboard.as_ref().is_some_and(dashboard::Dashboard::busy);
-            let scanning = repository.is_none()
+            let busy = dashboard.as_ref().is_some_and(dashboard::Dashboard::busy)
+                || profile_view
+                    .as_ref()
+                    .is_some_and(profiles::ProfilesView::busy);
+            let scanning = (repository.is_none()
                 && dashboard
                     .as_ref()
-                    .is_some_and(dashboard::Dashboard::scanning);
+                    .is_some_and(dashboard::Dashboard::scanning))
+                || profile_view
+                    .as_ref()
+                    .is_some_and(profiles::ProfilesView::scanning);
             let logging = repository
                 .as_ref()
                 .is_some_and(repository::Repository::running_command);
@@ -574,7 +602,9 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                     continue;
                 }
                 if matches!(event, Event::FocusGained) {
-                    if let Some(repository) = &mut repository {
+                    if let Some(view) = &mut profile_view {
+                        view.refresh_if_idle();
+                    } else if let Some(repository) = &mut repository {
                         repository.refresh_if_idle();
                     } else if let Some(dashboard) = &mut dashboard {
                         dashboard.refresh_if_idle();
@@ -598,6 +628,51 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 && settings::is_open_key(key)
             {
                 settings = Some(settings::Settings::open());
+                continue;
+            }
+            if let Event::Key(key) = event
+                && key.kind != KeyEventKind::Release
+                && profile_view.is_none()
+            {
+                let typing = repository.as_ref().map_or_else(
+                    || {
+                        dashboard
+                            .as_ref()
+                            .is_some_and(dashboard::Dashboard::editing)
+                    },
+                    repository::Repository::editing,
+                );
+                if profiles::is_open_key(key) || (!typing && profiles::is_option_key(key)) {
+                    profile_view = Some(open_profiles(repository.as_ref(), &config));
+                    continue;
+                }
+            }
+            if let Some(view) = &mut profile_view {
+                let outcome = match event {
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        if control(key, 'c') && !view.busy() {
+                            break;
+                        }
+                        view.handle(key)
+                    }
+                    Event::Paste(text) => {
+                        view.paste(&text);
+                        profiles::Outcome::Stay
+                    }
+                    _ => profiles::Outcome::Stay,
+                };
+                match outcome {
+                    profiles::Outcome::Stay => {}
+                    profiles::Outcome::Quit => break,
+                    profiles::Outcome::Close => {
+                        profile_view = None;
+                        if let Some(repository) = &mut repository {
+                            repository.refresh_if_idle();
+                        } else if let Some(dashboard) = &mut dashboard {
+                            dashboard.refresh_if_idle();
+                        }
+                    }
+                }
                 continue;
             }
             let key = match event {
@@ -689,6 +764,11 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                         dashboard.return_from_tool(result);
                     }
                     dashboard::Action::Quit => break,
+                    dashboard::Action::Group(paths) => {
+                        let mut view = open_profiles(None, &config);
+                        view.group(paths);
+                        profile_view = Some(view);
+                    }
                     dashboard::Action::Stay => {}
                 }
             }
@@ -703,6 +783,18 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
     result?;
     restore?;
     Ok(())
+}
+
+/// The profiles view: every repository under the home folder, with the
+/// open repository selected.
+fn open_profiles(
+    repository: Option<&repository::Repository>,
+    config: &config::Config,
+) -> profiles::ProfilesView {
+    profiles::ProfilesView::new(
+        repository.map(|repository| repository.root().to_owned()),
+        config.jobs,
+    )
 }
 
 fn viewer(config: &config::Config, path: &Path) -> Option<Command> {

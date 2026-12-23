@@ -23,6 +23,8 @@ use crate::{Navigation, config::Config, control, git, repository::ScreenMode};
 pub enum Action {
     Open(PathBuf),
     Run(Command),
+    /// `a`: put these repositories in a group, in the profiles view.
+    Group(Vec<PathBuf>),
     Quit,
     Stay,
 }
@@ -68,6 +70,9 @@ pub struct Dashboard {
     report_nav: Navigation,
     /// The batch waiting for y, after Ctrl+S or Ctrl+B.
     confirm: Option<git::Batch>,
+    /// `a`: the listed repositories, waiting for `y` before they go to a
+    /// group.
+    confirm_group: Option<Vec<PathBuf>>,
     notice: Option<String>,
     /// The repository rows and preview drawn in the last frame.
     rows_area: Rect,
@@ -151,6 +156,7 @@ impl Dashboard {
             report: None,
             report_nav: Navigation::default(),
             confirm: None,
+            confirm_group: None,
             notice: None,
             rows_area: Rect::default(),
             preview_area: Rect::default(),
@@ -515,7 +521,11 @@ impl Dashboard {
     /// click selects a repository, and clicking the selected one returns
     /// Enter to open it.
     pub fn mouse(&mut self, event: MouseEvent) -> Option<KeyEvent> {
-        if self.report.is_some() || self.confirm.is_some() || self.busy() {
+        if self.report.is_some()
+            || self.confirm.is_some()
+            || self.confirm_group.is_some()
+            || self.busy()
+        {
             return None;
         }
         let position = Position::new(event.column, event.row);
@@ -819,6 +829,15 @@ impl Dashboard {
         if self.busy() {
             return Action::Stay;
         }
+        if let Some(listed) = self.confirm_group.take() {
+            if crate::typed_character(key) == Some('y') {
+                return Action::Group(listed);
+            }
+            if !(matches!(key.code, KeyCode::Esc) || crate::typed_character(key) == Some('n')) {
+                self.confirm_group = Some(listed);
+            }
+            return Action::Stay;
+        }
         if let Some(mode) = self.confirm {
             if matches!(key.code, KeyCode::Esc) || crate::typed_character(key) == Some('n') {
                 self.confirm = None;
@@ -919,6 +938,19 @@ impl Dashboard {
             let selected = self.selected().map(|repo| repo.path.clone());
             self.dirty = !self.dirty;
             self.filter(selected);
+            return Action::Stay;
+        }
+        if !self.searching && crate::typed_character(key) == Some('a') {
+            let listed: Vec<PathBuf> = self
+                .visible
+                .iter()
+                .map(|&index| self.repos[index].path.clone())
+                .collect();
+            if listed.is_empty() {
+                self.notice = Some("No repositories listed".into());
+                return Action::Stay;
+            }
+            self.confirm_group = Some(listed);
             return Action::Stay;
         }
         if !self.searching && crate::typed_character(key) == Some('c') {
@@ -1218,6 +1250,7 @@ impl Dashboard {
                 "/ search",
                 "c conflicts",
                 "^D dirty",
+                "a group all",
                 "+/_ size",
             ]
         };
@@ -1270,9 +1303,54 @@ impl Dashboard {
         }
         frame.render_widget(Paragraph::new(lines), footer);
         self.draw_confirm(frame);
+        self.draw_confirm_group(frame);
     }
 
     /// The Ctrl+S / Ctrl+B confirmation, centered over the list.
+    /// The `a` confirmation, centered over the list.
+    fn draw_confirm_group(&self, frame: &mut Frame) {
+        let Some(listed) = &self.confirm_group else {
+            return;
+        };
+        let scope = if self.query.is_empty() && !self.dirty && !self.attention {
+            "every repository in this workspace".to_owned()
+        } else {
+            "the repositories the list shows (search and filters apply)".to_owned()
+        };
+        let body = format!(
+            "Put {} in a group? That is {scope}.\n\nNext you pick the group or make a new one. Each repository leaves any other group, and when the group has a profile, it is set in each of them.",
+            if listed.len() == 1 {
+                "1 repository".to_owned()
+            } else {
+                format!("{} repositories", listed.len())
+            }
+        );
+        let area = frame.area();
+        let width = area.width.saturating_sub(4).min(72);
+        let inner = usize::from(width.saturating_sub(2).max(1));
+        let rows: usize = body
+            .lines()
+            .map(|line| line.chars().count().div_ceil(inner).max(1))
+            .sum();
+        let height = u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(3);
+        let popup = crate::actions::centered(area, width, height);
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(body)
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .block(
+                    Block::bordered()
+                        .border_type(BorderType::Rounded)
+                        .title(Line::styled(
+                            " Group repositories ",
+                            Style::new().add_modifier(Modifier::BOLD),
+                        ))
+                        .title_bottom(Line::styled(" y continue · Esc cancel ", Color::DarkGray)),
+                ),
+            popup,
+        );
+    }
+
     fn draw_confirm(&self, frame: &mut Frame) {
         let Some(batch) = self.confirm else { return };
         let mode = self.scan.recursive.map_or_else(

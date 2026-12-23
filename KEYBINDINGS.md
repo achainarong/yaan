@@ -12,6 +12,7 @@ Any window, unless a popup or a text field has the keys.
 | Key | Action |
 |---|---|
 | `?` | This list |
+| `Alt+P, Option+P` | Identity profiles: switch any repository on this computer between Git identities |
 | `Alt+1 … Alt+5` | Jump to window 1 status, 2 files, 3 branches, 4 commits, 5 stash (Option+digit on macOS) |
 | `← / →` | Previous / next window |
 | `Tab / Shift+Tab` | Next / previous list or right pane (full screen: list ⇄ right pane) |
@@ -262,8 +263,10 @@ The overview of several repositories.
 | `h, ←` | Back to the list (Ctrl+W c closes the changes) |
 | `Shift+Tab` | Step back: diff → files → the list |
 | `Ctrl+D` | Only dirty repositories |
+| `a` | Put every listed repository in a group (new or existing), for identity profiles |
 | `c` | Only repositories with conflicts or a stopped merge or rebase (they sort first, marked red) |
 | `W` | Wrap long diff lines in the changes view |
+| `Alt+P, Option+P` | Identity profiles: switch the name, email and SSH key of repositories |
 | `Ctrl+R` | Rescan |
 | `Ctrl+E` | Open in the editor |
 | `Ctrl+G` | Open the remote in the browser |
@@ -274,4 +277,32 @@ The overview of several repositories.
 | `Ctrl+S` | Sync every repository |
 | `Ctrl+B` | Fast-forward main/master from origin in every repository, stashing local changes |
 | `Alt+S, Option+S` | Settings: app and syntax themes, shown as you move over them |
+| `q` | Quit |
+
+## Profiles
+
+Alt+P (Option+P) anywhere, or yaan profiles: every repository in your home folder.
+
+| Key | Action |
+|---|---|
+| `?` | These keys (a shows all) |
+| `Tab, h / l, ←/→` | Switch between the profiles and the repositories |
+| `Ctrl+W h / l / w` | Switch panes as in Vim |
+| `n` | New profile: name, email, SSH key, signing key |
+| `e or Enter` | Edit the selected profile (in the profiles list) |
+| `d` | Delete the selected profile; repositories keep their settings |
+| `Enter` | Pick a profile for the selected repository, the marked ones, or a group (None removes it) |
+| `Space` | Mark a repository (on a group: all its repositories) |
+| `Esc` | Unmark all, then clear the search, then back |
+| `g` | Put the marked repositories (or the selected one) in a group, or a new group |
+| `x` | Take the marked repositories (or the selected one) out of their group |
+| `N` | Show or hide repositories inside another repository, such as plugins (grouped ones always show) |
+| `z` | Fold or unfold the selected group (or the selected repository's group) |
+| `- / =` | Fold every group / unfold every group |
+| `r / d` | On a group: rename it / delete it (its repositories keep their settings) |
+| `a, then y` | In the picker: apply to every repository the list shows |
+| `/ or i` | Search repositories by path, profile, email or name |
+| `f` | Show each repository's path instead of its folder name, and back |
+| `Ctrl+O` | In the form's SSH key: choose a key file from ~/.ssh |
+| `Ctrl+R` | Reload profiles.yml and search the home folder again |
 | `q` | Quit |

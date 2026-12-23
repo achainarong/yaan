@@ -6264,17 +6264,14 @@ impl Repository {
         true
     }
 
-    /// The config file `e` and `o` open: the first that exists of yaan's
-    /// own file and LazyGit's, else yaan's.
+    /// The config file `e` and `o` open: yaan's YAML file, or its older
+    /// native file when only that exists.
     fn config_file(&self) -> Option<PathBuf> {
-        let native = Config::path().ok();
-        let lazygit = dirs_lazygit();
-        native
-            .iter()
-            .chain(&lazygit)
-            .find(|path| path.is_file())
-            .cloned()
-            .or(native)
+        let yaml = Config::yaml_path().ok()?;
+        match Config::path() {
+            Ok(native) if !yaml.is_file() && native.is_file() => Some(native),
+            _ => Some(yaml),
+        }
     }
 
     fn open_recent(&mut self) {
@@ -6431,20 +6428,6 @@ impl Repository {
             Err(error) => format!("{script}: {error}").into(),
         }
     }
-}
-
-fn dirs_lazygit() -> Vec<PathBuf> {
-    let base = match env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => match env::var_os("HOME") {
-            Some(home) if cfg!(target_os = "macos") => {
-                PathBuf::from(home).join("Library/Application Support")
-            }
-            Some(home) => PathBuf::from(home).join(".config"),
-            None => return Vec::new(),
-        },
-    };
-    vec![base.join("lazygit/config.yml")]
 }
 
 /// The recent repositories popup, centered over `area`.

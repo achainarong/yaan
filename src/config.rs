@@ -281,7 +281,7 @@ impl Source {
             Self::File(path) => Config::load(Some(path)),
             Self::Layers(paths) => Config::load_layers(paths),
             Self::Directory(dir) => {
-                for path in [dir.join("config"), dir.join("config.yml")] {
+                for path in [dir.join("config.yml"), dir.join("config")] {
                     match Config::read(&path) {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         result => return result,
@@ -292,40 +292,41 @@ impl Source {
         }
     }
 
+    /// yaan's own variables only: `YAAN_CONFIG_FILE` (comma-separated YAML
+    /// files, read in order) and `YAAN_CONFIG_DIR`.
     pub fn from_environment() -> Self {
-        if let Ok(value) = env::var("LG_CONFIG_FILE")
+        if let Ok(value) = env::var("YAAN_CONFIG_FILE")
             && !value.is_empty()
         {
             return Self::Layers(value.split(',').map(PathBuf::from).collect());
         }
-        if let Some(dir) = env::var_os("CONFIG_DIR").filter(|dir| !dir.is_empty()) {
-            return Self::Directory(dir.into());
+        if let Some(dir) = env_directory() {
+            return Self::Directory(dir);
         }
         Self::Default
     }
 }
 
-fn lazygit_candidates() -> io::Result<Vec<PathBuf>> {
-    let local = match env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        Some(dir) => dir.into(),
-        None if cfg!(target_os = "macos") => home()?.join("Library/Application Support"),
-        None => config_root()?,
-    };
-    let mut roots = vec![local];
-    if let Some(dirs) = env::var_os("XDG_CONFIG_DIRS").filter(|value| !value.is_empty()) {
-        roots.extend(env::split_paths(&dirs).filter(|path| path.is_absolute()));
-    } else if !cfg!(target_os = "macos") {
-        roots.push(PathBuf::from("/etc/xdg"));
-    }
-    Ok(["jesseduffield/lazygit/config.yml", "lazygit/config.yml"]
-        .into_iter()
-        .flat_map(|file| roots.iter().map(move |dir| dir.join(file)))
-        .collect())
+/// `YAAN_CONFIG_DIR`, when set.
+pub fn env_directory() -> Option<PathBuf> {
+    env::var_os("YAAN_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
 }
 
 impl Config {
+    /// yaan's config directory: `YAAN_CONFIG_DIR`, else `yaan` in the XDG
+    /// config directory (`~/.config/yaan`).
     pub fn directory() -> io::Result<PathBuf> {
-        Ok(config_root()?.join("yaan"))
+        match env_directory() {
+            Some(dir) => Ok(dir),
+            None => Ok(config_root()?.join("yaan")),
+        }
+    }
+
+    /// The YAML config file, read before the older native `config`.
+    pub fn yaml_path() -> io::Result<PathBuf> {
+        Ok(Self::directory()?.join("config.yml"))
     }
 
     pub fn path() -> io::Result<PathBuf> {
@@ -339,6 +340,10 @@ impl Config {
     pub fn load(explicit: Option<&Path>) -> io::Result<Self> {
         if let Some(path) = explicit {
             return Self::read(path);
+        }
+        match Self::read(&Self::yaml_path()?) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            result => return result,
         }
         let directory = config_root()?;
         let mut candidates = vec![
@@ -361,12 +366,6 @@ impl Config {
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(io::Error::other(format!("{}: {error}", path.display()))),
-            }
-        }
-        for path in lazygit_candidates()? {
-            match Self::read(&path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                result => return result,
             }
         }
         Ok(Self::default())
@@ -415,8 +414,8 @@ impl Config {
         let paths = parents
             .into_iter()
             .rev()
-            .map(|parent| parent.join(".lazygit.yml"))
-            .chain(std::iter::once(git_dir.join("lazygit.yml")));
+            .map(|parent| parent.join(".yaan.yml"))
+            .chain(std::iter::once(git_dir.join("yaan.yml")));
         let mut yaml = self
             .yaml
             .clone()

@@ -21,6 +21,9 @@ const SHELL_HISTORY: usize = 1000;
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct State {
     pub recent_repos: Vec<PathBuf>,
+    /// Every repository the profiles view last found on this computer, so
+    /// it lists them at once while it searches again.
+    pub known_repos: Vec<PathBuf>,
     pub shell_history: Vec<String>,
     pub ignore_whitespace: Option<bool>,
     pub diff_context: Option<u32>,
@@ -85,6 +88,10 @@ impl State {
                 .into_iter()
                 .map(PathBuf::from)
                 .collect(),
+            known_repos: strings(&value["knownRepos"])
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
             shell_history: strings(&value["shellHistory"]),
             ignore_whitespace: value["ignoreWhitespaceInDiffView"].as_bool(),
             diff_context: value["diffContextSize"]
@@ -138,6 +145,17 @@ impl State {
                     .collect(),
             ),
         );
+        if !self.known_repos.is_empty() {
+            root.insert(
+                "knownRepos".into(),
+                list(
+                    self.known_repos
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect(),
+                ),
+            );
+        }
         root.insert("shellHistory".into(), list(self.shell_history.clone()));
         if let Some(ignore) = self.ignore_whitespace {
             root.insert("ignoreWhitespaceInDiffView".into(), ignore.into());

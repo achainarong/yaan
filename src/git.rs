@@ -1341,10 +1341,20 @@ fn for_repos<T: Send>(
 ) -> Vec<(PathBuf, T)> {
     let mut paths = discover(path, scan.recursive, scan.max_depth, issues);
     paths.sort_unstable();
+    parallel(paths, scan.jobs, operation)
+}
+
+/// Run `operation` on every path with up to `jobs` threads, keeping the
+/// order of `paths`.
+fn parallel<T: Send>(
+    paths: Vec<PathBuf>,
+    jobs: usize,
+    operation: impl Fn(&Path) -> T + Sync,
+) -> Vec<(PathBuf, T)> {
     // Workers take the next repository as they finish one, so a slow
     // repository does not hold up a fixed share of the others.
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let workers = scan.jobs.max(1).min(paths.len().max(1));
+    let workers = jobs.max(1).min(paths.len().max(1));
     let mut results = thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -1394,6 +1404,183 @@ pub fn scan(path: &Path, scan: Scan) -> (Vec<Summary>, Vec<String>) {
             .then_with(|| left.path.cmp(&right.path))
     });
     (summaries, issues)
+}
+
+/// Folders never searched for repositories, by name, on macOS and Linux:
+/// caches, package and plugin stores, toolchains, editor servers, build
+/// output, and app data with many files inside.
+const NEVER_SEARCHED: &[&str] = &[
+    ".Trash",
+    ".android",
+    ".asdf",
+    ".bun",
+    ".cache",
+    ".cargo",
+    ".cocoapods",
+    ".colima",
+    ".conda",
+    ".cursor-server",
+    ".deno",
+    ".docker",
+    ".dotnet",
+    ".gem",
+    ".ghcup",
+    ".gradle",
+    ".julia",
+    ".m2",
+    ".mozilla",
+    ".npm",
+    ".nuget",
+    ".nvm",
+    ".opam",
+    ".orbstack",
+    ".pnpm-store",
+    ".pyenv",
+    ".rustup",
+    ".sdkman",
+    ".stack",
+    ".steam",
+    ".venv",
+    ".vscode-server",
+    ".wine",
+    ".yarn",
+    "DerivedData",
+    "Pods",
+    "__pycache__",
+    "node_modules",
+    "target",
+    "venv",
+];
+
+/// Folders directly in the home folder that are never searched: app data
+/// on macOS, Snap, Flatpak and Conda installs on Linux, and stores of
+/// tools' own clones.
+const NEVER_SEARCHED_IN_HOME: &[&str] = &[
+    "Library",
+    "Applications",
+    ".local/share",
+    ".var",
+    "snap",
+    "anaconda3",
+    "miniconda3",
+    "go/pkg",
+];
+
+/// Search `home` for repositories, `max_depth` folders deep, skipping
+/// caches and tool stores (`NEVER_SEARCHED`, `NEVER_SEARCHED_IN_HOME`),
+/// app bundles, and other filesystems mounted inside it (network shares,
+/// sshfs, cloud drives), which are slow to read. Each level of folders is
+/// read by up to `jobs` threads; `folders` counts the folders read, for
+/// progress. Repositories inside repositories (worktrees, nested clones)
+/// are found too.
+pub fn find_repositories(
+    home: &Path,
+    max_depth: usize,
+    jobs: usize,
+    folders: &std::sync::atomic::AtomicUsize,
+) -> Vec<PathBuf> {
+    let skipped_paths: Vec<PathBuf> = NEVER_SEARCHED_IN_HOME
+        .iter()
+        .map(|path| home.join(path))
+        .collect();
+    let device = device(home);
+    let mut repos = Vec::new();
+    let mut level = vec![home.to_owned()];
+    for depth in 0..=max_depth {
+        if level.is_empty() {
+            break;
+        }
+        let deeper = depth < max_depth;
+        let read = parallel(std::mem::take(&mut level), jobs, |directory| {
+            folders.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut children = Vec::new();
+            if deeper && let Ok(entries) = fs::read_dir(directory) {
+                for entry in entries.flatten() {
+                    // Symbolic links are not followed, so nothing is visited
+                    // twice.
+                    if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                        continue;
+                    }
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let bundle = [".app", ".photoslibrary", ".musiclibrary", ".xcarchive"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix));
+                    if name == ".git" || bundle || NEVER_SEARCHED.contains(&name.as_ref()) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if skipped_paths.contains(&path) {
+                        continue;
+                    }
+                    // Another filesystem mounted here: a network share,
+                    // sshfs or a cloud drive, slow to read.
+                    let here = entry.metadata().ok().as_ref().and_then(file_device);
+                    if device.is_some() && here != device {
+                        continue;
+                    }
+                    children.push(path);
+                }
+            }
+            (marker(directory) && !linked_worktree(directory), children)
+        });
+        for (directory, (repository, children)) in read {
+            if repository {
+                repos.push(directory);
+            }
+            level.extend(children);
+        }
+    }
+    repos.sort_unstable();
+    repos
+}
+
+/// Whether `path` is a linked worktree (made by `git worktree add`): its
+/// `.git` is a file naming a folder in the main repository's `worktrees`.
+/// It shares that repository's local configuration, so the profiles view
+/// lists the main repository only.
+fn linked_worktree(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path.join(".git")) else {
+        return false;
+    };
+    text.trim()
+        .strip_prefix("gitdir:")
+        .map(|gitdir| Path::new(gitdir.trim()))
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "worktrees")
+}
+
+/// The filesystem a folder is on, where the platform tells.
+fn device(path: &Path) -> Option<u64> {
+    file_device(&fs::metadata(path).ok()?)
+}
+
+#[cfg(unix)]
+fn file_device(metadata: &fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.dev())
+}
+
+#[cfg(not(unix))]
+fn file_device(_: &fs::Metadata) -> Option<u64> {
+    None
+}
+
+/// The identity Git uses in each repository, with up to `jobs` at once.
+pub fn identities_of(
+    paths: Vec<PathBuf>,
+    jobs: usize,
+) -> (Vec<(PathBuf, crate::identity::Identity)>, Vec<String>) {
+    let mut found = Vec::new();
+    let mut issues = Vec::new();
+    for (repo, result) in parallel(paths, jobs, crate::identity::read) {
+        match result {
+            Ok(identity) => found.push((repo, identity)),
+            Err(error) => issues.push(format!("{}: {error}", repo.display())),
+        }
+    }
+    (found, issues)
 }
 
 /// What a workspace batch does in each repository.
@@ -2603,6 +2790,64 @@ mod tests {
     }
 
     #[test]
+    fn finds_repositories_everywhere_but_in_caches_and_tool_stores() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        for repo in [
+            "work/app",
+            "work/app/nested",
+            "deep/a/b/c/d/project",
+            ".mate/companions/example",
+            "work/app/node_modules/dependency",
+            "Library/Caches/clone",
+            ".local/share/nvim/lazy/plugin",
+            "snap/tool/clone",
+            ".var/app/clone",
+            ".cache/clone",
+            "Example.app/Contents/clone",
+            "too/deep/a/b/c/d/e/f/g/h/project",
+        ] {
+            fs::create_dir_all(home.join(repo).join(".git")).unwrap();
+        }
+        // A linked worktree shares its main repository's configuration; a
+        // submodule-style `.git` file is a repository of its own.
+        fs::create_dir_all(home.join("work/app-feature")).unwrap();
+        fs::write(
+            home.join("work/app-feature/.git"),
+            format!(
+                "gitdir: {}\n",
+                home.join("work/app/.git/worktrees/app-feature").display()
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(home.join("work/module")).unwrap();
+        fs::write(
+            home.join("work/module/.git"),
+            "gitdir: ../app/.git/modules/module\n",
+        )
+        .unwrap();
+        fs::create_dir_all(home.join("linked")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(home.join("work"), home.join("linked/work")).unwrap();
+        let folders = std::sync::atomic::AtomicUsize::new(0);
+        let found: Vec<_> = find_repositories(home, 8, 4, &folders)
+            .into_iter()
+            .map(|path| path.strip_prefix(home).unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ".mate/companions/example",
+                "deep/a/b/c/d/project",
+                "work/app",
+                "work/app/nested",
+                "work/module"
+            ]
+        );
+        assert!(folders.load(std::sync::atomic::Ordering::Relaxed) > 10);
+    }
+
+    #[test]
     fn scans_at_the_legacy_depth_and_sorts_diverged_worktrees_first() {
         let scan = |path, recursive| {
             super::scan(
@@ -2810,3 +3055,5 @@ mod tests {
         assert!(remote_web_url("file:///private/project").is_none());
     }
 }
+
+
