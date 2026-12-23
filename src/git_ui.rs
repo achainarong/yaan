@@ -1826,6 +1826,13 @@ pub(crate) fn load(
                 path,
                 [
                     "for-each-ref",
+                    // Tags newest first, as LazyGit lists them; branches by
+                    // name.
+                    if view == View::Tags {
+                        "--sort=-creatordate"
+                    } else {
+                        "--sort=refname"
+                    },
                     "--format=%(HEAD)%09%(refname)%09%(symref)%09%(upstream:short)%09%(upstream:track,nobracket)%09%(subject)",
                     namespace[0],
                     namespace[1],
@@ -2438,6 +2445,33 @@ mod tests {
         let names = |items: Vec<Item>| items.into_iter().map(|item| item.name).collect::<Vec<_>>();
         let branches = load(repo, View::Branches, None, 0, &Config::default(), None, &[]).unwrap();
         assert_eq!(names(branches), ["zulu", "alpha", "main"]);
+    }
+
+    #[test]
+    fn tags_list_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let run = |args: &[&str], date: &str| {
+            let output = git::command(repo)
+                .args(args)
+                .env("GIT_COMMITTER_DATE", date)
+                .env("GIT_AUTHOR_DATE", date)
+                .output()
+                .unwrap();
+            git::checked(output).unwrap();
+        };
+        let old = "2026-01-01T10:00:00Z";
+        run(&["init", "--initial-branch=main"], old);
+        run(&["config", "user.name", "Yaan Test"], old);
+        run(&["config", "user.email", "test@example.invalid"], old);
+        run(&["commit", "--allow-empty", "-m", "a"], old);
+        // Names sort the other way round, so only the dates order them.
+        run(&["tag", "-a", "v0.10.0", "-m", "newest"], "2026-03-01T10:00:00Z");
+        run(&["tag", "-a", "v0.9.0", "-m", "middle"], "2026-02-01T10:00:00Z");
+        run(&["tag", "v0.1.0"], old);
+        let tags = load(repo, View::Tags, None, 0, &Config::default(), None, &[]).unwrap();
+        let names: Vec<_> = tags.into_iter().map(|item| item.name).collect();
+        assert_eq!(names, ["v0.10.0", "v0.9.0", "v0.1.0"]);
     }
 
     #[test]
