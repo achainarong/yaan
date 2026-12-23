@@ -297,7 +297,10 @@ Alt+P (Option+P) anywhere, or yaan profiles: every repository in your home folde
 | `g` | Put the marked repositories (or the selected one) in a group, or a new group |
 | `x` | Take the marked repositories (or the selected one) out of their group |
 | `N` | Show or hide repositories inside another repository, such as plugins (grouped ones always show) |
-| `z` | Fold or unfold the selected group (or the selected repository's group) |
+| `Ctrl+J / Ctrl+K` | Move the selected group (or the selected repository's group) down / up; the order is saved |
+| `+ / _` | Give the repositories more room (profiles pane narrower, then hidden) / less |
+| `o` | Open the selected group (or the selected repository's group) as a workspace |
+| `z` | Fold or unfold the selected group, "No group" too (or the selected repository's group) |
 | `- / =` | Fold every group / unfold every group |
 | `r / d` | On a group: rename it / delete it (its repositories keep their settings) |
 | `a, then y` | In the picker: apply to every repository the list shows |

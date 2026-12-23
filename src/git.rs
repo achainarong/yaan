@@ -1333,14 +1333,35 @@ pub struct Scan {
     pub jobs: usize,
 }
 
+/// Run `operation` on the repositories under `path`, or on `listed` (a
+/// repository group) when given; a listed folder that is no repository any
+/// more becomes an issue.
 fn for_repos<T: Send>(
     path: &Path,
     scan: Scan,
+    listed: Option<&[PathBuf]>,
     issues: &mut Vec<String>,
     operation: impl Fn(&Path) -> T + Sync,
 ) -> Vec<(PathBuf, T)> {
-    let mut paths = discover(path, scan.recursive, scan.max_depth, issues);
+    let mut paths = match listed {
+        Some(listed) => listed
+            .iter()
+            .filter(|repo| {
+                let found = marker(repo);
+                if !found {
+                    issues.push(format!(
+                        "{}: not a Git repository (moved or deleted?)",
+                        repo.display()
+                    ));
+                }
+                found
+            })
+            .cloned()
+            .collect(),
+        None => discover(path, scan.recursive, scan.max_depth, issues),
+    };
     paths.sort_unstable();
+    paths.dedup();
     parallel(paths, scan.jobs, operation)
 }
 
@@ -1384,8 +1405,13 @@ fn parallel<T: Send>(
 }
 
 pub fn scan(path: &Path, scan: Scan) -> (Vec<Summary>, Vec<String>) {
+    scan_in(path, scan, None)
+}
+
+/// [`scan`], or with `listed` the repositories of a group instead.
+pub fn scan_in(path: &Path, scan: Scan, listed: Option<&[PathBuf]>) -> (Vec<Summary>, Vec<String>) {
     let mut issues = Vec::new();
-    let results = for_repos(path, scan, &mut issues, Summary::read);
+    let results = for_repos(path, scan, listed, &mut issues, Summary::read);
     let mut summaries = Vec::new();
     for (path, result) in results {
         match result {
@@ -1594,10 +1620,22 @@ pub enum Batch {
     Main,
 }
 
-pub fn batch(path: &Path, scan: Scan, mode: Batch, main_branches: &[String]) -> Vec<String> {
+#[cfg(test)]
+fn batch(path: &Path, scan: Scan, mode: Batch, main_branches: &[String]) -> Vec<String> {
+    batch_in(path, scan, None, mode, main_branches)
+}
+
+/// [`batch`], or with `listed` on the repositories of a group instead.
+pub fn batch_in(
+    path: &Path,
+    scan: Scan,
+    listed: Option<&[PathBuf]>,
+    mode: Batch,
+    main_branches: &[String],
+) -> Vec<String> {
     let mut issues = Vec::new();
     let locks = Mutex::new(HashMap::new());
-    let results = for_repos(path, scan, &mut issues, |repo| {
+    let results = for_repos(path, scan, listed, &mut issues, |repo| {
         let common = output(
             repo,
             ["rev-parse", "--path-format=absolute", "--git-common-dir"],

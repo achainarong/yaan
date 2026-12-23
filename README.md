@@ -109,6 +109,7 @@ selected repository; in the picker, `a` then `y` applies it to every repository 
 pick a group. `None` removes the identity again, so the global settings apply.
 
 Space marks repositories (`●`); Enter then sets one profile in all marked ones, and Esc unmarks them.
+`+` gives the repositories more room: the profiles pane gets narrower, then hidden; `_` brings it back.
 
 Groups keep repositories that belong together, such as all repositories of one project. `g` puts the marked repositories
 (or the selected one) in a group, an existing one or a new one; a repository is in one group at most. In the workspace,
@@ -116,10 +117,17 @@ Groups keep repositories that belong together, such as all repositories of one p
 its members below, then the repositories in no group. Enter on a group's header sets the group's profile in every
 member. A member you set to another profile is an exception: it keeps its own profile when the group's profile changes,
 and shows `*` after its profile (a member that differs from its group without being an exception shows `≠`). Setting it
-back to the group's profile ends the exception. `z` folds a group to its header row and unfolds it again (a search shows
-the matching members of folded groups); `-` folds every group and `=` unfolds them all. On a header, Space marks all
-members, `r` renames the group and `d` deletes it; `x` takes the marked repositories (or the selected one) out of their
-group. Repositories keep their settings when they leave a group or the group is deleted.
+back to the group's profile ends the exception. `z` folds a group, or "No group", to its header row and unfolds it again
+(a search shows the matching repositories of folded groups); `-` folds every group and `=` unfolds them all. On a
+header, Space marks all members, `r` renames the group and `d` deletes it; `x` takes the marked repositories (or the
+selected one) out of their group. Repositories keep their settings when they leave a group or the group is deleted.
+
+`o` opens a group as a workspace: the workspace screen with only the group's repositories, wherever they are, so
+fetch, sync and the other workspace keys work on the group. `yaan --group <name>` starts yaan in it (the name
+ignores case).
+
+Groups are listed in the order of `groups.yml`. Ctrl+J and Ctrl+K move the selected group (or the selected
+repository's group) down and up, and the new order is saved.
 
 Profiles are saved in `profiles.yml` in yaan's config directory (`~/.config/yaan/profiles.yml`):
 

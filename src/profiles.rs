@@ -30,6 +30,7 @@ use crate::{
     Navigation, control, git,
     groups::{self, Group},
     identity::{self, Identity, Match, Profile, Setting},
+    repository::ScreenMode,
     typed_character,
 };
 
@@ -38,6 +39,8 @@ pub enum Outcome {
     /// Back to the screen it was opened from.
     Close,
     Quit,
+    /// `o`: open a group as a workspace, by name, with its repositories.
+    OpenGroup(String, Vec<PathBuf>),
 }
 
 /// Alt+P opens the view from any screen.
@@ -274,6 +277,12 @@ pub struct ProfilesView {
     /// them or they are in a group.
     nested: HashSet<PathBuf>,
     show_nested: bool,
+    /// `+`/`_`: how much room the repositories get.
+    screen: ScreenMode,
+    /// The "No group" header is folded; kept in the state file.
+    ungrouped_collapsed: bool,
+    /// How many listed repositories are in no group, folded or not.
+    ungrouped: usize,
     rows: Vec<Row>,
     query: String,
     searching: bool,
@@ -338,6 +347,9 @@ impl ProfilesView {
             marked: BTreeSet::new(),
             nested: HashSet::new(),
             show_nested: false,
+            screen: ScreenMode::Normal,
+            ungrouped_collapsed: remember && crate::state::State::load().ungrouped_collapsed,
+            ungrouped: 0,
             rows: Vec::new(),
             query: String::new(),
             searching: false,
@@ -645,12 +657,11 @@ impl ProfilesView {
             .enumerate()
             .map(|(index, (path, _))| (path.as_path(), index))
             .collect();
-        let mut order: Vec<usize> = (0..self.groups.len()).collect();
-        order.sort_by_cached_key(|&group| self.groups[group].name.to_lowercase());
         let mut rows = Vec::new();
         let mut grouped = vec![false; self.repos.len()];
-        for group in order {
-            let mut members: Vec<usize> = self.groups[group]
+        // Groups in file order, which Ctrl+J/Ctrl+K change.
+        for (group, each) in self.groups.iter().enumerate() {
+            let mut members: Vec<usize> = each
                 .repos
                 .iter()
                 .filter_map(|repo| index_of.get(repo.as_path()).copied())
@@ -663,7 +674,7 @@ impl ProfilesView {
             if query.is_empty() {
                 rows.push(Row::Group(group));
                 // A search shows the matching members of folded groups too.
-                if !self.groups[group].collapsed {
+                if !each.collapsed {
                     rows.extend(members.into_iter().map(Row::Repo));
                 }
             } else if !members.is_empty() {
@@ -674,10 +685,16 @@ impl ProfilesView {
         let rest: Vec<usize> = (0..self.repos.len())
             .filter(|&index| !grouped[index] && matching[index])
             .collect();
+        self.ungrouped = rest.len();
         if !self.groups.is_empty() && !rest.is_empty() {
             rows.push(Row::Ungrouped);
+            // A search shows the matching repositories even when folded.
+            if !self.ungrouped_collapsed || !query.is_empty() {
+                rows.extend(rest.into_iter().map(Row::Repo));
+            }
+        } else {
+            rows.extend(rest.into_iter().map(Row::Repo));
         }
-        rows.extend(rest.into_iter().map(Row::Repo));
         self.rows = rows;
         let index = selected
             .and_then(|path| {
@@ -795,8 +812,18 @@ impl ProfilesView {
             }
             _ => {}
         }
+        if let Some(ch @ ('+' | '_')) = typed_character(key) {
+            self.screen = self.screen.step(ch == '+');
+            if self.screen == ScreenMode::Full {
+                self.focus = Focus::Repos;
+            }
+            return Outcome::Stay;
+        }
         match self.focus {
             Focus::Profiles => self.handle_profiles(key),
+            Focus::Repos if control(key, 'j') => self.move_group(1),
+            Focus::Repos if control(key, 'k') => self.move_group(-1),
+            Focus::Repos if typed_character(key) == Some('o') => return self.open_group(),
             Focus::Repos => self.handle_repos(key),
         }
         Outcome::Stay
@@ -868,8 +895,6 @@ impl ProfilesView {
                 if !self.marked.remove(&path) {
                     self.marked.insert(path);
                 }
-                let next = self.repo_nav.state.selected().unwrap_or_default() + 1;
-                self.repo_nav.select(next, self.rows.len());
             }
             (_, Some(' '), Some(Row::Group(group))) => {
                 let members: Vec<PathBuf> = self.groups[group]
@@ -922,51 +947,109 @@ impl ProfilesView {
         }
     }
 
-    /// `z`: fold or unfold the selected group, or the selected
-    /// repository's group; the group's header stays selected.
-    fn fold(&mut self) {
-        let Some(group) = self.selected_group() else {
+    /// Ctrl+J/Ctrl+K: move the selected group (or the selected repository's
+    /// group) one place down or up; `groups.yml` keeps the order.
+    fn move_group(&mut self, step: isize) {
+        let Some(Row::Group(group)) = self.selected_header() else {
             return;
         };
-        self.groups[group].collapsed = !self.groups[group].collapsed;
+        let Some(target) = group
+            .checked_add_signed(step)
+            .filter(|target| *target < self.groups.len())
+        else {
+            return;
+        };
+        if !self.groups_writable() {
+            return;
+        }
+        self.groups.swap(group, target);
         self.save_groups();
-        self.refold(Some(group));
+        // Indexes changed: follow the moved group by its new index.
+        self.refold(Some(Row::Group(target)));
     }
 
-    /// `-` folds every group, `=` unfolds every group.
+    /// `o`: the selected group, or the selected repository's group, as a
+    /// workspace.
+    fn open_group(&mut self) -> Outcome {
+        let Some(Row::Group(group)) = self.selected_header() else {
+            self.notice = Some("Select a group, or a repository in one, to open it".into());
+            return Outcome::Stay;
+        };
+        let group = &self.groups[group];
+        let repos: Vec<PathBuf> = group
+            .repos
+            .iter()
+            .filter(|repo| repo.join(".git").exists())
+            .cloned()
+            .collect();
+        if repos.is_empty() {
+            self.notice = Some(format!("Group {} has no repositories", group.name));
+            return Outcome::Stay;
+        }
+        Outcome::OpenGroup(group.name.clone(), repos)
+    }
+
+    /// `z`: fold or unfold the selected group, or the selected
+    /// repository's group ("No group" included); its header stays
+    /// selected.
+    fn fold(&mut self) {
+        match self.selected_header() {
+            Some(Row::Group(group)) => {
+                self.groups[group].collapsed = !self.groups[group].collapsed;
+                self.save_groups();
+            }
+            Some(Row::Ungrouped) => self.fold_ungrouped(!self.ungrouped_collapsed),
+            _ => return,
+        }
+        self.refold(self.selected_header());
+    }
+
+    /// `-` folds every group, `=` unfolds every group, "No group" included.
     fn fold_all(&mut self, collapsed: bool) {
         if self.groups.is_empty() {
             return;
         }
-        let group = self.selected_group();
+        let header = self.selected_header();
         for each in &mut self.groups {
             each.collapsed = collapsed;
         }
         self.save_groups();
+        self.fold_ungrouped(collapsed);
         if collapsed {
-            self.refold(group);
+            self.refold(header);
         } else {
             self.regroup();
         }
     }
 
-    /// The selected group, or the selected repository's group.
-    fn selected_group(&self) -> Option<usize> {
-        match self.selected_row()? {
-            Row::Group(group) => Some(group),
-            Row::Repo(index) => self.group_of(&self.repos[index].0),
-            Row::Ungrouped => None,
+    fn fold_ungrouped(&mut self, collapsed: bool) {
+        self.ungrouped_collapsed = collapsed;
+        if self.remember {
+            crate::state::update(|state| state.ungrouped_collapsed = collapsed);
         }
     }
 
-    /// Rebuild the rows after folding, selecting `group`'s header.
-    fn refold(&mut self, group: Option<usize>) {
-        let Some(group) = group else {
+    /// The header of the selected row's group: the row itself on a header,
+    /// "No group" for a repository in none (when there are groups).
+    fn selected_header(&self) -> Option<Row> {
+        match self.selected_row()? {
+            Row::Repo(index) => match self.group_of(&self.repos[index].0) {
+                Some(group) => Some(Row::Group(group)),
+                None if !self.groups.is_empty() => Some(Row::Ungrouped),
+                None => None,
+            },
+            header => Some(header),
+        }
+    }
+
+    /// Rebuild the rows after folding, selecting `header`.
+    fn refold(&mut self, header: Option<Row>) {
+        let Some(header) = header else {
             self.regroup();
             return;
         };
         self.filter(None);
-        if let Some(row) = self.rows.iter().position(|row| *row == Row::Group(group)) {
+        if let Some(row) = self.rows.iter().position(|row| *row == header) {
             self.repo_nav.select(row, self.rows.len());
         }
     }
@@ -1006,10 +1089,13 @@ impl ProfilesView {
         self.groups[group] != before
     }
 
-    /// Open the group popup for `targets`, as `g` does for marked
-    /// repositories; the workspace's `a` starts here.
-    pub fn group(&mut self, targets: Vec<PathBuf>) {
-        if targets.is_empty() || !self.groups_writable() {
+    fn open_group_picker(&mut self) {
+        let targets = self.targets();
+        if targets.is_empty() {
+            self.notice = Some("Select a repository, or mark some with Space, first".into());
+            return;
+        }
+        if !self.groups_writable() {
             return;
         }
         let mut nav = Navigation::default();
@@ -1017,32 +1103,10 @@ impl ProfilesView {
         self.popup = Some(Popup::GroupPicker { targets, nav });
     }
 
-    fn open_group_picker(&mut self) {
-        let targets = self.targets();
-        if targets.is_empty() {
-            self.notice = Some("Select a repository, or mark some with Space, first".into());
-            return;
-        }
-        self.group(targets);
-    }
-
     /// Put `targets` in `group`, out of any other group. A group with a
     /// profile sets it in them.
     fn join_group(&mut self, group: usize, targets: Vec<PathBuf>) {
-        for (index, other) in self.groups.iter_mut().enumerate() {
-            for target in &targets {
-                if index != group {
-                    other.remove(target);
-                } else {
-                    other.exceptions.remove(target);
-                }
-            }
-        }
-        for target in &targets {
-            if !self.groups[group].contains(target) {
-                self.groups[group].repos.push(target.clone());
-            }
-        }
+        groups::join(&mut self.groups, group, &targets);
         self.save_groups();
         self.marked.clear();
         let name = self.groups[group].name.clone();
@@ -1622,12 +1686,28 @@ impl ProfilesView {
             frame.render_stateful_widget(list, contents, &mut nav.state);
             return;
         }
-        let [left, right] = if contents.width >= 100 {
-            Layout::horizontal([Constraint::Percentage(32), Constraint::Fill(1)]).areas(contents)
-        } else {
-            Layout::vertical([Constraint::Percentage(35), Constraint::Fill(1)]).areas(contents)
+        // `+` gives the repositories more room: the profiles pane narrows,
+        // then goes. Moving to the hidden pane shows it again.
+        if self.screen == ScreenMode::Full && self.focus == Focus::Profiles {
+            self.screen = ScreenMode::Normal;
+        }
+        let share = match self.screen {
+            ScreenMode::Normal => 32,
+            ScreenMode::Half => 18,
+            ScreenMode::Full => 0,
         };
-        self.draw_profiles(frame, left);
+        let [left, right] = if contents.width >= 100 {
+            Layout::horizontal([Constraint::Percentage(share), Constraint::Fill(1)]).areas(contents)
+        } else {
+            Layout::vertical([
+                Constraint::Percentage(share + share / 10),
+                Constraint::Fill(1),
+            ])
+            .areas(contents)
+        };
+        if self.screen != ScreenMode::Full {
+            self.draw_profiles(frame, left);
+        }
         self.draw_repos(frame, right);
         self.draw_footer(frame, footer);
         self.draw_popup(frame);
@@ -1785,12 +1865,6 @@ impl ProfilesView {
             return;
         }
         let selected = self.repo_nav.state.selected();
-        let ungrouped = self
-            .rows
-            .iter()
-            .skip_while(|row| **row != Row::Ungrouped)
-            .filter(|row| matches!(row, Row::Repo(_)))
-            .count();
         let items: Vec<ListItem> = self
             .rows
             .iter()
@@ -1800,7 +1874,15 @@ impl ProfilesView {
                 let line = match row {
                     Row::Group(group) => self.group_header(*group),
                     Row::Ungrouped => Line::styled(
-                        format!("▼ No group · {}", count(ungrouped)),
+                        format!(
+                            "{} No group · {}",
+                            if self.ungrouped_collapsed && self.query.is_empty() {
+                                "▶"
+                            } else {
+                                "▼"
+                            },
+                            count(self.ungrouped)
+                        ),
                         Style::new()
                             .fg(Color::DarkGray)
                             .add_modifier(Modifier::BOLD),
@@ -1895,6 +1977,8 @@ impl ProfilesView {
             if let Some(Row::Group(_)) = self.selected_row() {
                 keys.extend([
                     "Enter set group profile",
+                    "o open as workspace",
+                    "^J/^K move",
                     "z fold",
                     "-/= fold all",
                     "Space mark all",
@@ -1929,6 +2013,7 @@ impl ProfilesView {
                 } else {
                     "N show nested"
                 },
+                "+/_ size",
                 "n new profile",
                 "h edit profiles",
                 "^R rescan",
@@ -2230,8 +2315,44 @@ impl ProfilesView {
     }
 }
 
+/// A group by name (ignoring case) from `groups.yml` in yaan's config
+/// directory, with the repositories in it that still exist, for
+/// `yaan --group`.
+pub fn find_group(name: &str) -> Result<(String, Vec<PathBuf>), String> {
+    let directory = crate::config::Config::directory().map_err(|error| error.to_string())?;
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    let file = directory.join("groups.yml");
+    let all = groups::load(&file, home.as_deref()).map_err(|error| error.to_string())?;
+    let Some(group) = all
+        .iter()
+        .find(|group| group.name.eq_ignore_ascii_case(name.trim()))
+    else {
+        let names: Vec<&str> = all.iter().map(|group| group.name.as_str()).collect();
+        return Err(if names.is_empty() {
+            format!(
+                "no group named {name}: {} has no groups yet (make them in the profiles view, Alt+P)",
+                file.display()
+            )
+        } else {
+            format!("no group named {name}; groups: {}", names.join(", "))
+        });
+    };
+    let repos: Vec<PathBuf> = group
+        .repos
+        .iter()
+        .filter(|repo| repo.join(".git").exists())
+        .cloned()
+        .collect();
+    if repos.is_empty() {
+        return Err(format!("group {} has no repositories", group.name));
+    }
+    Ok((group.name.clone(), repos))
+}
+
 /// `1 repository`, `3 repositories`.
-fn count(repositories: usize) -> String {
+pub fn count(repositories: usize) -> String {
     if repositories == 1 {
         "1 repository".into()
     } else {
@@ -2241,7 +2362,7 @@ fn count(repositories: usize) -> String {
 
 /// The selected row loses its own colors, so the theme's selection (often
 /// reversed colors) covers it evenly instead of in patches.
-fn plain_if(selected: bool, lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+pub fn plain_if(selected: bool, lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
     if !selected {
         return lines;
     }
@@ -2410,7 +2531,6 @@ fn folder_name(path: &Path) -> String {
         .into_owned()
 }
 
-/// Repositories by folder name, case ignored, then by path.
 /// The repositories inside another one of `repos`.
 fn nested(repos: &[(PathBuf, Identity)]) -> HashSet<PathBuf> {
     let all: HashSet<&Path> = repos.iter().map(|(path, _)| path.as_path()).collect();
@@ -2421,6 +2541,7 @@ fn nested(repos: &[(PathBuf, Identity)]) -> HashSet<PathBuf> {
         .collect()
 }
 
+/// Repositories by folder name, case ignored, then by path.
 fn sorted_by_name(mut repos: Vec<(PathBuf, Identity)>) -> Vec<(PathBuf, Identity)> {
     repos.sort_by_cached_key(|(path, _)| (folder_name(path).to_lowercase(), path.clone()));
     repos
@@ -2674,6 +2795,12 @@ mod tests {
         let row = repo_row(&view, "alpha");
         select_row(&mut view, row);
         press(&mut view, KeyCode::Char(' '));
+        assert_eq!(
+            view.selected_row(),
+            Some(repo_row(&view, "alpha")),
+            "Space stays"
+        );
+        press(&mut view, KeyCode::Char('j'));
         press(&mut view, KeyCode::Char(' '));
         assert_eq!(view.marked.len(), 2);
         press(&mut view, KeyCode::Char('g'));
@@ -2731,6 +2858,48 @@ mod tests {
         assert!(groups::load(&config.join("groups.yml"), Some(&home)).unwrap()[0].collapsed);
         press(&mut view, KeyCode::Char('='));
         assert_eq!(view.rows.len(), rows);
+
+        // "No group" folds the same way, from its header or a member.
+        let row = repo_row(&view, "gamma");
+        select_row(&mut view, row);
+        press(&mut view, KeyCode::Char('z'));
+        assert_eq!(view.rows.len(), rows - 1);
+        assert_eq!(view.selected_row(), Some(Row::Ungrouped));
+        press(&mut view, KeyCode::Char('z'));
+        assert_eq!(view.rows.len(), rows);
+
+        // Ctrl+J/Ctrl+K move a group, and groups.yml keeps the order.
+        view.groups.push(Group {
+            name: "archive".into(),
+            ..Group::default()
+        });
+        view.save_groups();
+        view.filter(None);
+        select_row(&mut view, Row::Group(1));
+        view.handle(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(view.groups[0].name, "archive");
+        assert_eq!(view.rows[0], Row::Group(0));
+        assert_eq!(view.selected_row(), Some(Row::Group(0)));
+        view.handle(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(
+            view.groups[0].name, "archive",
+            "the first group stays first"
+        );
+        let saved = groups::load(&config.join("groups.yml"), Some(&home)).unwrap();
+        assert_eq!(saved[0].name, "archive");
+        view.handle(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert_eq!(view.groups[0].name, "clients");
+
+        // `o` opens the group (from a member too) as a workspace.
+        let row = repo_row(&view, "alpha");
+        select_row(&mut view, row);
+        match view.handle(KeyEvent::from(KeyCode::Char('o'))) {
+            Outcome::OpenGroup(name, repos) => {
+                assert_eq!(name, "clients");
+                assert_eq!(repos.len(), 2);
+            }
+            _ => panic!("o did not open the group"),
+        }
 
         // Taking beta out of the group drops its exception too.
         let row = repo_row(&view, "beta");

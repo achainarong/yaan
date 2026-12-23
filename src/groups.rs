@@ -55,6 +55,25 @@ impl Group {
     }
 }
 
+/// Put `targets` in `groups[group]`, out of every other group; they follow
+/// the group's profile from now on, so their exceptions end.
+pub fn join(groups: &mut [Group], group: usize, targets: &[PathBuf]) {
+    for (index, other) in groups.iter_mut().enumerate() {
+        for target in targets {
+            if index == group {
+                other.exceptions.remove(target);
+            } else {
+                other.remove(target);
+            }
+        }
+    }
+    for target in targets {
+        if !groups[group].contains(target) {
+            groups[group].repos.push(target.clone());
+        }
+    }
+}
+
 /// `~/…` for a path in the home folder, so the file moves between machines.
 fn store(path: &Path, home: Option<&Path>) -> String {
     match home.and_then(|home| path.strip_prefix(home).ok()) {

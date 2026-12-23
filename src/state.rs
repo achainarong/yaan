@@ -24,6 +24,8 @@ pub struct State {
     /// Every repository the profiles view last found on this computer, so
     /// it lists them at once while it searches again.
     pub known_repos: Vec<PathBuf>,
+    /// The profiles view shows the repositories in no group folded.
+    pub ungrouped_collapsed: bool,
     pub shell_history: Vec<String>,
     pub ignore_whitespace: Option<bool>,
     pub diff_context: Option<u32>,
@@ -92,6 +94,7 @@ impl State {
                 .into_iter()
                 .map(PathBuf::from)
                 .collect(),
+            ungrouped_collapsed: value["ungroupedCollapsed"].as_bool().unwrap_or_default(),
             shell_history: strings(&value["shellHistory"]),
             ignore_whitespace: value["ignoreWhitespaceInDiffView"].as_bool(),
             diff_context: value["diffContextSize"]
@@ -155,6 +158,9 @@ impl State {
                         .collect(),
                 ),
             );
+        }
+        if self.ungrouped_collapsed {
+            root.insert("ungroupedCollapsed".into(), true.into());
         }
         root.insert("shellHistory".into(), list(self.shell_history.clone()));
         if let Some(ignore) = self.ignore_whitespace {

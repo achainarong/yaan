@@ -11,6 +11,7 @@ mod diagnostics;
 mod files;
 mod git;
 mod git_ui;
+mod group_dialog;
 mod groups;
 mod hosting;
 mod identity;
@@ -91,6 +92,11 @@ struct Args {
     /// (also `yaan profiles`)
     #[arg(long, conflicts_with_all = ["git_dir", "session"])]
     profiles: bool,
+
+    /// Open a repository group from the profiles view (Alt+P) as the
+    /// workspace, by name
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["git_dir", "profiles", "session"])]
+    group: Option<String>,
 
     /// Open the selected repository as a terminal multiplexer session
     #[arg(short, long)]
@@ -383,15 +389,25 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         .or_else(|| (config.recursive && args.git_dir.is_none()).then_some(None))
         .map(|depth| depth.unwrap_or(config.max_depth));
     let dirty = args.dirty || (config.dirty && args.git_dir.is_none());
+    let group = args
+        .group
+        .as_deref()
+        .map(profiles::find_group)
+        .transpose()?;
     let lookup =
-        (!(args.overview || profiles_view || dirty || recursive.is_some()))
+        (!(args.overview || profiles_view || group.is_some() || dirty || recursive.is_some()))
             .then(|| git::worktree(&directory));
     // A missing Git explains a failed lookup better than the lookup does.
     checked_git()?;
     let mut root = lookup.transpose()?.flatten();
     // A workspace holding a single repository opens it directly; the
     // overview only helps when there is something to choose between.
-    if root.is_none() && !args.overview && !profiles_view && !args.dirty && args.git_dir.is_none()
+    if root.is_none()
+        && !args.overview
+        && !profiles_view
+        && group.is_none()
+        && !args.dirty
+        && args.git_dir.is_none()
     {
         let scan = git::Scan {
             recursive,
@@ -430,13 +446,16 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             )),
         ),
         None => (
-            Some(dashboard::Dashboard::new(
-                directory,
-                recursive,
-                dirty,
-                Rc::clone(&config),
-                args.session,
-            )),
+            Some(match group {
+                Some((name, repos)) => dashboard::Dashboard::group(name, repos, Rc::clone(&config)),
+                None => dashboard::Dashboard::new(
+                    directory,
+                    recursive,
+                    dirty,
+                    Rc::clone(&config),
+                    args.session,
+                ),
+            }),
             None,
         ),
     };
@@ -461,9 +480,7 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         // The settings modal (Alt+S), over whatever screen is open.
         let mut settings: Option<settings::Settings> = None;
         // The profiles view (Alt+P), in place of whatever screen is open.
-        let mut profile_view = profiles_view.then(|| {
-            open_profiles(repository.as_ref(), &config)
-        });
+        let mut profile_view = profiles_view.then(|| open_profiles(repository.as_ref(), &config));
         let mut fetch = None;
         let mut fetch_interval = 0;
         let mut refresh_interval = Duration::ZERO;
@@ -664,6 +681,12 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 match outcome {
                     profiles::Outcome::Stay => {}
                     profiles::Outcome::Quit => break,
+                    profiles::Outcome::OpenGroup(name, repos) => {
+                        profile_view = None;
+                        repository = None;
+                        dashboard =
+                            Some(dashboard::Dashboard::group(name, repos, Rc::clone(&config)));
+                    }
                     profiles::Outcome::Close => {
                         profile_view = None;
                         if let Some(repository) = &mut repository {
@@ -764,11 +787,6 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                         dashboard.return_from_tool(result);
                     }
                     dashboard::Action::Quit => break,
-                    dashboard::Action::Group(paths) => {
-                        let mut view = open_profiles(None, &config);
-                        view.group(paths);
-                        profile_view = Some(view);
-                    }
                     dashboard::Action::Stay => {}
                 }
             }

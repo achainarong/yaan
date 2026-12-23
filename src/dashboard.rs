@@ -4,7 +4,10 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
     thread,
 };
 
@@ -23,8 +26,6 @@ use crate::{Navigation, config::Config, control, git, repository::ScreenMode};
 pub enum Action {
     Open(PathBuf),
     Run(Command),
-    /// `a`: put these repositories in a group, in the profiles view.
-    Group(Vec<PathBuf>),
     Quit,
     Stay,
 }
@@ -32,6 +33,9 @@ pub enum Action {
 pub struct Dashboard {
     root: PathBuf,
     scan: git::Scan,
+    /// A repository group opened as a workspace: its name and repositories,
+    /// listed instead of those found under `root`.
+    group: Option<(String, Arc<[PathBuf]>)>,
     config: Rc<Config>,
     session_mode: bool,
     dirty: bool,
@@ -73,6 +77,10 @@ pub struct Dashboard {
     /// `a`: the listed repositories, waiting for `y` before they go to a
     /// group.
     confirm_group: Option<Vec<PathBuf>>,
+    /// After `a` is confirmed: the group to put them in.
+    group_dialog: Option<crate::group_dialog::GroupDialog>,
+    /// Setting the chosen group's profile in them.
+    group_job: Option<Receiver<String>>,
     notice: Option<String>,
     /// The repository rows and preview drawn in the last frame.
     rows_area: Rect,
@@ -124,6 +132,24 @@ impl Dashboard {
         config: Rc<Config>,
         session_mode: bool,
     ) -> Self {
+        Self::create(root, recursive, dirty, config, session_mode, None)
+    }
+
+    /// A repository group as a workspace: its repositories, wherever they
+    /// are, shown relative to the folder they share.
+    pub fn group(name: String, repos: Vec<PathBuf>, config: Rc<Config>) -> Self {
+        let root = shared_folder(&repos);
+        Self::create(root, None, false, config, false, Some((name, repos.into())))
+    }
+
+    fn create(
+        root: PathBuf,
+        recursive: Option<usize>,
+        dirty: bool,
+        config: Rc<Config>,
+        session_mode: bool,
+        group: Option<(String, Arc<[PathBuf]>)>,
+    ) -> Self {
         crate::theme::set(config.theme);
         let scan = git::Scan {
             recursive,
@@ -133,6 +159,7 @@ impl Dashboard {
         let mut dashboard = Self {
             root,
             scan,
+            group,
             config,
             session_mode,
             dirty,
@@ -157,6 +184,8 @@ impl Dashboard {
             report_nav: Navigation::default(),
             confirm: None,
             confirm_group: None,
+            group_dialog: None,
+            group_job: None,
             notice: None,
             rows_area: Rect::default(),
             preview_area: Rect::default(),
@@ -185,6 +214,20 @@ impl Dashboard {
         dashboard
     }
 
+    /// The group's repositories, when this workspace is a group.
+    fn listed(&self) -> Option<&[PathBuf]> {
+        self.group.as_ref().map(|(_, repos)| &**repos)
+    }
+
+    /// The title's and dialogs' name for this workspace: its folder, or the
+    /// group.
+    fn place(&self) -> String {
+        match &self.group {
+            Some((name, _)) => format!("group {}", git::label(name)),
+            None => git::label(&self.root.to_string_lossy()),
+        }
+    }
+
     fn selected(&self) -> Option<&git::Summary> {
         let index = *self.visible.get(self.nav.state.selected()?)?;
         self.repos.get(index)
@@ -201,7 +244,7 @@ impl Dashboard {
 
     pub fn refresh(&mut self) {
         let started = std::time::Instant::now();
-        let scan = git::scan(&self.root, self.scan);
+        let scan = git::scan_in(&self.root, self.scan, self.listed());
         crate::diagnostics::record(format_args!(
             "workspace scan of {} repositories took {:?}",
             scan.0.len(),
@@ -228,9 +271,10 @@ impl Dashboard {
         let (sender, receiver) = mpsc::channel();
         let root = self.root.clone();
         let scan = self.scan;
+        let listed = self.group.as_ref().map(|(_, repos)| Arc::clone(repos));
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
-            let result = git::scan(&root, scan);
+            let result = git::scan_in(&root, scan, listed.as_deref());
             crate::diagnostics::record(format_args!(
                 "background workspace scan of {} repositories took {:?}",
                 result.0.len(),
@@ -242,7 +286,7 @@ impl Dashboard {
     }
 
     pub fn scanning(&self) -> bool {
-        self.scanning.is_some() || self.revisit.is_some()
+        self.scanning.is_some() || self.revisit.is_some() || self.group_job.is_some()
     }
 
     /// Back from a repository: show the list at once with that repository
@@ -330,6 +374,9 @@ impl Dashboard {
     }
 
     pub fn editing(&self) -> bool {
+        if let Some(dialog) = &self.group_dialog {
+            return dialog.typing();
+        }
         self.searching && self.confirm.is_none() && self.report.is_none() && !self.busy()
     }
 
@@ -340,6 +387,16 @@ impl Dashboard {
     }
 
     pub fn tick(&mut self) {
+        if let Some(job) = &self.group_job {
+            match job.try_recv() {
+                Ok(message) => {
+                    self.group_job = None;
+                    self.notice = Some(message);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.group_job = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         self.tick_preview();
         self.tick_changes();
         self.tick_revisit();
@@ -373,6 +430,7 @@ impl Dashboard {
         let (sender, receiver) = mpsc::channel();
         let root = self.root.clone();
         let scan = self.scan;
+        let listed = self.group.as_ref().map(|(_, repos)| Arc::clone(repos));
         let main_branches = self.config.main_branches.clone();
         self.notice = Some(
             match mode {
@@ -384,7 +442,13 @@ impl Dashboard {
         );
         self.batch = Some(receiver);
         thread::spawn(move || {
-            let _ = sender.send(git::batch(&root, scan, mode, &main_branches));
+            let _ = sender.send(git::batch_in(
+                &root,
+                scan,
+                listed.as_deref(),
+                mode,
+                &main_branches,
+            ));
         });
     }
 
@@ -524,6 +588,7 @@ impl Dashboard {
         if self.report.is_some()
             || self.confirm.is_some()
             || self.confirm_group.is_some()
+            || self.group_dialog.is_some()
             || self.busy()
         {
             return None;
@@ -829,9 +894,25 @@ impl Dashboard {
         if self.busy() {
             return Action::Stay;
         }
+        if let Some(dialog) = &mut self.group_dialog {
+            match dialog.handle(key) {
+                crate::group_dialog::Step::Stay => {}
+                crate::group_dialog::Step::Cancel => self.group_dialog = None,
+                crate::group_dialog::Step::Done(notice, job) => {
+                    self.group_dialog = None;
+                    self.notice = Some(notice);
+                    self.group_job = job;
+                }
+            }
+            return Action::Stay;
+        }
         if let Some(listed) = self.confirm_group.take() {
             if crate::typed_character(key) == Some('y') {
-                return Action::Group(listed);
+                match crate::group_dialog::GroupDialog::open(listed) {
+                    Ok(dialog) => self.group_dialog = Some(dialog),
+                    Err(error) => self.notice = Some(error),
+                }
+                return Action::Stay;
             }
             if !(matches!(key.code, KeyCode::Esc) || crate::typed_character(key) == Some('n')) {
                 self.confirm_group = Some(listed);
@@ -1026,7 +1107,7 @@ impl Dashboard {
         .areas(frame.area());
         frame.render_widget(
             Line::styled(
-                format!(" yaan / {}", git::label(&self.root.to_string_lossy())),
+                format!(" yaan / {}", self.place()),
                 Color::Cyan,
             ),
             title,
@@ -1304,6 +1385,9 @@ impl Dashboard {
         frame.render_widget(Paragraph::new(lines), footer);
         self.draw_confirm(frame);
         self.draw_confirm_group(frame);
+        if let Some(dialog) = &mut self.group_dialog {
+            dialog.draw(frame);
+        }
     }
 
     /// The Ctrl+S / Ctrl+B confirmation, centered over the list.
@@ -1353,10 +1437,11 @@ impl Dashboard {
 
     fn draw_confirm(&self, frame: &mut Frame) {
         let Some(batch) = self.confirm else { return };
-        let mode = self.scan.recursive.map_or_else(
-            || format!("shallow (fallback depth {})", self.scan.max_depth),
-            |depth| format!("recursive depth {depth}"),
-        );
+        let mode = match (&self.group, self.scan.recursive) {
+            (Some((_, repos)), _) => format!("the group's {} repositories", repos.len()),
+            (None, Some(depth)) => format!("recursive depth {depth}"),
+            (None, None) => format!("shallow (fallback depth {})", self.scan.max_depth),
+        };
         let (summary, title) = if batch == git::Batch::Main {
             (
                 "Fetch origin and fast-forward main/master, stashing local changes (untracked files too) where it is checked out, under:",
@@ -1370,7 +1455,7 @@ impl Dashboard {
         };
         let body = format!(
             "{summary}\n{}\n\nScope: {mode}. Search and dirty filters do not limit this operation.",
-            git::label(&self.root.to_string_lossy())
+            self.place()
         );
         let area = frame.area();
         let width = area.width.saturating_sub(4).min(72);
@@ -1724,6 +1809,27 @@ fn column(value: &str, width: u16) -> String {
     output
 }
 
+/// The deepest folder holding every one of `repos`; for one repository,
+/// the folder it is in.
+fn shared_folder(repos: &[PathBuf]) -> PathBuf {
+    let Some(first) = repos.first() else {
+        return PathBuf::from("/");
+    };
+    let mut shared = if repos.len() == 1 {
+        first.parent().unwrap_or(first).to_owned()
+    } else {
+        first.clone()
+    };
+    for repo in &repos[1..] {
+        while !repo.starts_with(&shared) {
+            if !shared.pop() {
+                break;
+            }
+        }
+    }
+    shared
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1738,6 +1844,42 @@ mod tests {
         git(path, &["config", "user.email", "test@example.invalid"]);
         git(path, &["config", "commit.gpgsign", "false"]);
         git(path, &["config", "core.hooksPath", ".git/hooks"]);
+    }
+
+    #[test]
+    fn a_group_workspace_lists_only_its_repositories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (first, second, other) = (
+            root.join("clients/a/api"),
+            root.join("clients/b/web"),
+            root.join("clients/a/other"),
+        );
+        for repo in [&first, &second, &other] {
+            std::fs::create_dir_all(repo).unwrap();
+            init(repo);
+        }
+        let gone = root.join("clients/gone");
+        let dashboard = Dashboard::group(
+            "clients".into(),
+            vec![first.clone(), second.clone(), gone],
+            Rc::new(Config::default()),
+        );
+        assert_eq!(dashboard.root, root.join("clients"));
+        let mut listed: Vec<_> = dashboard
+            .repos
+            .iter()
+            .map(|repo| repo.path.clone())
+            .collect();
+        listed.sort();
+        assert_eq!(listed, [first, second]);
+        assert_eq!(dashboard.issues.len(), 1, "{:?}", dashboard.issues);
+        assert_eq!(dashboard.place(), "group clients");
+        assert_eq!(
+            shared_folder(&[root.join("x/repo")]),
+            root.join("x"),
+            "one repository: the folder it is in"
+        );
     }
 
     fn files(repo: &Path) -> (Vec<ChangedFile>, Vec<String>) {
